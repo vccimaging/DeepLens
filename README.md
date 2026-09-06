@@ -133,6 +133,65 @@ Additional examples are in [`scripts/`](scripts/). Run them from the repository 
 python -m scripts.1_design_geolens
 ```
 
+## Use DeepLens with an Agent through MCP
+
+The optional [Model Context Protocol](https://modelcontextprotocol.io/) server lets an agent discover and call local DeepLens analysis tools. The agent starts a Python process over stdio; no hosted endpoint or LLM API key is required by the server.
+
+From this checkout, activate your Python 3.12+ environment and install:
+
+```bash
+python -m pip install -e ".[mcp]"
+```
+
+Use an existing workspace directory for lens files and generated results. Launch manually with either command, or let your agent launch it using the registration commands below:
+
+```bash
+deeplens-mcp --workspace /absolute/path/to/optics-work --device cpu --precision float64
+python -m deeplens_mcp --workspace /absolute/path/to/optics-work --device cpu
+```
+
+The default precision is `float64`. A manual launch waits for MCP messages on stdin. Agent applications should use the environment's **absolute Python path**, because desktop apps may not inherit an activated conda environment.
+
+For Codex:
+
+```bash
+codex mcp add deeplens -- /absolute/path/to/env/bin/python \
+  -m deeplens_mcp --workspace /absolute/path/to/optics-work --device cpu
+codex mcp list
+```
+
+For Claude Code:
+
+```bash
+claude mcp add --transport stdio deeplens -- /absolute/path/to/env/bin/python \
+  -m deeplens_mcp --workspace /absolute/path/to/optics-work --device cpu
+claude mcp list
+```
+
+Restart or reconnect your agent after registration, and check `/mcp` in Codex CLI or Claude Code. Then ask:
+
+> Use DeepLens to list examples, inspect `example:singlet`, and show its layout. Compute its geometric PSF on axis and meridional MTF at relative field 0.7, at 550 nm. Explain the sampling settings and any warnings.
+
+| Tool | Result |
+| --- | --- |
+| `list_examples` | Bundled synthetic lens examples, including `example:singlet` |
+| `inspect_lens` | Prescription and derived optical properties with units |
+| `plot_layout` | Lens layout and traced rays |
+| `analyze_spots` | Polychromatic spot radii and ray throughput per field |
+| `compute_psf` | Geometric PSF at a normalized `field_xy` position |
+| `compute_mtf` | Meridional-field tangential and sagittal MTF curves |
+
+The server accepts centered, untilted, circular refractive DeepLens JSON files inside the workspace, with `Aperture`, `Stop`, `Plane`, `Spheric`, and `Aspheric` surfaces. Use `wavelength_nm` for monochromatic calculations and positive `object_distance_mm` for object distance; omitting the distance uses the prescription. `field_xy` gives normalized sensor x/y coordinates for PSF. MTF maps `relative_field` in [0, 1] to normalized sensor y = -relative_field, so 1 means the nominal sensor half-height. Spot analysis follows the existing library's meridional angles up to the real half-diagonal FoV and reports each angle in degrees; its field fractions differ from MTF's. A `seed` controls repeatable sampling.
+
+Calculations are bounded: at most 16,384 rays per field and wavelength, a 128 × 128 PSF kernel, and nine spot fields. Results include numerical summaries and PNG previews where applicable; full artifacts are saved under `<workspace>/.deeplens-mcp`. Zero surviving rays are reported as unavailable measurements. Lens files are read only. The MCP interface provides these six analysis tools; optimization, coherent PSF, arbitrary code execution, and hosted access are outside its scope. The examples above use CPU; they make no CUDA performance claim. Tool results passed to an agent's hosted model may leave your machine.
+
+To run the focused checks after installing the MCP extra and pytest:
+
+```bash
+python -m pip install pytest
+python -m pytest test/test_mcp*.py test/test_spot_diagnostics.py
+```
+
 ## In-House Extensions
 
 The modules below are implemented and working in house, but are not part of the public release yet. If your project needs one, get in touch and we are happy to grant access or collaborate.

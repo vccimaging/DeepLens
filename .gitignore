@@ -1,6 +1,7 @@
 .vscode/
 __pycache__/
 .ruff_cache/
+.deeplens-mcp/
 .DS_Store
 CLAUDE.md
 deeplens.egg-info/

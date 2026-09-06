@@ -1,0 +1,223 @@
+"""Real MCP stdio, artifact, optical parity, and invalid-result checks."""
+
+import asyncio
+import base64
+import json
+import os
+import sys
+from importlib.resources import files
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+pytest.importorskip("mcp")
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.server.mcpserver.exceptions import ToolError
+
+from deeplens import GeoLens
+from deeplens_mcp.prescription import validate_prescription
+from deeplens_mcp.server import create_server
+
+
+def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
+    """Exercise installed entry point from outside the repo against the real SDK."""
+    raw = files("deeplens_mcp").joinpath("examples/singlet.json").read_bytes()
+    source = tmp_path / "lens.json"
+    source.write_bytes(raw)
+    external = tmp_path.parent / f"{tmp_path.name}-outside.json"
+    external.write_bytes(raw)
+    (tmp_path / "escape.json").symlink_to(external)
+    (tmp_path / "oversized.json").write_bytes(b" " * (1024 * 1024 + 1))
+    parameters = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "deeplens_mcp", "--workspace", str(tmp_path), "--device", "cpu"],
+        cwd=tmp_path,
+        env={**os.environ, "MPLCONFIGDIR": str(tmp_path / "matplotlib")},
+    )
+    settings = {
+        "lens_path": "lens.json",
+        "wavelength_nm": 550.0,
+        "kernel_size": 16,
+        "num_rays": 1024,
+        "object_distance_mm": 15000.0,
+        "seed": 23,
+    }
+    results = {}
+
+    async def scenario():
+        with (tmp_path / "server.stderr").open("w") as errors:
+            async with stdio_client(parameters, errlog=errors) as (reader, writer):
+                async with ClientSession(
+                    reader, writer, read_timeout_seconds=60
+                ) as client:
+                    initialization = await client.initialize()
+                    assert initialization.server_info.name == "DeepLens"
+                    tools = {
+                        tool.name: tool for tool in (await client.list_tools()).tools
+                    }
+                    assert set(tools) == {
+                        "list_examples",
+                        "inspect_lens",
+                        "plot_layout",
+                        "analyze_spots",
+                        "compute_psf",
+                        "compute_mtf",
+                    }
+                    psf_schema = tools["compute_psf"].input_schema
+                    assert "lens_path" in psf_schema["required"]
+                    assert psf_schema["properties"]["num_rays"]["maximum"] == 16384
+                    assert psf_schema["properties"]["kernel_size"]["maximum"] == 128
+                    assert tools["compute_psf"].output_schema is not None
+                    examples = await client.call_tool("list_examples", {})
+                    assert not examples.is_error
+                    assert "example:singlet" in json.dumps(examples.structured_content)
+                    requests = {
+                        "inspect_lens": {"lens_path": "example:singlet", "seed": 23},
+                        "plot_layout": {"lens_path": "lens.json", "seed": 23},
+                        "analyze_spots": {
+                            "lens_path": "lens.json",
+                            "num_fields": 2,
+                            "seed": 23,
+                        },
+                        "compute_psf": {**settings, "field_xy": [0.0, -0.3]},
+                        "compute_mtf": {**settings, "relative_field": 0.3},
+                    }
+                    for name, arguments in requests.items():
+                        result = await client.call_tool(name, arguments)
+                        assert not result.is_error, result.content
+                        payload = result.structured_content
+                        assert payload is not None
+                        json.dumps(payload, allow_nan=False)
+                        assert payload["metadata"]["precision"] == "float64"
+                        if name in {"compute_psf", "compute_mtf", "analyze_spots"}:
+                            assert payload["metadata"]["field_convention"]
+                        text = next(
+                            item.text for item in result.content if item.type == "text"
+                        )
+                        assert json.loads(text) == payload
+                        artifacts = payload["artifacts"]
+                        for filename in artifacts.values():
+                            path = Path(filename)
+                            assert path.is_relative_to(tmp_path / ".deeplens-mcp")
+                            assert path.is_file()
+                        assert (
+                            json.loads(Path(artifacts["result_json"]).read_text())
+                            == payload
+                        )
+                        if "preview_png" in artifacts:
+                            preview = Path(artifacts["preview_png"]).read_bytes()
+                            assert preview.startswith(b"\x89PNG\r\n\x1a\n")
+                            inline = next(
+                                item for item in result.content if item.type == "image"
+                            )
+                            assert inline.mime_type == "image/png"
+                            assert base64.b64decode(inline.data) == preview
+                        results[name] = payload
+                    for arguments in (
+                        {"lens_path": "../private-prescription.json"},
+                        {"lens_path": str(external)},
+                        {"lens_path": "escape.json"},
+                        {"lens_path": "lens.pt"},
+                        {"lens_path": "oversized.json"},
+                        {"lens_path": "lens.json", "num_rays": 16385},
+                        {"lens_path": "lens.json", "kernel_size": 129},
+                        {"lens_path": "lens.json", "field_xy": [2, 0]},
+                        {"lens_path": "lens.json", "wavelength_nm": 100},
+                        {"lens_path": "lens.json", "object_distance_mm": -1},
+                        {"lens_path": "lens.json", "object_distance_mm": True},
+                        {"lens_path": "lens.json", "wavelength_nm": "550"},
+                        {"lens_path": "lens.json", "field_xy": [False, 0.0]},
+                        {"lens_path": "lens.json", "num_rays": "1024"},
+                    ):
+                        rejected = await client.call_tool("compute_psf", arguments)
+                        assert rejected.is_error
+
+    asyncio.run(scenario())
+    assert source.read_bytes() == raw
+    spots = results["analyze_spots"]["data"]["fields"]
+    assert len(spots) == 2
+    assert all(field["valid"] and field["throughput"] > 0 for field in spots.values())
+    saved_psf = np.load(
+        results["compute_psf"]["artifacts"]["psf_npy"], allow_pickle=False
+    )
+    assert saved_psf.shape == (16, 16)
+    assert saved_psf.sum() == pytest.approx(1.0, abs=1e-6)
+    saved_mtf = np.loadtxt(
+        results["compute_mtf"]["artifacts"]["mtf_csv"], delimiter=",", skiprows=1
+    )
+    normalized = tmp_path / "normalized.json"
+    prescription = validate_prescription(raw)
+    prescription["obj_depth"] = -settings["object_distance_mm"]
+    normalized.write_text(json.dumps(prescription, allow_nan=False))
+    # Constructor sampling consumes RNG too; seed before creating the comparison lens.
+    with torch.no_grad(), torch.random.fork_rng():
+        torch.manual_seed(settings["seed"])
+        np.random.seed(settings["seed"])
+        lens = GeoLens(str(normalized), device="cpu", dtype=torch.float64)
+        direct_psf = lens.psf(
+            [0.0, -0.3, -settings["object_distance_mm"]],
+            wvln=settings["wavelength_nm"] / 1000,
+            ks=settings["kernel_size"],
+            spp=settings["num_rays"],
+            model="geometric",
+            recenter=True,
+        ).numpy()
+    np.testing.assert_allclose(saved_psf, direct_psf, rtol=1e-10, atol=1e-12)
+    direct_mtf = np.column_stack(lens.psf2mtf(direct_psf, lens.pixel_size))
+    np.testing.assert_allclose(saved_mtf, direct_mtf, rtol=1e-10, atol=1e-12)
+    mtf = results["compute_mtf"]["data"]
+    np.testing.assert_allclose(
+        saved_mtf,
+        np.column_stack(
+            [
+                mtf["frequency_cycles_per_mm"],
+                mtf["tangential"],
+                mtf["sagittal"],
+            ]
+        ),
+    )
+
+
+def test_invalid_optical_results_are_not_reported_as_perfect(tmp_path, monkeypatch):
+    """Adapter rejects invalid energy and maps clipped spot radii to unavailable."""
+    server = create_server(tmp_path)
+    monkeypatch.setattr(
+        GeoLens,
+        "analysis_spot",
+        lambda *args, **kwargs: {
+            "field_0": {"rms": 0.0, "radius": 0.0, "throughput": 0.0}
+        },
+    )
+    result = asyncio.run(
+        server.call_tool("analyze_spots", {"lens_path": "example:singlet"})
+    )
+    payload = result.structured_content
+    assert payload["data"]["fields"]["field_0"] == {
+        "valid": False,
+        "rms_radius_um": None,
+        "geometric_radius_um": None,
+        "throughput": 0.0,
+        "field_angle_deg": 0.0,
+    }
+    assert payload["warnings"]
+    before = set((tmp_path / ".deeplens-mcp").iterdir())
+    for invalid in (torch.zeros((8, 8)), torch.full((8, 8), float("nan"))):
+        monkeypatch.setattr(
+            GeoLens, "psf", lambda *args, value=invalid, **kwargs: value
+        )
+        with pytest.raises(ToolError, match="No finite PSF energy"):
+            asyncio.run(
+                server.call_tool("compute_psf", {"lens_path": "example:singlet"})
+            )
+    assert set((tmp_path / ".deeplens-mcp").iterdir()) == before
+
+
+def test_output_directory_cannot_escape_workspace(tmp_path):
+    """An existing output symlink is rejected before any artifact is written."""
+    (tmp_path / ".deeplens-mcp").symlink_to(tmp_path.parent, target_is_directory=True)
+    with pytest.raises(ValueError, match="must not be a symlink"):
+        create_server(tmp_path)
