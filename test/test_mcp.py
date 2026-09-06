@@ -66,6 +66,7 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         "analyze_spots",
                         "compute_psf",
                         "compute_mtf",
+                        "generate_camera_rays",
                     }
                     psf_schema = tools["compute_psf"].input_schema
                     assert "lens_path" in psf_schema["required"]

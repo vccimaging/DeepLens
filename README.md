@@ -180,16 +180,39 @@ Restart or reconnect your agent after registration, and check `/mcp` in Codex CL
 | `analyze_spots` | Polychromatic spot radii and ray throughput per field |
 | `compute_psf` | Geometric PSF at a normalized `field_xy` position |
 | `compute_mtf` | Meridional-field tangential and sagittal MTF curves |
+| `generate_camera_rays` | Camera-local rays, validity, pixel mapping, and geometric weights for an external renderer |
 
 The server accepts centered, untilted, circular refractive DeepLens JSON files inside the workspace, with `Aperture`, `Stop`, `Plane`, `Spheric`, and `Aspheric` surfaces. Use `wavelength_nm` for monochromatic calculations and positive `object_distance_mm` for object distance; omitting the distance uses the prescription. `field_xy` gives normalized sensor x/y coordinates for PSF. MTF maps `relative_field` in [0, 1] to normalized sensor y = -relative_field, so 1 means the nominal sensor half-height. Spot analysis follows the existing library's meridional angles up to the real half-diagonal FoV and reports each angle in degrees; its field fractions differ from MTF's. A `seed` controls repeatable sampling.
 
-Calculations are bounded: at most 16,384 rays per field and wavelength, a 128 × 128 PSF kernel, and nine spot fields. Results include numerical summaries and PNG previews where applicable; full artifacts are saved under `<workspace>/.deeplens-mcp`. Zero surviving rays are reported as unavailable measurements. Lens files are read only. The MCP interface provides these six analysis tools; optimization, coherent PSF, arbitrary code execution, and hosted access are outside its scope. The examples above use CPU; they make no CUDA performance claim. Tool results passed to an agent's hosted model may leave your machine.
+Analysis calculations are bounded: at most 16,384 PSF rays per field and wavelength, a 128 × 128 PSF kernel, and nine spot fields. Results include numerical summaries and PNG previews where applicable; full artifacts are saved under `<workspace>/.deeplens-mcp`. Zero surviving rays are reported as unavailable measurements. Lens files are read only. Optimization, coherent PSF, arbitrary code execution, and hosted access are outside the MCP interface's scope. The examples above use CPU; they make no CUDA performance claim. Tool results passed to an agent's hosted model may leave your machine.
+
+### Use a real lens in Blender or another renderer
+
+`generate_camera_rays` accepts the renderer's **active sensor width/height in mm**, **full output resolution**, **focus distance**, **wavelength**, and a **pixel tile/sample budget**. DeepLens refocuses a temporary lens and traces backward from its sensor into the scene. The tool returns a non-pickled NPZ bundle of outgoing origins/directions, validity, geometric weights, and pixel/sample indices, capped at 65,536 rays per call. Splitting an image into tiles with the same seed and samples per pixel preserves the samples.
+
+Example MCP arguments:
+
+```json
+{
+  "lens_path": "example:singlet",
+  "sensor_size_mm": [6.0, 4.5],
+  "resolution_px": [640, 480],
+  "focus_distance_mm": 1000.0,
+  "wavelength_nm": 550.0,
+  "tile_px": [304, 224, 32, 32],
+  "samples_per_pixel": 16
+}
+```
+
+Rays use camera-local **+X right, +Y up, −Z toward the scene**, with the first lens vertex as origin; positions are in **mm**. The renderer applies camera extrinsics and world-unit conversion, then continues scene shading/light transport. Positive focus distance is axial from this origin; `null` requests infinity. Lens aperture comes from the prescription. Invalid rays retain zero weight and must remain in the attempted-sample denominator.
+
+The [renderer contract](deeplens_mcp/RENDERER_CONTRACT.md) defines every parameter, array, coordinate and weight. The [Blender example](examples/blender_camera_rays.py) extracts camera inputs and continues exported rays through `scene.ray_cast`, producing a linear world-normal diagnostic EXR. It does not replace the stock Cycles camera or evaluate Cycles materials; a production renderer integrates the ray bundle at its own camera interface. The geometric weights omit coating/Fresnel losses and use an approximate exit-pupil sampling domain.
 
 To run the focused checks after installing the MCP extra and pytest:
 
 ```bash
 python -m pip install pytest
-python -m pytest test/test_mcp*.py test/test_spot_diagnostics.py
+python -m pytest test/test_mcp*.py test/test_spot_diagnostics.py test/test_sensor_ray_sampling.py
 ```
 
 ## In-House Extensions

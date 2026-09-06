@@ -81,7 +81,7 @@ Changelog = "https://github.com/vccimaging/DeepLens/releases"
 
 [tool.setuptools.package-data]
 deeplens = ["material/*.AGF", "material/*.json"]
-deeplens_mcp = ["examples/*.json"]
+deeplens_mcp = ["examples/*.json", "RENDERER_CONTRACT.md"]
 
 [tool.pytest.ini_options]
 filterwarnings = [

@@ -42,12 +42,16 @@ Key dependencies consumed from the parent ``GeoLens`` instance:
 Functions:
     render: Dispatch image simulation to the PSF or ray-tracing methods.
     sample_sensor: Sample backward rays from sensor pixels through the exit pupil.
+    sample_sensor_points: Sample backward rays at explicit physical sensor positions.
     render_raytracing: Render an RGB image, one pass per wavelength in `wvln_rgb`.
     render_raytracing_mono: Render a single wavelength.
     render_compute_image: Integrate traced rays against the object image.
     warp: Apply the lens distortion to an image.
     unwarp: Remove the lens distortion from an image.
 """
+
+import math
+from numbers import Real
 
 import torch
 import torch.nn.functional as F
@@ -145,6 +149,110 @@ class GeoLensRender:
         return img_render
 
     @torch.no_grad()
+    def sample_sensor_points(
+        self, points_sensor, wvln=None, pupil_samples=None, pupil_scale=1.0
+    ):
+        """Sample one backward ray per physical sensor position.
+
+        Positions use the lens frame in millimetres, with no raster ordering or
+        image inversion. The circular exit pupil is a fitted sampling proposal;
+        clipping by the real lens is determined by ``trace2obj()`` afterwards.
+
+        Args:
+            points_sensor (torch.Tensor or array-like): Finite sensor-plane
+                ``(x, y)`` positions [mm], shape ``(..., 2)``. The batch axes
+                are preserved; repeat positions to request multiple rays.
+            wvln (float, optional): Wavelength [µm]. Defaults to the lens's
+                ``primary_wvln``.
+            pupil_samples (torch.Tensor or array-like, optional): Unit-square
+                samples with exactly the same shape as ``points_sensor``.
+                A sample ``(u, v)`` maps to azimuth ``2*pi*u`` and radius
+                ``pupil_radius*pupil_scale*sqrt(v)``. Uniform samples therefore
+                give uniform pupil area. Defaults to fresh random samples.
+            pupil_scale (float, optional): Positive radius multiplier for the
+                fitted exit-pupil disk. Defaults to 1.0.
+
+        Returns:
+            Ray: Untraced rays with shape ``(..., 3)``, on the lens's device
+                and in its dtype. Origins lie at ``z=self.d_sensor``.
+
+        Raises:
+            ValueError: Samples are malformed, nonfinite, or outside the unit
+                square, or the pupil is invalid or not in front of the sensor.
+        """
+        tensors = []
+        for values in (points_sensor, pupil_samples):
+            if values is None and tensors:
+                break
+            try:
+                tensor = torch.as_tensor(values, device=self.device)
+            except (TypeError, ValueError, RuntimeError) as exc:
+                raise ValueError(
+                    "Sensor and pupil samples must be numeric arrays."
+                ) from exc
+            if (
+                tensor.ndim < 1
+                or tensor.shape[-1] != 2
+                or tensor.numel() == 0
+                or tensor.dtype == torch.bool
+                or tensor.is_complex()
+            ):
+                raise ValueError("Sensor and pupil samples must have shape (..., 2).")
+            # Convert the original values so Python floats do not first round
+            # through the process-wide default dtype on a float64 lens.
+            tensor = torch.as_tensor(values, device=self.device, dtype=self.dtype)
+            if not torch.isfinite(tensor).all():
+                raise ValueError("Sensor and pupil samples must be finite.")
+            tensors.append(tensor)
+        points_sensor = tensors[0]
+        if (
+            isinstance(pupil_scale, bool)
+            or not isinstance(pupil_scale, Real)
+            or not math.isfinite(pupil_scale)
+            or pupil_scale <= 0
+        ):
+            raise ValueError("pupil_scale must be finite and positive.")
+        pupil_z, pupil_radius = map(float, self.get_exit_pupil())
+        pupil_radius *= pupil_scale
+        sensor_z = float(self.d_sensor)
+        if (
+            not all(math.isfinite(v) for v in (pupil_z, pupil_radius, sensor_z))
+            or pupil_radius <= 0
+            or pupil_z >= sensor_z
+        ):
+            raise ValueError(
+                "The exit pupil must be finite and in front of the sensor."
+            )
+        origins = torch.cat(
+            (points_sensor, torch.full_like(points_sensor[..., :1], sensor_z)), dim=-1
+        )
+        if pupil_samples is None:
+            pupil_points = self.sample_circle(
+                r=pupil_radius, z=pupil_z, shape=points_sensor.shape[:-1] or (1,)
+            ).reshape(origins.shape)
+        else:
+            samples = tensors[1]
+            if (
+                samples.shape != points_sensor.shape
+                or not ((samples >= 0) & (samples <= 1)).all()
+            ):
+                raise ValueError(
+                    "Pupil samples must match sensor shape and lie in [0, 1]."
+                )
+            theta = 2 * torch.pi * samples[..., 0]
+            radius = pupil_radius * torch.sqrt(samples[..., 1])
+            pupil_points = torch.stack(
+                (
+                    radius * torch.cos(theta),
+                    radius * torch.sin(theta),
+                    torch.full_like(radius, pupil_z),
+                ),
+                dim=-1,
+            )
+        wvln = self.primary_wvln if wvln is None else wvln
+        return Ray(origins, pupil_points - origins, wvln, device=self.device)
+
+    @torch.no_grad()
     def sample_sensor(self, spp=64, wvln=None, sub_pixel=False):
         """Sample rays from sensor pixels (backward rays). Used for ray-tracing based rendering.
 
@@ -157,7 +265,8 @@ class GeoLensRender:
         Returns:
             ray (Ray): Ray object. Shape [H, W, spp, 3]
         """
-        wvln = self.primary_wvln if wvln is None else wvln
+        if type(spp) is not int or spp <= 0:
+            raise ValueError("spp must be a positive integer.")
         w, h = self.sensor_size
         W, H = self.sensor_res
         device = self.device
@@ -181,35 +290,21 @@ class GeoLensRender:
             )[1:],
             indexing="xy",
         )
-        z1 = torch.full_like(x1, self.d_sensor.item())
-
-        # Sample second points on the pupil
-        # sensor_res is (W, H) but meshgrid with indexing="xy" gives (H, W) arrays
-        pupilz, pupilr = self.get_exit_pupil()
-        ray_o2 = self.sample_circle(r=pupilr, z=pupilz, shape=(H, W, spp))
-
-        # Form rays
-        ray_o = torch.stack((x1, y1, z1), 2)
-        ray_o = ray_o.unsqueeze(2).repeat(1, 1, spp, 1)  # [H, W, spp, 3]
+        points = torch.stack((x1, y1), dim=-1).unsqueeze(2).expand(H, W, spp, 2)
 
         # Sub-pixel sampling for more realistic rendering
         if sub_pixel:
             delta_ox = (
-                torch.rand(ray_o.shape[:-1], device=device, dtype=self.dtype)
+                -torch.rand(points.shape[:-1], device=device, dtype=self.dtype)
                 * self.pixel_size
             )
             delta_oy = (
-                -torch.rand(ray_o.shape[:-1], device=device, dtype=self.dtype)
+                torch.rand(points.shape[:-1], device=device, dtype=self.dtype)
                 * self.pixel_size
             )
-            delta_oz = torch.zeros_like(delta_ox)
-            delta_o = torch.stack((delta_ox, delta_oy, delta_oz), -1)
-            ray_o = ray_o + delta_o
+            points = points + torch.stack((delta_ox, delta_oy), -1)
 
-        # Form rays
-        ray_d = ray_o2 - ray_o  # shape [H, W, spp, 3]
-        ray = Ray(ray_o, ray_d, wvln, device=device)
-        return ray
+        return self.sample_sensor_points(points, wvln=wvln)
 
     def render_raytracing(self, img, depth=None, spp=SPP_RENDER, vignetting=False):
         """Render an RGB image using ray-tracing rendering.
