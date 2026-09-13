@@ -11,7 +11,6 @@ import os
 import random
 from glob import glob
 
-import cv2 as cv
 import lpips
 import numpy as np
 import torch
@@ -272,12 +271,19 @@ def foc_dist_balanced(d1, d2):
 def create_video_from_images(image_folder, output_video_path, fps=30):
     """Create a video from a folder of images.
 
+    Requires OpenCV, installed separately with `pip install opencv-python`.
+
     Args:
         image_folder (str): Path to the folder containing the images;
             searched recursively for "*.png", ordered by creation time.
         output_video_path (str): Path to save the output .mp4 video (mp4v codec).
         fps (int, optional): Frames per second of the output video. Defaults to 30.
+
+    Raises:
+        ModuleNotFoundError: If OpenCV is not installed.
     """
+    import cv2 as cv
+
     # Get all .png files in the image_folder and its subfolders
     images = glob(os.path.join(image_folder, "**/*.png"), recursive=True)
     # images.sort()  # Sort the images by name

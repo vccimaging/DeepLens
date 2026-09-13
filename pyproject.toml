@@ -40,7 +40,6 @@ classifiers = [
 dependencies = [
     "torch>=2.10",
     "torchvision>=0.25",
-    "opencv-python>=4.8.0",
     "matplotlib>=3.7.0",
     "scikit-image>=0.20.0",
     "lpips>=0.1.4",
