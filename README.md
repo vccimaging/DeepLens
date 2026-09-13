@@ -137,6 +137,37 @@ python -m scripts.1_design_geolens
 
 The optional [Model Context Protocol](https://modelcontextprotocol.io/) server lets an agent discover and call local DeepLens analysis tools. The agent starts a Python process over stdio; no hosted endpoint or LLM API key is required by the server.
 
+### One-command installation and registration
+
+Distribute the server through the `deeplens-core` Python package; a hosted DeepLens service is not needed. The commands below require [uv](https://docs.astral.sh/uv/getting-started/installation/) and the corresponding client CLI on `PATH`. They use macOS/Linux shell syntax. Run the command from the existing directory containing your lens JSON files; that directory becomes the server's fixed workspace.
+
+**Release status:** The MCP interface in this checkout is not yet available in the published PyPI package. These PyPI commands require a new release containing the `mcp` extra and `deeplens-mcp` entry point. Until then, use the source-checkout instructions below.
+
+For Codex desktop, CLI, or IDE on the same host:
+
+```bash
+uv tool install --python 3.12 'deeplens-core[mcp]' && codex mcp add deeplens -- "$(uv tool dir --bin)/deeplens-mcp" --workspace "$PWD"
+```
+
+For Claude Code, registered for your user account:
+
+```bash
+uv tool install --python 3.12 'deeplens-core[mcp]' && claude mcp add --scope user deeplens -- "$(uv tool dir --bin)/deeplens-mcp" --workspace "$PWD"
+```
+
+`uv tool install` prepares an isolated Python environment and installs the dependencies before the agent connects. Registration saves an absolute executable path, so desktop apps do not depend on your activated shell environment. CPU and float64 are the server defaults; Claude Code defaults to stdio. For release-specific instructions, pin the tested package version in the installation command.
+
+If DeepLens is already installed, only registration is needed:
+
+```bash
+codex mcp add deeplens -- "$(uv tool dir --bin)/deeplens-mcp" --workspace "$PWD"
+claude mcp add --scope user deeplens -- "$(uv tool dir --bin)/deeplens-mcp" --workspace "$PWD"
+```
+
+In Codex desktop, open **Settings → MCP servers**, then restart the connection after registration. Codex clients on the same host share their MCP configuration. In Claude Code, restart the session or reconnect through `/mcp`. Check that `deeplens` connects and exposes the six tools below. Installation and registration are handled by the shell command; reconnection is an action in the running client. See the [Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) and [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp).
+
+### Install from a source checkout
+
 From this checkout, activate your Python 3.12+ environment and install:
 
 ```bash
@@ -168,13 +199,12 @@ claude mcp add --transport stdio deeplens -- /absolute/path/to/env/bin/python \
 claude mcp list
 ```
 
-Restart or reconnect your agent after registration, and check `/mcp` in Codex CLI or Claude Code. Then ask:
+Restart or reconnect your agent after registration, and check `/mcp` in Codex CLI or Claude Code. Put a DeepLens JSON prescription named `lens.json` in the configured workspace, then ask:
 
-> Use DeepLens to list examples, inspect `example:singlet`, and show its layout. Compute its geometric PSF on axis and meridional MTF at relative field 0.7, at 550 nm. Explain the sampling settings and any warnings.
+> Use DeepLens to inspect `lens.json` and show its layout. Compute its geometric PSF on axis and meridional MTF at relative field 0.7, at 550 nm. Explain the sampling settings and any warnings.
 
 | Tool | Result |
 | --- | --- |
-| `list_examples` | Bundled synthetic lens examples, including `example:singlet` |
 | `inspect_lens` | Prescription and derived optical properties with units |
 | `plot_layout` | Lens layout and traced rays |
 | `analyze_spots` | Polychromatic spot radii and ray throughput per field |
@@ -194,7 +224,7 @@ Example MCP arguments:
 
 ```json
 {
-  "lens_path": "example:singlet",
+  "lens_path": "lens.json",
   "sensor_size_mm": [6.0, 4.5],
   "resolution_px": [640, 480],
   "focus_distance_mm": 1000.0,

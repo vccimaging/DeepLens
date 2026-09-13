@@ -60,7 +60,6 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         tool.name: tool for tool in (await client.list_tools()).tools
                     }
                     assert set(tools) == {
-                        "list_examples",
                         "inspect_lens",
                         "plot_layout",
                         "analyze_spots",
@@ -73,11 +72,8 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                     assert psf_schema["properties"]["num_rays"]["maximum"] == 16384
                     assert psf_schema["properties"]["kernel_size"]["maximum"] == 128
                     assert tools["compute_psf"].output_schema is not None
-                    examples = await client.call_tool("list_examples", {})
-                    assert not examples.is_error
-                    assert "example:singlet" in json.dumps(examples.structured_content)
                     requests = {
-                        "inspect_lens": {"lens_path": "example:singlet", "seed": 23},
+                        "inspect_lens": {"lens_path": "lens.json", "seed": 23},
                         "plot_layout": {"lens_path": "lens.json", "seed": 23},
                         "analyze_spots": {
                             "lens_path": "lens.json",
@@ -119,6 +115,7 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                             assert base64.b64decode(inline.data) == preview
                         results[name] = payload
                     for arguments in (
+                        {"lens_path": "example:singlet"},
                         {"lens_path": "../private-prescription.json"},
                         {"lens_path": str(external)},
                         {"lens_path": "escape.json"},
@@ -185,6 +182,9 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
 
 def test_invalid_optical_results_are_not_reported_as_perfect(tmp_path, monkeypatch):
     """Adapter rejects invalid energy and maps clipped spot radii to unavailable."""
+    (tmp_path / "lens.json").write_bytes(
+        files("deeplens_mcp").joinpath("examples/singlet.json").read_bytes()
+    )
     server = create_server(tmp_path)
     monkeypatch.setattr(
         GeoLens,
@@ -193,9 +193,7 @@ def test_invalid_optical_results_are_not_reported_as_perfect(tmp_path, monkeypat
             "field_0": {"rms": 0.0, "radius": 0.0, "throughput": 0.0}
         },
     )
-    result = asyncio.run(
-        server.call_tool("analyze_spots", {"lens_path": "example:singlet"})
-    )
+    result = asyncio.run(server.call_tool("analyze_spots", {"lens_path": "lens.json"}))
     payload = result.structured_content
     assert payload["data"]["fields"]["field_0"] == {
         "valid": False,
@@ -211,9 +209,7 @@ def test_invalid_optical_results_are_not_reported_as_perfect(tmp_path, monkeypat
             GeoLens, "psf", lambda *args, value=invalid, **kwargs: value
         )
         with pytest.raises(ToolError, match="No finite PSF energy"):
-            asyncio.run(
-                server.call_tool("compute_psf", {"lens_path": "example:singlet"})
-            )
+            asyncio.run(server.call_tool("compute_psf", {"lens_path": "lens.json"}))
     assert set((tmp_path / ".deeplens-mcp").iterdir()) == before
 
 
