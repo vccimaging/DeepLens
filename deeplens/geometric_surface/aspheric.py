@@ -18,7 +18,7 @@ Reference:
 
 import torch
 
-from .base_surface import EPSILON, Surface
+from .base_surface import EPSILON, Surface, curvature_from_dict
 
 
 class Aspheric(Surface):
@@ -119,8 +119,8 @@ class Aspheric(Surface):
     def init_from_dict(cls, surf_dict):
         """Create an aspheric surface from a serialized dict.
 
-        The base curvature is read from `roc` (radius of curvature [mm],
-        converted to `c = 1/roc`) when present, otherwise from `c` [1/mm].
+        The base curvature comes from `curvature_from_dict`: the exact `c`
+        [1/mm] unless `roc` [mm] was edited away from it (`roc == 0` means flat).
         For legacy data where `use_ai2` is True (or absent), the first
         element of `ai` is interpreted as the 2nd-order coefficient `a2`
         and the rest as `[a4, a6, a8, ...]`.
@@ -133,13 +133,7 @@ class Aspheric(Surface):
         Returns:
             surface (Aspheric): The reconstructed aspheric surface.
         """
-        if "roc" in surf_dict:
-            if surf_dict["roc"] != 0:
-                c = 1 / surf_dict["roc"]
-            else:
-                c = 0.0
-        else:
-            c = surf_dict["c"]
+        c = curvature_from_dict(surf_dict)
 
         ai = surf_dict.get("ai", [])
         ai2_val = None
@@ -529,6 +523,7 @@ class Aspheric(Surface):
             "type": "Aspheric",
             "r": self.r,
             "(c)": c_value,
+            "c": c_value,
             "roc": 0.0 if c_value == 0.0 else 1.0 / c_value,
             "d_next": self.d_next.item(),
             "k": self.k.item(),
