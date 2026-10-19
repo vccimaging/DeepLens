@@ -1,4 +1,4 @@
-"""Start the local DeepLens MCP server with an explicit workspace."""
+"""Start the local DeepLens MCP server for a lens workspace."""
 
 import argparse
 import sys
@@ -8,7 +8,12 @@ from pathlib import Path
 def main():
     """Parse local runtime settings and serve MCP over stdio."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=Path.cwd(),
+        help="lens and artifact directory; defaults to the current directory",
+    )
     parser.add_argument("--device", default="cpu", help="cpu or an available cuda:N")
     parser.add_argument(
         "--precision", choices=("float32", "float64"), default="float64"

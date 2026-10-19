@@ -19,7 +19,6 @@ from mcp.client.stdio import stdio_client
 from mcp.server.mcpserver.exceptions import ToolError
 
 from deeplens import GeoLens
-from deeplens_mcp.prescription import validate_prescription
 from deeplens_mcp.server import create_server
 
 
@@ -147,15 +146,12 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
     saved_mtf = np.loadtxt(
         results["compute_mtf"]["artifacts"]["mtf_csv"], delimiter=",", skiprows=1
     )
-    normalized = tmp_path / "normalized.json"
-    prescription = validate_prescription(raw)
-    prescription["obj_depth"] = -settings["object_distance_mm"]
-    normalized.write_text(json.dumps(prescription, allow_nan=False))
     # Constructor sampling consumes RNG too; seed before creating the comparison lens.
     with torch.no_grad(), torch.random.fork_rng():
         torch.manual_seed(settings["seed"])
         np.random.seed(settings["seed"])
-        lens = GeoLens(str(normalized), device="cpu", dtype=torch.float64)
+        lens = GeoLens(str(source), device="cpu", dtype=torch.float64)
+        lens.obj_depth = -settings["object_distance_mm"]
         direct_psf = lens.psf(
             [0.0, -0.3, -settings["object_distance_mm"]],
             wvln=settings["wavelength_nm"] / 1000,
@@ -177,6 +173,29 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                 mtf["sagittal"],
             ]
         ),
+    )
+
+
+@pytest.mark.parametrize(
+    "lens_file",
+    [
+        "datasets/lenses/camera/rf16mm_f2.8.json",
+        "datasets/lenses/pancake/pancake.json",
+        "datasets/lenses/hybridlens/a489_doe.json",
+        "datasets/lenses/camera/ef35mm_f2.0.zmx",
+    ],
+)
+def test_native_lens_formats_are_inspected(tmp_path, lens_file):
+    """Every file GeoLens reads natively, including Zemax, is accepted."""
+    source = Path(lens_file)
+    (tmp_path / source.name).write_bytes(source.read_bytes())
+    server = create_server(tmp_path)
+    result = asyncio.run(server.call_tool("inspect_lens", {"lens_path": source.name}))
+    payload = result.structured_content
+    assert payload["data"]["surface_count"] == len(payload["data"]["surfaces"]) > 0
+    exported = GeoLens(payload["artifacts"]["lens_json"], dtype=torch.float64)
+    assert float(exported.foclen) == pytest.approx(
+        payload["data"]["focal_length_mm"], rel=1e-3
     )
 
 

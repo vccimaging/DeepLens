@@ -139,7 +139,7 @@ The optional [Model Context Protocol](https://modelcontextprotocol.io/) server l
 
 ### One-command installation and registration
 
-Distribute the server through the `deeplens-core` Python package; a hosted DeepLens service is not needed. The commands below require [uv](https://docs.astral.sh/uv/getting-started/installation/) and the corresponding client CLI on `PATH`. They use macOS/Linux shell syntax. Run the command from the existing directory containing your lens JSON files; that directory becomes the server's fixed workspace.
+Distribute the server through the `deeplens-core` Python package; a hosted DeepLens service is not needed. The commands below require [uv](https://docs.astral.sh/uv/getting-started/installation/) and the corresponding client CLI on `PATH`. They use macOS/Linux shell syntax. Without `--workspace`, the server uses the directory the client starts it in: Claude Code starts it in your current project, so one user-scope registration works in every project. The Codex commands pin the workspace to the directory you run them from.
 
 **Release status:** The MCP interface in this checkout is not yet available in the published PyPI package. These PyPI commands require a new release containing the `mcp` extra and `deeplens-mcp` entry point. Until then, use the source-checkout instructions below.
 
@@ -152,7 +152,7 @@ uv tool install --python 3.12 'deeplens-core[mcp]' && codex mcp add deeplens -- 
 For Claude Code, registered for your user account:
 
 ```bash
-uv tool install --python 3.12 'deeplens-core[mcp]' && claude mcp add --scope user deeplens -- "$(uv tool dir --bin)/deeplens-mcp" --workspace "$PWD"
+uv tool install --python 3.12 'deeplens-core[mcp]' && claude mcp add --scope user deeplens -- "$(uv tool dir --bin)/deeplens-mcp"
 ```
 
 `uv tool install` prepares an isolated Python environment and installs the dependencies before the agent connects. Registration saves an absolute executable path, so desktop apps do not depend on your activated shell environment. CPU and float64 are the server defaults; Claude Code defaults to stdio. For release-specific instructions, pin the tested package version in the installation command.
@@ -161,7 +161,7 @@ If DeepLens is already installed, only registration is needed:
 
 ```bash
 codex mcp add deeplens -- "$(uv tool dir --bin)/deeplens-mcp" --workspace "$PWD"
-claude mcp add --scope user deeplens -- "$(uv tool dir --bin)/deeplens-mcp" --workspace "$PWD"
+claude mcp add --scope user deeplens -- "$(uv tool dir --bin)/deeplens-mcp"
 ```
 
 In Codex desktop, open **Settings → MCP servers**, then restart the connection after registration. Codex clients on the same host share their MCP configuration. In Claude Code, restart the session or reconnect through `/mcp`. Check that `deeplens` connects and exposes the six tools below. Installation and registration are handled by the shell command; reconnection is an action in the running client. See the [Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) and [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp).
@@ -199,7 +199,7 @@ claude mcp add --transport stdio deeplens -- /absolute/path/to/env/bin/python \
 claude mcp list
 ```
 
-Restart or reconnect your agent after registration, and check `/mcp` in Codex CLI or Claude Code. Put a DeepLens JSON prescription named `lens.json` in the configured workspace, then ask:
+Restart or reconnect your agent after registration, and check `/mcp` in Codex CLI or Claude Code. Put a lens file such as `lens.json` (DeepLens JSON, Zemax `.zmx`, or Code V `.seq`) in the workspace, then ask:
 
 > Use DeepLens to inspect `lens.json` and show its layout. Compute its geometric PSF on axis and meridional MTF at relative field 0.7, at 550 nm. Explain the sampling settings and any warnings.
 
@@ -212,7 +212,7 @@ Restart or reconnect your agent after registration, and check `/mcp` in Codex CL
 | `compute_mtf` | Meridional-field tangential and sagittal MTF curves |
 | `generate_camera_rays` | Camera-local rays, validity, pixel mapping, and geometric weights for an external renderer |
 
-The server accepts centered, untilted, circular refractive DeepLens JSON files inside the workspace, with `Aperture`, `Stop`, `Plane`, `Spheric`, and `Aspheric` surfaces. Use `wavelength_nm` for monochromatic calculations and positive `object_distance_mm` for object distance; omitting the distance uses the prescription. `field_xy` gives normalized sensor x/y coordinates for PSF. MTF maps `relative_field` in [0, 1] to normalized sensor y = -relative_field, so 1 means the nominal sensor half-height. Spot analysis follows the existing library's meridional angles up to the real half-diagonal FoV and reports each angle in degrees; its field fractions differ from MTF's. A `seed` controls repeatable sampling.
+The server accepts any lens file inside the workspace that `GeoLens` loads (`.json`, `.zmx`, or `.seq`, at most 1 MiB). `inspect_lens` also saves the lens as native DeepLens JSON, which converts Zemax and Code V files. Use `wavelength_nm` for monochromatic calculations and positive `object_distance_mm` for object distance; omitting the distance uses the prescription. `field_xy` gives normalized sensor x/y coordinates for PSF. MTF maps `relative_field` in [0, 1] to normalized sensor y = -relative_field, so 1 means the nominal sensor half-height. Spot analysis follows the existing library's meridional angles up to the real half-diagonal FoV and reports each angle in degrees; its field fractions differ from MTF's. A `seed` controls repeatable sampling.
 
 Analysis calculations are bounded: at most 16,384 PSF rays per field and wavelength, a 128 × 128 PSF kernel, and nine spot fields. Results include numerical summaries and PNG previews where applicable; full artifacts are saved under `<workspace>/.deeplens-mcp`. Zero surviving rays are reported as unavailable measurements. Lens files are read only. Optimization, coherent PSF, arbitrary code execution, and hosted access are outside the MCP interface's scope. The examples above use CPU; they make no CUDA performance claim. Tool results passed to an agent's hosted model may leave your machine.
 

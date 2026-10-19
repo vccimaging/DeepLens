@@ -28,7 +28,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 import deeplens_mcp.server as server_module
 from deeplens import GeoLens
 from deeplens_mcp.camera import camera_tile, raster_samples, trace_camera_bundle
-from deeplens_mcp.prescription import validate_prescription
 
 
 def _settings(**overrides):
@@ -171,9 +170,7 @@ def test_camera_stdio_artifacts_and_direct_optical_parity(tmp_path):
 
     # Compare the emitted artifact against the primitive sampler and actual lens
     # trace, without using trace_camera_bundle to generate the expected rays.
-    normalized = tmp_path / "normalized.json"
-    normalized.write_text(json.dumps(validate_prescription(raw), allow_nan=False))
-    lens = _lens(normalized)
+    lens = _lens(source)
     # Optical pupil fitting must use the renderer's physical active sensor,
     # even when the requested raster has non-square pixels.
     lens.sensor_size = (4.0, 2.0)
@@ -230,7 +227,7 @@ def test_ray_cap_precedes_prescription_loading(tmp_path, monkeypatch):
     def unexpected_read(*args):
         pytest.fail("Oversized camera request read a prescription")
 
-    monkeypatch.setattr(server_module, "read_prescription", unexpected_read)
+    monkeypatch.setattr(server_module, "read_lens_file", unexpected_read)
     with pytest.raises(ToolError, match="65536 rays"):
         asyncio.run(
             server.call_tool(

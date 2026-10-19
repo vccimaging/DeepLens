@@ -16,7 +16,7 @@ F-stop alone cannot replace the lens prescription.
 
 | Argument | Meaning |
 | --- | --- |
-| `lens_path` | Validated workspace JSON prescription or packaged `example:` lens. The prescription supplies the focal length and physical aperture. |
+| `lens_path` | Workspace lens file (`.json`, `.zmx`, or `.seq`) that `GeoLens` loads. The lens supplies the focal length and physical aperture. |
 | `sensor_size_mm: [W, H]` | **Active** sensor area in millimetres, after the renderer resolves sensor fit and pixel aspect. Independent horizontal and vertical pixel pitches are supported. |
 | `resolution_px: [W, H]` | Full output dimensions after render-resolution scaling, each 1–65,536. These remain the full dimensions when exporting a tile. |
 | `focus_distance_mm` | Required. Positive **axial** distance from the first lens surface's on-axis vertex toward the scene, or JSON `null` for infinity. Focusing moves the sensor; it does not change lens surfaces or camera pose. |
