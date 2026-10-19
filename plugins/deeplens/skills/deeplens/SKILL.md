@@ -147,11 +147,13 @@ Run: `python optimize_lens.py lens.json results/opt-01 --iterations 2000 > resul
 over its first 100 iterations, then decays it on a cosine schedule. What to
 expect (A100 runs, 2026-10-19):
 
-- From flat surfaces (the example above, 5,000 iterations, run with a
-  20-iteration warmup), spot RMS fell from 1,130 µm to 17 / 25 / 37 µm
-  (axis / half / full field, edge throughput 0.86) and flattened after about
-  2,000 iterations; focal length, F-number, and FoV ended 7-14% off target.
-  Report such a result as a starting design, not a finished lens.
+- From flat surfaces (the example above, 5,000 iterations), spot RMS fell from
+  1,130 µm to 17 / 25 / 57 µm at the target fields (axis / half / full field,
+  edge throughput 0.55), and the focal length ended 15% long, so F/# was 15%
+  high (F/2.18) and FoV 6% narrow (79.6°). The likely cause: only the
+  distortion penalty ties the focal length to the target, and it ignores the
+  first 10% of error for cellphone-size sensors (2% for larger ones). Report
+  such a result as a starting design, not a finished lens.
 - Refining an already good lens can make it worse: 2,000 iterations of this
   recipe on `cellphone80deg.json` took its spot RMS from 6.3 / 4.7 / 14.5 µm
   to 3.9 / 14.6 / 105 µm, sharper on axis and much worse at the edge, which
