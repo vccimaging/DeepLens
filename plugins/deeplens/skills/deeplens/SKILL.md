@@ -397,8 +397,9 @@ check, then loosen a bound or change the lens, and repeat.
 | --- | --- |
 | Loss still falling at the end of the run | Continue from `final_lens.json` with more iterations |
 | Spot RMS grew, or the lens collapsed | Restart from the best checkpoint with `--lr-scale 0.1` |
-| f, F#, or FoV off target | Tighten `distortion_max` (untested; it also limits real distortion), and check that `ttl_max` and `bfl_min` leave room for the focal length |
-| A bound term above 0 | That bound fights the design: loosen it if it is flexible, otherwise give it room (more length, another element) |
+| f, F#, or FoV off target | Tighten `distortion_max`; it also limits real distortion. In one trial, 0.10 to 0.02 cut a +16.5% focal-length error to +4.2% in one round. Check that `ttl_max` and `bfl_min` leave room for the focal length |
+| A bound term above 0 | That bound fights the design: loosen it if it is flexible, otherwise give it room (more length, another element). Bounds are soft: in the trial, `ttl_max=7.3` held a 10.6 mm lens to 8.6 mm over two rounds, never to 7.3 |
+| Edge throughput falls while the edge spot shrinks | The optimizer is vignetting the edge field: the spot loss counts only surviving rays, and no term protects throughput. Return the best checkpoint that meets the throughput minimum, and tell the user |
 | Targets met and bounds satisfied, but spots too large | Add freedom: make a surface aspheric, add an element, or use `--optim-mat` |
 
 To change the lens between rounds:
