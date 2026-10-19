@@ -144,19 +144,20 @@ print(json.dumps({
 
 Run: `python optimize_lens.py lens.json results/opt-01 --iterations 2000 > results/opt-01.txt 2>&1`.
 `optimize` warms the learning rate up
-over its first 20 iterations, then decays it on a cosine schedule. What to
+over its first 100 iterations, then decays it on a cosine schedule. What to
 expect (A100 runs, 2026-10-19):
 
-- From flat surfaces (the example above, 5,000 iterations), spot RMS fell from
-  1,130 µm to 17 / 25 / 37 µm (axis / half / full field, edge throughput
-  0.86) and flattened after about 2,000 iterations; focal length, F-number,
-  and FoV ended 7-14% off target. Report such a result as a starting design,
-  not a finished lens.
-- Refining an already good lens can destroy it: 2,000 iterations of this
-  recipe on `cellphone80deg.json` took its spot RMS from 6 / 5 / 15 µm to
-  over 700 µm in every field, and the lens had collapsed by iteration 200.
-  Check the `iter<N>.json` checkpoints early, stop a run that gets worse,
-  and return the best checkpoint, or the input if none is better.
+- From flat surfaces (the example above, 5,000 iterations, run with a
+  20-iteration warmup), spot RMS fell from 1,130 µm to 17 / 25 / 37 µm
+  (axis / half / full field, edge throughput 0.86) and flattened after about
+  2,000 iterations; focal length, F-number, and FoV ended 7-14% off target.
+  Report such a result as a starting design, not a finished lens.
+- Refining an already good lens can make it worse: 2,000 iterations of this
+  recipe on `cellphone80deg.json` took its spot RMS from 6.3 / 4.7 / 14.5 µm
+  to 3.9 / 14.6 / 105 µm, sharper on axis and much worse at the edge, which
+  never beat the input at any checkpoint. Check the `iter<N>.json`
+  checkpoints early, stop a run that gets worse, and return the best
+  checkpoint, or the input if none is better.
 
 ### B. Analyze a lens
 
