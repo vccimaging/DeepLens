@@ -1,6 +1,6 @@
 ---
 name: deeplens
-description: Design, optimize, and analyze refractive camera lenses with the DeepLens Python library (differentiable ray tracing). Use when the user wants to optimize or refine a lens, design a lens from targets (focal length, FoV, F-number), convert Zemax .zmx or Code V .seq files, or compute spot size, PSF, MTF, distortion, or layouts for a lens file.
+description: Design, optimize, and analyze refractive camera lenses with the DeepLens Python library (differentiable ray tracing). Use when the user wants to optimize or refine a lens, design a lens from targets (focal length, FoV, F-number), convert Zemax .zmx or Code V .seq files, or report spot diagrams, spot size, MTF, PSF, or layouts for a lens file.
 ---
 
 # DeepLens lens design and analysis
@@ -15,10 +15,10 @@ quick read-only analysis.
 | Task | Use |
 | --- | --- |
 | Quick look: properties, layout, spot, PSF, MTF of an existing file | MCP tools `inspect_lens`, `plot_layout`, `analyze_spots`, `compute_psf`, `compute_mtf`, if connected |
-| Refine an existing lens | Python, recipe A |
-| Design from targets (no starting lens) | Python, recipe B |
+| Optimize: refine an existing lens, or design one from targets | Python, recipe A, on a GPU |
+| Analysis report: spot diagrams, spot size by region, MTF, PSF | Python, recipe B |
 | Convert `.zmx`/`.seq` to DeepLens JSON, or back | Python, recipe C (or `inspect_lens`, which saves native JSON) |
-| Any other analysis, plot, or custom loss | Python, using the API below |
+| Anything else | Python, using the API in section 5 |
 
 The MCP tools never optimize or modify lenses. If they are missing, the
 server is not installed or not on the client's PATH. Install it with
@@ -32,18 +32,17 @@ Check first: `python -c "import deeplens, torch; print(deeplens.__file__, torch.
 
 - DeepLens needs Python 3.12. Install with `pip install deeplens-core`, or
   inside a DeepLens checkout with `pip install -e .`.
-- The repository (not the pip package) holds the example lenses in
-  `datasets/lenses/` and the design scripts in `scripts/`. Clone
-  `https://github.com/vccimaging/DeepLens` when you need them; run scripts from
-  the repository root as modules, e.g. `python -m scripts.1_design_geolens`.
+- The repository (not the pip package) holds example lenses in
+  `datasets/lenses/`. Clone `https://github.com/vccimaging/DeepLens` when you
+  need them. `scripts/1_design_geolens.py` there is the reference
+  optimization example.
 - `GeoLens()` uses CUDA when available, otherwise CPU.
 
-**Budget the run before starting it.** On a laptop CPU, one `optimize`
-iteration of a cellphone lens takes about 4 s, so 300 iterations take about
-20 minutes. The example scripts run 5,000-10,000 iterations, which needs a GPU.
-On CPU, run a few hundred iterations at most and say so; offer a GPU machine
-for more. `optimize` warms the learning rate up over a fixed 100 iterations,
-so runs shorter than about 300 iterations are mostly warmup.
+**Optimization runs on a CUDA GPU.** Recipe A stops if none is available. On
+CPU one `optimize` iteration of a cellphone lens takes about 4 s, so use
+`--device cpu` only for a smoke test of a few iterations, and say so. Without
+a local GPU, tell the user and offer to run on their GPU machine. Analysis
+(recipe B and the MCP tools) runs fine on CPU.
 
 ## 3. Conventions
 
@@ -52,6 +51,8 @@ so runs shorter than about 300 iterations are mostly warmup.
   `float("inf")` for infinity where a method takes `depth`.
 - `lens.rfov` is the half-diagonal field of view in **radians**;
   `lens.r_sensor` is the half-diagonal sensor size in mm.
+- Normalized sensor coordinates `x, y` lie in [-1, 1]; `y = 1` is the sensor
+  half-height, not the corner. PSF points and MTF relative fields use them.
 - `lens.foclen` (mm), `lens.fnum`, and `lens.rfov` are recomputed from the
   surfaces by `post_computation()`. Change them with `set_fnum`,
   `set_target_fov_fnum`, or `refocus`, not by assignment.
@@ -63,36 +64,72 @@ so runs shorter than about 300 iterations are mostly warmup.
 Write the script into the user's project (not into the DeepLens package), run
 it in the background, and keep its output directory.
 
-### A. Refine an existing lens
+### A. Optimize a lens
+
+Start from an existing lens file. To design from targets, first create a
+starting point with flat surfaces and random glasses:
 
 ```python
-"""Refine a lens with DeepLens and report before/after spot size."""
+from deeplens.geolens_pkg import create_lens
 
+# fov is the full diagonal FoV in degrees; bfl and thickness are in mm.
+create_lens(
+    foclen=6.1, fov=85.0, fnum=1.9, bfl=0.97, thickness=7.3,
+    surf_list=[["Aperture"], ["Aspheric", "Aspheric"], ["Aspheric", "Aspheric"],
+               ["Aspheric", "Aspheric"], ["Aspheric", "Aspheric"]],
+    save_dir="results/start",
+)  # writes results/start/starting_point_*.json and a layout PNG
+```
+
+Then optimize; pass `--fov` and `--fnum` to hold those targets:
+
+```python
+"""Optimize a lens with DeepLens on a GPU and report before/after spot size."""
+
+import argparse
 import json
 import math
-import sys
+
+import torch
 
 from deeplens import GeoLens
 from deeplens.utils import set_seed
 
-src, out, iterations = sys.argv[1], sys.argv[2], int(sys.argv[3])
+parser = argparse.ArgumentParser()
+parser.add_argument("lens")
+parser.add_argument("out")
+parser.add_argument("--iterations", type=int, default=1000)
+parser.add_argument("--fov", type=float, help="target full diagonal FoV [deg]")
+parser.add_argument("--fnum", type=float, help="target F-number")
+parser.add_argument("--optim-mat", action="store_true", help="also optimize glasses")
+parser.add_argument("--device", default="cuda")
+args = parser.parse_args()
+if (args.fov is None) != (args.fnum is None):
+    parser.error("pass both --fov and --fnum, or neither")
+if args.device.startswith("cuda") and not torch.cuda.is_available():
+    raise SystemExit("No CUDA GPU found: run lens optimization on a GPU machine.")
+
 set_seed(0)
-lens = GeoLens(filename=src)
+lens = GeoLens(filename=args.lens, device=args.device)
 before = lens.analysis_spot(num_field=3)
+if args.fov is not None:
+    lens.set_target_fov_fnum(rfov=math.radians(args.fov / 2), fnum=args.fnum)
 
 # lrs are learning rates for [thickness, curvature, conic, aspheric] parameters.
 lens.optimize(
     lrs=[1e-3, 1e-3, 1e-3, 1e-4],
-    iterations=iterations,
-    test_per_iter=max(iterations // 10, 1),
+    iterations=args.iterations,
+    test_per_iter=max(args.iterations // 20, 1),
     shape_control=True,
-    optim_mat=False,
-    result_dir=out,
+    optim_mat=args.optim_mat,
+    result_dir=args.out,
 )
 lens.prune_surf()
+if args.optim_mat:
+    lens.match_materials()  # snap optimized index/Abbe values to catalog glasses
 lens.post_computation()
-lens.write_lens_json(f"{out}/final_lens.json")
-lens.analysis(save_name=f"{out}/final_lens", full_eval=True)
+lens.write_lens_json(f"{args.out}/final_lens.json")
+lens.analysis(save_name=f"{args.out}/final_lens", full_eval=True)
 after = lens.analysis_spot(num_field=3)
 print(json.dumps({
     "before_um": before,
@@ -103,37 +140,87 @@ print(json.dumps({
 }, indent=2))
 ```
 
-Run: `python refine_lens.py lens.json results/refine-01 300 > results/refine-01.txt 2>&1`.
+Run: `python optimize_lens.py lens.json results/opt-01 --iterations 2000 > results/opt-01.txt 2>&1`.
+Use 1,000-10,000 iterations on a
+GPU (`scripts/1_design_geolens.py` uses 10,000). `optimize` warms the learning
+rate up over its first 20 iterations, then decays it on a cosine schedule.
+A design from flat surfaces needs more iterations than a refinement; report
+it as a starting design and check its layout before claiming success.
 
-To hold design targets during refinement, call
-`lens.set_target_fov_fnum(rfov=<half-diagonal FoV in rad>, fnum=<F/#>)` before
-`optimize`. `optim_mat=True` also optimizes glass index and Abbe number; then
-call `lens.match_materials()` before saving so the glasses are real catalog
-glasses.
+### B. Analyze a lens
 
-### B. Design from targets
+Spot diagrams, spot size by field and by sensor region, MTF, and PSF:
 
-From-scratch design needs the curriculum in `scripts/2_autolens_rms.py`
-(`optimize` alone does not grow the aperture and usually fails from flat
-surfaces). In a DeepLens checkout:
+```python
+"""Report spot diagrams, spot size by region, MTF, and PSF for one lens."""
 
-1. Install the script dependencies, which `pip install -e .` does not cover:
-   `pip install -r requirements.txt opencv-python`.
-2. Set the target block in `configs/2_auto_lens_design.yml`: `foclen` (mm),
-   `fov` (full diagonal, degrees), `fnum`, `bfl` and `thickness` (mm),
-   `surf_list` (elements as surface-type lists plus one `["Aperture"]`), and
-   `lrs`. The commented blocks there are worked examples to start from.
-3. Run `python -m scripts.2_autolens_rms` from the repository root, on a GPU.
-4. Results land in `results/<timestamp>-AutoLens-RMS-<tag>/`:
-   `curriculum_final.json`, `fine-tune/`, and `final_lens.json` plus its plots.
-   The last step writes `autolens.mp4`, which is why OpenCV is needed.
+import json
+import os
+import sys
 
-For a small CPU experiment, call `create_lens(fov=..., fnum=..., bfl=...,
-foclen=..., thickness=..., surf_list=..., save_dir=out)` from
-`deeplens.geolens_pkg` to get a starting point (it saves
-`starting_point_*.json` and a layout PNG in `save_dir`), then
-`lens.set_target_fov_fnum(rfov=math.radians(fov / 2), fnum=...)` and recipe A
-with few iterations. Report the result as a starting point, not a design.
+import numpy as np
+import torch
+
+from deeplens import GeoLens
+
+torch.set_grad_enabled(False)
+src, out = sys.argv[1], sys.argv[2]
+os.makedirs(out, exist_ok=True)
+lens = GeoLens(filename=src)
+depth = lens.obj_depth  # object distance [mm], negative; set it for close objects
+
+lens.draw_layout(f"{out}/layout.png", depth=depth)
+
+# Spot diagrams: a radial slice of fields, and a 5x5 grid over the sensor.
+lens.draw_spot_radial(f"{out}/spot_radial.png", num_fov=5, depth=depth)
+lens.draw_spot_map(f"{out}/spot_map.png", num_grid=5, depth=depth)
+
+# Spot size by field angle, axis to full diagonal field, RGB pooled [um].
+fields = lens.analysis_spot(num_field=5, depth=depth)
+
+# Spot size by sensor region: 9x9 polychromatic RMS map about the green
+# centroid [um]. Corner cells sit at about 94% of the sensor corner.
+rms = (lens.rms_map_rgb(num_grid=9, depth=depth) ** 2).mean(0).sqrt() * 1000
+rms = rms.cpu().numpy()
+np.save(f"{out}/rms_map_um.npy", rms)
+regions = {
+    "center": rms[4, 4],
+    "edge_midpoints": rms[[4, 4, 0, 8], [0, 8, 4, 4]].mean(),
+    "corners": rms[[0, 0, 8, 8], [0, 8, 0, 8]].mean(),
+    "worst": rms.max(),
+}
+
+# MTF: RGB tangential/sagittal curves at relative fields along sensor y,
+# plus primary-wavelength values at fractions of the sensor Nyquist frequency.
+rel_fields = [0.0, 0.5, 0.7, 1.0]
+lens.draw_mtf(f"{out}/mtf.png", relative_fov_list=rel_fields, depth_list=[depth])
+nyquist = 0.5 / lens.pixel_size  # cycles/mm
+mtf = {}
+for rel in rel_fields:
+    psf = lens.psf(points=[0.0, -rel, depth], ks=128, recenter=True)
+    freq, tan, sag = lens.psf2mtf(psf, pixel_size=lens.pixel_size)
+    mtf[f"y{rel}"] = {
+        f"{f:.0f}_cyc_per_mm": [round(float(np.interp(f, freq, c)), 3) for c in (tan, sag)]
+        for f in (nyquist / 4, nyquist / 2)
+    }
+
+# PSF: RGB PSFs from center to corner, and a 5x5 map over the sensor.
+lens.draw_psf_radial(M=5, depth=depth, ks=64, save_name=f"{out}/psf_radial.png")
+lens.draw_psf_map(grid=(5, 5), ks=64, depth=depth, save_name=f"{out}/psf_map.png")
+
+print(json.dumps({
+    "foclen_mm": float(lens.foclen),
+    "fnum": float(lens.fnum),
+    "full_fov_deg": float(np.degrees(2 * float(lens.rfov))),
+    "spot_by_field_um": fields,
+    "rms_by_region_um": {k: round(float(v), 3) for k, v in regions.items()},
+    "mtf_tan_sag": mtf,
+}, indent=2))
+```
+
+Run: `python analyze_lens.py lens.json results/analysis-01`. Show the PNGs to
+the user (`spot_radial`, `spot_map`, `mtf`, `psf_radial`, `psf_map`,
+`layout`) along with the numbers.
 
 ### C. Convert formats
 
@@ -152,10 +239,8 @@ Unsupported Zemax surface types (for example `PARAXIAL`) raise
 | Call | Result |
 | --- | --- |
 | `lens.analysis(save_name, full_eval=True)` | Layout, spot, MTF, distortion, vignetting PNGs with that prefix |
-| `lens.analysis_spot(num_field=3)` | `{"fov0.0": {"rms", "radius", "throughput"}, ...}`, radii in µm |
-| `lens.draw_layout(path, depth=lens.obj_depth)` | Lens layout with rays |
-| `lens.psf(points=[x, y, depth], wvln=0.587, ks=64)` | PSF; `x`, `y` are normalized sensor coordinates in [-1, 1] |
-| `lens.draw_mtf(save_name, relative_fov_list=[0.0, 0.7, 1.0])` | MTF grid PNG |
+| `lens.psf(points=[x, y, depth], wvln=0.587, ks=64)` | PSF array summing to 1; `model="coherent"` for wave optics |
+| `lens.rms_map(num_grid, depth, wvln)` | Single-wavelength RMS map [mm] and centroids |
 | `lens.calc_distortion_radial()` | Radial distortion values |
 | `lens.refocus(foc_dist=-1000.0)` | Moves the sensor to focus at that depth |
 | `lens.set_fnum(2.0)` | Resizes the stop to reach the F-number |
@@ -175,5 +260,4 @@ Read the docstrings (`help(GeoLens.optimize)`) before using anything else.
 - Check the design against the targets: `foclen`, `fnum`, full FoV, total
   length, and the layout plot for overlapping or knife-edge elements.
 - Report the saved lens path, the iteration count and device, and the numbers.
-  A short CPU run is a refinement step; say what a longer GPU run would add.
 - Never overwrite the user's input lens; write new files.
