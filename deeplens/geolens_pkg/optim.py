@@ -666,9 +666,10 @@ class GeoLensOptim:
     ):
         """Optimise the lens by minimising RGB RMS spot errors.
 
-        Runs a curriculum-learning training loop with Adam optimiser and cosine
-        annealing. Periodically evaluates the lens, saves intermediate results,
-        and optionally corrects surface shapes.
+        Runs a curriculum-learning training loop with Adam optimiser, a
+        20-iteration linear learning-rate warmup, and cosine annealing.
+        Periodically evaluates the lens, saves intermediate results, and
+        optionally corrects surface shapes.
 
         Args:
             lrs (list, optional): Learning rates for [d_next, c, k, a] parameter groups.
@@ -731,7 +732,7 @@ class GeoLensOptim:
         # Optimizer and scheduler
         optimizer = self.get_optimizer(lrs, optim_mat=optim_mat)
         scheduler = get_cosine_schedule_with_warmup(
-            optimizer, num_warmup_steps=100, num_training_steps=iterations
+            optimizer, num_warmup_steps=20, num_training_steps=iterations
         )
 
         # Training loop
