@@ -38,11 +38,13 @@ Check first: `python -c "import deeplens, torch; print(deeplens.__file__, torch.
   optimization example.
 - `GeoLens()` uses CUDA when available, otherwise CPU.
 
-**Optimization runs on a CUDA GPU.** Recipe A stops if none is available. On
-CPU one `optimize` iteration of a cellphone lens takes about 4 s, so use
-`--device cpu` only for a smoke test of a few iterations, and say so. Without
-a local GPU, tell the user and offer to run on their GPU machine. Analysis
-(recipe B and the MCP tools) runs fine on CPU.
+**Optimization runs on a CUDA GPU.** Recipe A stops if none is available. One
+`optimize` iteration of a cellphone lens takes about 0.9 s on an A100,
+including the periodic checkpoints (2,000 iterations take about 30 minutes),
+and about 4 s on a laptop CPU. Use `--device cpu` only for a smoke test of a
+few iterations, and say so. Without a local GPU, tell the user and offer to
+run on their GPU machine. Analysis (recipe B and the MCP tools) runs fine on
+CPU.
 
 ## 3. Conventions
 
@@ -141,11 +143,20 @@ print(json.dumps({
 ```
 
 Run: `python optimize_lens.py lens.json results/opt-01 --iterations 2000 > results/opt-01.txt 2>&1`.
-Use 1,000-10,000 iterations on a
-GPU (`scripts/1_design_geolens.py` uses 10,000). `optimize` warms the learning
-rate up over its first 20 iterations, then decays it on a cosine schedule.
-A design from flat surfaces needs more iterations than a refinement; report
-it as a starting design and check its layout before claiming success.
+`optimize` warms the learning rate up
+over its first 20 iterations, then decays it on a cosine schedule. What to
+expect (A100 runs, 2026-10-19):
+
+- From flat surfaces (the example above, 5,000 iterations), spot RMS fell from
+  1,130 µm to 17 / 25 / 37 µm (axis / half / full field, edge throughput
+  0.86) and flattened after about 2,000 iterations; focal length, F-number,
+  and FoV ended 7-14% off target. Report such a result as a starting design,
+  not a finished lens.
+- Refining an already good lens can destroy it: 2,000 iterations of this
+  recipe on `cellphone80deg.json` took its spot RMS from 6 / 5 / 15 µm to
+  over 700 µm in every field, and the lens had collapsed by iteration 200.
+  Check the `iter<N>.json` checkpoints early, stop a run that gets worse,
+  and return the best checkpoint, or the input if none is better.
 
 ### B. Analyze a lens
 
