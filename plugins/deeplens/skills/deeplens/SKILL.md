@@ -1,6 +1,6 @@
 ---
 name: deeplens
-description: Design, optimize, and analyze refractive camera lenses with the DeepLens Python library (differentiable ray tracing). Use when the user wants to optimize or refine a lens, design a lens from targets (focal length, FoV, F-number), convert Zemax .zmx or Code V .seq files, or report spot diagrams, spot size, MTF, PSF, or layouts for a lens file.
+description: Design, optimize, and analyze refractive lens systems (camera, phone, objective, eyepiece, and other centered sequential lenses) with the DeepLens Python library (differentiable ray tracing). Use when the user wants to optimize or refine a lens, design a lens from targets (focal length, FoV, F-number), convert Zemax .zmx or Code V .seq files, or report spot diagrams, spot size, MTF, PSF, or layouts for a lens file.
 ---
 
 # DeepLens lens design and analysis
@@ -10,7 +10,22 @@ rays, reports optical metrics, and optimizes its own surfaces by gradient
 descent. Use the library from Python; use the `deeplens` MCP tools only for
 quick read-only analysis.
 
-## 1. Pick the path
+## 1. Check feasibility, then pick the path
+
+DeepLens simulates centered, sequential refractive lenses with spherical,
+even-aspheric, plane, and aperture surfaces: focal length, F-number, FoV,
+spots, PSF, MTF, distortion, vignetting, layouts, and gradient optimization.
+It does not do afocal systems (telescopes, beam expanders), diverging lenses as
+imaging systems, tilted, decentered, off-axis, or freeform systems,
+illumination or non-imaging design (sources, detectors, irradiance), Gaussian
+beams, interferometers, spectrometer gratings, wavefront PV or Zernike
+reports, Seidel coefficients, tolerancing, or patent search. If the request
+needs one of these, say so in your first lines, do the part DeepLens can do
+(for example the centered refractive part, or the properties of the open
+lens), and stop. Every number you report must come from DeepLens: do not
+write your own ray tracer, optimizer, or evaluator to fill a gap. Aberration
+types inferred from spots and MTF are fine if you say they are inferred.
+
 
 | Task | Use |
 | --- | --- |
@@ -39,25 +54,35 @@ Check first: `python -c "import deeplens, torch; print(deeplens.__file__, torch.
 
 - DeepLens needs Python 3.12. Install with `pip install deeplens-core`, or
   inside a DeepLens checkout with `pip install -e .`.
-- The repository (not the pip package) holds example lenses in
-  `datasets/lenses/`. Clone `https://github.com/vccimaging/DeepLens` when you
-  need them. `scripts/1_design_geolens.py` there is the reference
-  optimization example.
-- `GeoLens()` uses CUDA when available, otherwise CPU.
+- Example lenses live in the repository (`datasets/lenses/`), not the pip
+  package. `GeoLens()` uses CUDA when available, otherwise CPU.
 
 **Optimization runs on a CUDA GPU.** Recipe A stops if none is available. One
 `optimize` iteration of a cellphone lens takes about 0.9 s on an A100,
 including the periodic checkpoints (2,000 iterations take about 30 minutes),
-and about 4 s on a laptop CPU. Use `--device cpu` only for a smoke test of a
-few iterations, and say so. Without a local GPU, tell the user and offer to
+and about 4 s on a laptop CPU. Use `--device cpu` only for a smoke test of at
+most 20 iterations, and say so. Without a local GPU, tell the user and offer to
 run on their GPU machine. Analysis (recipe B and the MCP tools) runs fine on
 CPU.
+
+**Without a GPU, or when nobody can answer you** (a headless or autonomous
+run), do not run longer optimizations on CPU. For a design request, deliver:
+the spec as you understood it, a `create_lens` starting point, recipe D's
+check of it, and the exact recipe A command to run on a GPU. Then stop. Use
+the recipes and `help()`; read the DeepLens source only when a recipe fails.
 
 ## 3. Conventions
 
 - Lengths are mm. Library wavelengths are **µm** (`0.587`); MCP tools take nm.
 - `lens.obj_depth` is negative: an object 1 m away is `-1000.0`. Use
-  `float("inf")` for infinity where a method takes `depth`.
+  `float("inf")` for infinity where a method takes `depth`. MCP tools default
+  to the lens file's object distance (often DeepLens's 20 m default); pass
+  `object_distance_mm=1e9` for an object at infinity.
+- Header fields in a lens file (`foclen`, `fnum`, `info`, `d_sensor`,
+  `(sensor_size)`) are notes from when it was saved and can be wrong; loading
+  ignores them and recomputes. Report properties from `inspect_lens` or a
+  loaded `GeoLens`, never from the file text. To move the sensor, change the
+  last surface's `d_next` or call `refocus`.
 - `lens.rfov` is the half-diagonal field of view in **radians**;
   `lens.r_sensor` is the half-diagonal sensor size in mm.
 - Normalized sensor coordinates `x, y` lie in [-1, 1]; `y = 1` is the sensor
@@ -177,22 +202,15 @@ print(json.dumps({
 Run: `python -u optimize_lens.py lens.json results/opt-01 --iterations 2000 --fov 85 --fnum 1.9 --constraint ttl_max=7.3 > results/opt-01.txt 2>&1`.
 `after_um` is measured at the lens's own final FoV, which can be narrower than
 the target; grade against the targets with recipe D. `optimize` warms the learning rate up
-over its first 100 iterations, then decays it on a cosine schedule. What to
-expect (A100 runs, 2026-10-19):
+over its first 100 iterations, then decays it on a cosine schedule. Expect:
 
-- From flat surfaces (the example above, 5,000 iterations), spot RMS fell from
-  1,130 µm to 17 / 25 / 57 µm at the target fields (axis / half / full field,
-  edge throughput 0.55), and the focal length ended 15% long, so F/# was 15%
-  high (F/2.18) and FoV 6% narrow (79.6°). The likely cause: only the
-  distortion penalty ties the focal length to the target, and it ignores the
-  first 10% of error for cellphone-size sensors (2% for larger ones). Report
-  such a result as a starting design, not a finished lens.
-- Refining an already good lens can make it worse: 2,000 iterations of this
-  recipe on `cellphone80deg.json` took its spot RMS from 6.3 / 4.7 / 14.5 µm
-  to 3.9 / 14.6 / 105 µm, sharper on axis and much worse at the edge, which
-  never beat the input at any checkpoint. Check the `iter<N>.json`
-  checkpoints early, stop a run that gets worse, and return the best
-  checkpoint, or the input if none is better.
+- From flat surfaces, a focusing lens that misses its targets: in a
+  5,000-iteration test the focal length ended 15% long (F/# 15% high, FoV 6%
+  narrow), because only `distortion_max` (section 5) ties the focal length to
+  the target. Report it as a starting design.
+- Refining a good lens can make it worse (a test run traded a sharper axis
+  for a 7x worse edge). Check `iter<N>.json` checkpoints early, stop a run
+  that gets worse, and return the best checkpoint, or the input.
 
 ### B. Analyze a lens
 
@@ -265,9 +283,8 @@ print(json.dumps({
 }, indent=2))
 ```
 
-Run: `python analyze_lens.py lens.json results/analysis-01`. Show the PNGs to
-the user (`spot_radial`, `spot_map`, `mtf`, `psf_radial`, `psf_map`,
-`layout`) along with the numbers.
+Run: `python analyze_lens.py lens.json results/analysis-01`, and show the
+user the PNGs along with the numbers.
 
 ### C. Convert formats
 
