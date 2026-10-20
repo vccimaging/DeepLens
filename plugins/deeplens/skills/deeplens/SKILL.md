@@ -22,7 +22,12 @@ quick read-only analysis.
 | Check a design against its targets and bounds | Python, recipe D |
 | Anything else | Python, using the API in section 6 |
 
-The MCP tools never optimize or modify lenses. If they are missing, the
+The MCP tools take `lens_path`, a path relative to the project directory
+(`.json`, `.zmx`, or `.seq`), and never optimize or modify lenses. Read each
+result's `warnings`: they say when the file lacked sensor size or resolution
+and DeepLens assumed one, which changes every pixel-based number. If a tool
+cannot load a file, its error names the reason; for more detail, load the file
+in Python with `GeoLens(filename=...)`. If the tools are missing, the
 server is not installed or not on the client's PATH. Install it with
 `uv tool install --python 3.12 'deeplens-core[mcp]'`; if the client still
 cannot start it, register the absolute path, e.g.

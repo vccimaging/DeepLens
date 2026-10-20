@@ -199,6 +199,24 @@ def test_native_lens_formats_are_inspected(tmp_path, lens_file):
     )
 
 
+def test_load_errors_and_assumed_sensor_reach_the_agent(tmp_path):
+    """Agents see why a file fails to load and which sensor values were assumed."""
+    for name in ("zemax_double_gaussian.zmx", "camera/ef35mm_f2.0.zmx"):
+        source = Path("datasets/lenses") / name
+        (tmp_path / source.name).write_bytes(source.read_bytes())
+    server = create_server(tmp_path)
+    with pytest.raises(ToolError, match="PARAXIAL"):
+        asyncio.run(
+            server.call_tool("inspect_lens", {"lens_path": "zemax_double_gaussian.zmx"})
+        )
+    result = asyncio.run(
+        server.call_tool("inspect_lens", {"lens_path": "ef35mm_f2.0.zmx"})
+    )
+    warnings = " ".join(result.structured_content["warnings"])
+    assert "no sensor resolution" in warnings and "2000 x 2000" in warnings
+    assert "no sensor size" in warnings and "30.5 x 30.5 mm" in warnings
+
+
 def test_invalid_optical_results_are_not_reported_as_perfect(tmp_path, monkeypatch):
     """Adapter rejects invalid energy and maps clipped spot radii to unavailable."""
     (tmp_path / "lens.json").write_bytes(
