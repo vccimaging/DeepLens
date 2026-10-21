@@ -113,21 +113,26 @@ say what is missing.
 - `lens.rfov` is the half-diagonal field of view in **radians**;
   `lens.r_sensor` is the half-diagonal sensor size in mm.
 - Normalized sensor coordinates `x, y` lie in [-1, 1]; `y = 1` is the sensor
-  half-height, not the corner. PSF points and MTF relative fields use them.
+  half-height, not the corner. PSF points, MTF `relative_field`, and recipe
+  D's `y` rows use them; MCP results (`data.field`) and recipe D
+  (`mtf_fields`) give each row's image height and object angle, and
+  `compute_mtf` takes `field_angle_deg` instead. Name a field by its angle.
 - `lens.foclen` (mm), `lens.fnum`, and `lens.rfov` are recomputed from the
   surfaces by `post_computation()`. Change them with `set_fnum`,
   `set_target_fov_fnum`, or `refocus`, not by assignment.
 - After changing surfaces by hand, call `lens.post_computation()`.
 - Set the wavelength band with `GeoLens(..., primary_wvln=..., wvln_rgb=[r, g,
   b])` in µm (0.1-10 µm). A glass used outside its valid range raises
-  `ValueError`; visible glasses stop near 2.5 µm, so for infrared use
-  `germanium`, `silicon`, `znse`, `caf2`, or `sapphire`.
+  `ValueError` (unknown names suggest close catalog names); visible glasses
+  stop near 2.5 µm, so for infrared use `germanium`, `silicon`, `znse`,
+  `caf2`, or `sapphire`. `water` stops at 0.7 µm; `h2o` covers 0.18-1.13 µm.
 - Finite conjugates: set `obj_depth` (negative mm) and call
   `refocus(foc_dist=obj_depth)`; analysis and `optimize` then use that object
   distance. No loss term targets magnification or NA; measure magnification
   from traced image heights and report it.
 - File type is chosen by extension: `GeoLens(filename="x.json" | "x.zmx" | "x.seq")`;
-  add `ray_aiming=True` for a wide-angle lens with a small stop (else its FoV shrinks).
+  add `ray_aiming=True` for a wide-angle lens with a small stop (else its FoV shrinks);
+  the MCP tools, recipe A, and recipe D take `ray_aiming` / `--ray-aiming`.
 
 ## 4. Recipes
 
@@ -254,8 +259,11 @@ check, then loosen a bound or change the lens, and repeat.
    `--constraint name=value`. Only these bounds are configurable; the loss
    weights are fixed inside `optimize`. Defaults come from a preset chosen by
    sensor size (cellphone if the sensor half-diagonal is under 12 mm, camera
-   otherwise), and `post_computation()` resets them, so set them after
-   loading and after any `refocus` or lens edit.
+   otherwise). In Python set them with `lens.init_constraints({name: value})`;
+   they then persist through `post_computation()` and `refocus`. A preset
+   maximum the loaded lens already exceeds (for example a 12 mm BFL against
+   the cellphone 5 mm cap) is widened to fit it, with a printed note and
+   `lens.widened_constraints`; minimums are never loosened.
 4. **Run** recipe A on a GPU, 1,000-5,000 iterations, from the best lens so
    far.
 5. **Check** with recipe D. A run whose loss was still falling at the end has

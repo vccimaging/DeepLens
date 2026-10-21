@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import math
 import os
 import sys
 from importlib.resources import files
@@ -370,6 +371,43 @@ def test_focus_offset_is_reported(tmp_path):
     offset = focused["data"]["focus"]["sensor_offset_um"]
     assert abs(offset) < focused["data"]["focus"]["depth_of_focus_um"]
     assert not any("best focus" in w for w in focused["warnings"])
+
+
+def test_field_angles_and_ray_aiming(tmp_path):
+    """MTF fields can be named by angle; ray aiming restores a stopped-down FoV."""
+    phone = GeoLens(
+        "datasets/lenses/cellphone/cellphone68deg.json", dtype=torch.float64
+    )
+    phone.write_lens_json(str(tmp_path / "lens.json"))
+    wide = GeoLens("datasets/lenses/camera/rf24mm_f1.8.json", dtype=torch.float64)
+    wide.set_fnum(32.0)
+    wide.write_lens_json(str(tmp_path / "f32.json"))
+    server = create_server(tmp_path)
+    arguments = {"lens_path": "lens.json", "kernel_size": 32, "num_rays": 1024}
+    mtf = asyncio.run(
+        server.call_tool("compute_mtf", {**arguments, "field_angle_deg": 20})
+    ).structured_content
+    half_h = phone.sensor_size[1] / 2
+    expected = math.tan(math.radians(20)) * float(phone.foclen) / half_h
+    assert mtf["metadata"]["relative_field"] == pytest.approx(expected)
+    field = mtf["data"]["field"]
+    assert field["object_angle_deg"] == pytest.approx(20.0)
+    assert field["image_height_mm"] == pytest.approx(expected * half_h)
+    assert field["half_height_angle_deg"] < field["half_diagonal_fov_deg"]
+    with pytest.raises(ToolError, match="beyond the sensor half-height"):
+        asyncio.run(
+            server.call_tool("compute_mtf", {**arguments, "field_angle_deg": 30})
+        )
+
+    fov = {
+        aim: asyncio.run(
+            server.call_tool(
+                "inspect_lens", {"lens_path": "f32.json", "ray_aiming": aim}
+            )
+        ).structured_content["data"]["full_diagonal_fov_deg"]
+        for aim in (False, True)
+    }
+    assert fov[True] == pytest.approx(90.0, abs=0.5) and fov[False] < 80.0
 
 
 def test_numbers_sent_as_text_and_element_counts(tmp_path):

@@ -47,6 +47,11 @@ parser.add_argument(
     "--lr-scale", type=float, default=1.0, help="multiply all learning rates"
 )
 parser.add_argument("--optim-mat", action="store_true", help="also optimize glasses")
+parser.add_argument(
+    "--ray-aiming",
+    action="store_true",
+    help="aim collimated bundles at the stop (wide angle, small stop)",
+)
 parser.add_argument("--device", default="cuda")
 args = parser.parse_args()
 if (args.fov is None) != (args.fnum is None):
@@ -61,17 +66,16 @@ if args.device.startswith("cuda") and not torch.cuda.is_available():
     raise SystemExit("No CUDA GPU found: run lens optimization on a GPU machine.")
 
 set_seed(0)
-lens = GeoLens(filename=args.lens, device=args.device)
+lens = GeoLens(filename=args.lens, device=args.device, ray_aiming=args.ray_aiming)
 before = lens.analysis_spot(num_field=3)
 if args.fov is not None:
     lens.set_target_fov_fnum(rfov=math.radians(args.fov / 2), fnum=args.fnum)
 
-# post_computation() resets the bounds, so set them last, right before optimize.
-for name, value in overrides.items():
-    setattr(lens, name, value)
-for surf in lens.surfaces:
-    surf.bend_angle_max = lens.bend_angle_max  # refraction reads it per surface
+# Overrides set this way survive post_computation(); preset maxima the start
+# already exceeds are widened to fit it (reported as widened_constraints).
+lens.init_constraints(overrides)
 constraints = {name: getattr(lens, name) for name in KNOBS}
+widened = dict(lens.widened_constraints)
 
 # lrs are learning rates for [thickness, curvature, conic, aspheric] parameters.
 lens.optimize(
@@ -98,6 +102,7 @@ print(
             "fnum": float(lens.fnum),
             "full_fov_deg": math.degrees(2 * float(lens.rfov)),
             "constraints": constraints,
+            "widened_constraints": widened,
         },
         indent=2,
     )

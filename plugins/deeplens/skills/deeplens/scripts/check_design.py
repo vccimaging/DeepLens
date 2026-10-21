@@ -2,7 +2,11 @@
 
 Every measurement uses one object distance, infinity unless
 `--object-distance` is given (distortion is always for an object at
-infinity). `--ray-aiming` aims collimated bundles at the stop.
+infinity). `--ray-aiming` aims collimated bundles at the stop. With
+`--mtf-freq`, MTF is reported at the primary wavelength (`mtf_tan_sag`) and
+at each RGB wavelength with the worst value, next to the diffraction-limited
+MTF; rows are sensor heights y (1 is the half-height, not the corner) with
+their image height and object angle.
 """
 
 import argparse
@@ -60,11 +64,14 @@ error_pct = {
     "fov": 100 * (actual["full_fov_deg"] / args.fov - 1),
 }
 
+overrides = {}
 for item in args.constraint:
     name, _, value = item.partition("=")
-    setattr(lens, name, float(value))
-for surf in lens.surfaces:
-    surf.bend_angle_max = lens.bend_angle_max
+    overrides[name] = float(value)
+try:  # overrides survive post_computation(); also sets bend angles per surface
+    lens.init_constraints(overrides)
+except ValueError as exc:
+    parser.error(str(exc))
 lens.rfov = math.radians(args.fov / 2)  # grade at the target field
 _, terms = lens.loss_reg()  # a term above 0 names a violated group of bounds
 spots = lens.analysis_spot(num_field=3, depth=depth)
@@ -80,18 +87,40 @@ cra = (
     if valid.any()
     else None
 )
-mtf = {}
+mtf, mtf_rgb, mtf_fields, mtf_limit = {}, {}, {}, {}
 nyquist = 0.5 / lens.pixel_size
 if args.mtf_freq:  # tangential, sagittal at sensor heights y (y=1 is half-height)
-    for y in (0.0, 0.7, 1.0):
-        psf = lens.psf(points=[0.0, -y, psf_depth], ks=128, recenter=True)
-        f, tan, sag = lens.psf2mtf(psf, pixel_size=lens.pixel_size)
-        # Past the last computed frequency (the sensor Nyquist) MTF is unknown.
-        mtf[f"y{y}"] = (
-            [round(float(np.interp(args.mtf_freq, f, c)), 3) for c in (tan, sag)]
-            if args.mtf_freq <= f.max() * (1 + 1e-9)
-            else None
+    half_h = lens.sensor_size[1] / 2
+    for wvln in lens.wvln_rgb:
+        # Aberration-free MTF of the same F-number pupil at this wavelength.
+        nu = min(args.mtf_freq * wvln * 1e-3 * float(lens.fnum), 1.0)
+        phi = math.acos(nu)
+        mtf_limit[f"{wvln * 1000:.0f}"] = round(
+            2 / math.pi * (phi - math.cos(phi) * math.sin(phi)), 3
         )
+    for y in (0.0, 0.7, 1.0):
+        key = f"y{y}"
+        mtf_fields[key] = {
+            "image_height_mm": round(y * half_h, 4),
+            "object_angle_deg": round(
+                math.degrees(math.atan(y * half_h / float(lens.foclen))), 2
+            ),
+        }
+        pairs = {}
+        for wvln in dict.fromkeys([*lens.wvln_rgb, lens.primary_wvln]):
+            psf = lens.psf(
+                points=[0.0, -y, psf_depth], wvln=wvln, ks=128, recenter=True
+            )
+            f, tan, sag = lens.psf2mtf(psf, pixel_size=lens.pixel_size)
+            # Past the last computed frequency (the sensor Nyquist) MTF is unknown.
+            pairs[wvln] = (
+                [round(float(np.interp(args.mtf_freq, f, c)), 3) for c in (tan, sag)]
+                if args.mtf_freq <= f.max() * (1 + 1e-9)
+                else None
+            )
+        mtf[key] = pairs[lens.primary_wvln]
+        mtf_rgb[key] = {f"{w * 1000:.0f}": pairs[w] for w in lens.wvln_rgb}
+values = [v for pairs in mtf_rgb.values() for p in pairs.values() if p for v in p]
 
 print(
     json.dumps(
@@ -110,6 +139,10 @@ print(
             "edge_chief_ray_angle_deg": cra,
             "sensor_nyquist_lp_mm": round(nyquist, 1),
             "mtf_tan_sag": mtf,
+            "mtf_fields": mtf_fields,
+            "mtf_tan_sag_by_wavelength_nm": mtf_rgb,
+            "mtf_worst_over_rgb": min(values) if values else None,
+            "mtf_diffraction_limited_by_wavelength_nm": mtf_limit,
             "spot_at_target_fields": {
                 field: {
                     "rms_um": v["rms"],

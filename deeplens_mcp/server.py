@@ -72,6 +72,27 @@ SensorLength = Annotated[
 ]
 Resolution = Annotated[int, Field(ge=1, le=65536, strict=True), Num]
 PixelIndex = Annotated[int, Field(ge=0, le=65535, strict=True), Num]
+RayAiming = Annotated[
+    bool,
+    Field(
+        strict=True,
+        description="Aim collimated bundles at the real stop: fixes the field of view "
+        "of wide-angle lenses with a small stop, and applies to analyze_spots at "
+        "infinity (object_distance_mm=1e9). PSF/MTF point sources are not aimed.",
+    ),
+]
+FieldAngle = Annotated[
+    float,
+    Field(
+        ge=0,
+        lt=90,
+        allow_inf_nan=False,
+        strict=True,
+        description="Object field angle in degrees along sensor y; replaces "
+        "relative_field. Must be within the sensor half-height.",
+    ),
+    Num,
+]
 Frequency = Annotated[
     float, Field(gt=0, le=10000, allow_inf_nan=False, strict=True), Num
 ]
@@ -264,6 +285,9 @@ def create_server(
             "recentered and cannot show lateral colour. Say the type is inferred. "
             "Count elements with inspect_lens, not the layout image, and recompute "
             "diffraction cutoff and Airy radius for any other F-number. "
+            "MTF relative_field=1 is the sensor half-height, not the corner: name "
+            "fields by data.field.object_angle_deg, or pass field_angle_deg. For a "
+            "wide-angle lens with a small stop, pass ray_aiming=true. "
             "Tools save new local artifacts and never modify input lenses."
             " For external renderers, generate_camera_rays exports camera-local ray "
             "bundles: the renderer owns camera extrinsics, scene units and scene transport."
@@ -271,7 +295,14 @@ def create_server(
     )
     lock = threading.Lock()
 
-    def run(operation, lens_path, seed, object_distance_mm=None, **settings):
+    def run(
+        operation,
+        lens_path,
+        seed,
+        object_distance_mm=None,
+        ray_aiming=False,
+        **settings,
+    ):
         # ponytail: one calculation per process; use isolated workers if concurrency matters.
         if not lock.acquire(blocking=False):
             raise ToolError("Another analysis is running; retry after it finishes.")
@@ -301,6 +332,7 @@ def create_server(
                                 str(snapshot),
                                 device=torch_device,
                                 dtype=getattr(torch, precision),
+                                ray_aiming=ray_aiming,
                             )
                     except (ValueError, NotImplementedError) as exc:
                         # The library's message names the unsupported feature; agents need it.
@@ -336,6 +368,7 @@ def create_server(
                     "primary_wavelength_nm": lens.primary_wvln * 1000,
                     "rgb_wavelengths_nm": [w * 1000 for w in lens.wvln_rgb],
                     "pixel_size_mm": lens.pixel_size,
+                    "ray_aiming": ray_aiming,
                     **settings,
                 }
                 artifacts = {}
@@ -511,8 +544,13 @@ def create_server(
                         "RGB wavelengths."
                     )
                 elif operation == "analyze_spots":
+                    # 1e9 mm stands in for infinity: trace collimated bundles there
+                    # (which ray aiming applies to) instead of distant point sources.
                     spots = lens.analysis_spot(
-                        num_field=settings["num_fields"], depth=lens.obj_depth
+                        num_field=settings["num_fields"],
+                        depth=float("inf")
+                        if -lens.obj_depth >= 1e9
+                        else lens.obj_depth,
                     )
                     data = {"fields": {}}
                     angles = np.linspace(
@@ -542,13 +580,47 @@ def create_server(
                     if wavelength_nm is None:
                         wavelength_nm = lens.primary_wvln * 1000
                     metadata["wavelength_nm"] = wavelength_nm
+                    half_w, half_h = (size / 2 for size in lens.sensor_size)
+                    foclen = float(lens.foclen)
+                    if settings.get("field_angle_deg") is not None:
+                        # The PSF places its object point at image height
+                        # f tan(angle) (pinhole model), so invert that here.
+                        angle = settings["field_angle_deg"]
+                        relative = math.tan(math.radians(angle)) * foclen / half_h
+                        if relative > 1 + 1e-9:
+                            raise ToolError(
+                                f"{angle:g} deg is beyond the sensor half-height "
+                                f"({math.degrees(math.atan(half_h / foclen)):.3g} deg), "
+                                "the largest field MTF can use; the half-diagonal "
+                                f"field is {math.degrees(float(lens.rfov)):.3g} deg."
+                            )
+                        settings["relative_field"] = relative
+                        metadata["relative_field"] = relative
                     field_xy = settings.get(
                         "field_xy", (0.0, -settings.get("relative_field", 0.0))
                     )
                     metadata["field_xy"] = list(field_xy)
+                    image_height = math.hypot(
+                        field_xy[0] * half_w, field_xy[1] * half_h
+                    )
+                    field = {
+                        "image_height_mm": image_height,
+                        "fraction_of_half_diagonal": image_height
+                        / float(lens.r_sensor),
+                        "object_angle_deg": math.degrees(
+                            math.atan(image_height / foclen)
+                        ),
+                        "half_height_angle_deg": math.degrees(
+                            math.atan(half_h / foclen)
+                        ),
+                        "half_diagonal_fov_deg": math.degrees(float(lens.rfov)),
+                    }
                     metadata["field_convention"] = (
-                        "Normalized sensor x/y; MTF maps relative_field to y=-relative_field. "
-                        "MTF relative_field=1 is nominal sensor half-height, not the diagonal."
+                        "Normalized sensor x/y; MTF maps relative_field to y=-relative_field, "
+                        "so relative_field=1 is the sensor half-height, not the diagonal "
+                        "corner. data.field gives the image height, the object angle "
+                        "(atan of image height over focal length, where DeepLens places "
+                        "the point), and the half-height and half-diagonal angles."
                     )
                     psf = lens.psf(
                         [*field_xy, lens.obj_depth],
@@ -579,6 +651,7 @@ def create_server(
                         data = {
                             "shape": list(array.shape),
                             "normalized_energy": float(array.sum()),
+                            "field": field,
                             "diffraction_limit": limit,
                         }
                         summary = "Geometric PSF; the full non-pickled array is saved as NumPy data."
@@ -637,6 +710,7 @@ def create_server(
                                 }
                             )
                         data = {
+                            "field": field,
                             "at_frequencies": at_frequencies,
                             "sensor_nyquist_cycles_per_mm": nyquist,
                             "diffraction_limit": limit,
@@ -714,9 +788,10 @@ def create_server(
         lens_path: LensPath | None = None,
         object_distance_mm: Distance | None = None,
         seed: Seed = 0,
+        ray_aiming: RayAiming = False,
     ) -> ToolResult:
         """Inspect a .json/.zmx/.seq lens: f, F#, FoV, TTL, BFL, Nyquist, diffraction limits, focus offset, element counts, mm surfaces, native JSON."""
-        return run("inspect_lens", lens_path, seed, object_distance_mm)
+        return run("inspect_lens", lens_path, seed, object_distance_mm, ray_aiming)
 
     @mcp.tool(
         annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
@@ -725,9 +800,10 @@ def create_server(
         lens_path: LensPath | None = None,
         object_distance_mm: Distance | None = None,
         seed: Seed = 0,
+        ray_aiming: RayAiming = False,
     ) -> ToolResult:
         """Plot surfaces and rays. Positive object distance in mm; omitted uses the prescription."""
-        return run("plot_layout", lens_path, seed, object_distance_mm)
+        return run("plot_layout", lens_path, seed, object_distance_mm, ray_aiming)
 
     @mcp.tool(
         annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
@@ -737,10 +813,16 @@ def create_server(
         num_fields: Annotated[int, Field(ge=1, le=9, strict=True), Num] = 3,
         object_distance_mm: Distance | None = None,
         seed: Seed = 0,
+        ray_aiming: RayAiming = False,
     ) -> ToolResult:
         """Compute RGB spot radii in micrometres from axis to full meridional field, with ray throughput."""
         return run(
-            "analyze_spots", lens_path, seed, object_distance_mm, num_fields=num_fields
+            "analyze_spots",
+            lens_path,
+            seed,
+            object_distance_mm,
+            ray_aiming,
+            num_fields=num_fields,
         )
 
     @mcp.tool(
@@ -754,13 +836,15 @@ def create_server(
         num_rays: RayCount = 8192,
         object_distance_mm: Distance | None = None,
         seed: Seed = 0,
+        ray_aiming: RayAiming = False,
     ) -> ToolResult:
-        """Compute one geometric PSF and the Airy radius. field_xy are normalized sensor x/y, not degrees; wavelength is nm."""
+        """Compute one geometric PSF, the Airy radius, and the field's image height and angle. field_xy are normalized sensor x/y, not degrees; wavelength is nm."""
         return run(
             "compute_psf",
             lens_path,
             seed,
             object_distance_mm,
+            ray_aiming,
             field_xy=field_xy,
             wavelength_nm=wavelength_nm,
             kernel_size=kernel_size,
@@ -788,14 +872,18 @@ def create_server(
             ),
         ]
         | None = None,
+        field_angle_deg: FieldAngle | None = None,
+        ray_aiming: RayAiming = False,
     ) -> ToolResult:
-        """Compute geometric tangential/sagittal MTF in cycles/mm and its values at chosen frequencies; relative_field 0..1 is meridional."""
+        """Compute geometric tangential/sagittal MTF in cycles/mm at a meridional field and its values at chosen frequencies. relative_field 0..1 runs to the sensor half-height (not the corner); field_angle_deg gives the field in degrees instead."""
         return run(
             "compute_mtf",
             lens_path,
             seed,
             object_distance_mm,
+            ray_aiming,
             relative_field=relative_field,
+            field_angle_deg=field_angle_deg,
             wavelength_nm=wavelength_nm,
             kernel_size=kernel_size,
             num_rays=num_rays,

@@ -30,6 +30,12 @@ def test_check_design_object_distance_and_nyquist():
     assert at_infinity["ray_aiming"] is False
     assert at_infinity["sensor_nyquist_lp_mm"] > 100
     assert all(len(pair) == 2 for pair in at_infinity["mtf_tan_sag"].values())
+    by_wavelength = at_infinity["mtf_tan_sag_by_wavelength_nm"]
+    assert set(by_wavelength["y1.0"]) == {"656", "587", "486"}
+    values = [v for pairs in by_wavelength.values() for p in pairs.values() for v in p]
+    assert at_infinity["mtf_worst_over_rgb"] == min(values)
+    assert at_infinity["mtf_fields"]["y1.0"]["object_angle_deg"] < 34.0  # half-height
+    assert 0 < at_infinity["mtf_diffraction_limited_by_wavelength_nm"]["587"] < 1
 
     near = check_design("--mtf-freq", "300", "--object-distance", "20000")
     assert near["object_distance_mm"] == 20000
