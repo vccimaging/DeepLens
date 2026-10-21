@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPTS = Path("plugins/deeplens/skills/deeplens/scripts")
 LENS = "datasets/lenses/cellphone/cellphone68deg.json"
 
@@ -35,3 +37,56 @@ def test_check_design_object_distance_and_nyquist():
     # The sensor is behind best focus at both distances (focused nearer than 20 m).
     assert near["sensor_offset_from_best_focus_um"] > 0
     assert at_infinity["sensor_offset_from_best_focus_um"] > 0
+
+
+def start_from_example(out, *extra):
+    """Run the example-start script and return its JSON summary."""
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / "start_from_example.py"), "--out", str(out)]
+        + list(extra),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return json.loads(result[result.index("{\n") :])
+
+
+def test_start_from_example_scales_the_closest_example(tmp_path):
+    """A 9 mm F/4 40 deg brief starts from the Cooke triplet, scaled to target."""
+    summary = start_from_example(
+        tmp_path / "triplet", "--foclen", "9", "--fov", "40", "--fnum", "4"
+    )
+    assert summary["example"] == "cooke.json"
+    start = summary["start_lens"]
+    assert start["foclen_mm"] == pytest.approx(9.0, rel=1e-3)
+    assert start["fnum"] == pytest.approx(4.0, rel=0.01)
+    assert start["full_fov_deg"] == pytest.approx(40.0, rel=0.01)
+    assert Path(summary["start"]).is_file()
+
+
+def test_start_from_example_keeps_aspheric_shape_and_bands(tmp_path):
+    """Scaling an aspheric lens keeps its field; wavelengths and sensor are written."""
+    summary = start_from_example(
+        tmp_path / "phone",
+        *("--foclen", "2.811", "--fov", "68.26", "--fnum", "2.811"),
+        *("--pick", "cellphone68deg.json", "--sensor-res", "1280", "1024"),
+        *("--wvln-rgb", "0.65", "0.55", "0.45", "--primary-wvln", "0.55"),
+    )
+    assert summary["scale"] == pytest.approx(0.5, rel=5e-3)  # f shifts with the band
+    assert summary["start_lens"]["full_fov_deg"] == pytest.approx(68.26, rel=0.01)
+    saved = json.loads(Path(summary["start"]).read_text())
+    assert saved["wvln_rgb"] == [0.65, 0.55, 0.45] and saved["primary_wvln"] == 0.55
+    assert saved["sensor_res"] == [1280, 1024]
+
+
+def test_examples_invalid_in_the_band_are_not_picked(tmp_path):
+    """Plastic phone lenses stop at 0.75 um, so a 470-800 nm band skips them."""
+    band = ("--wvln-rgb", "0.8", "0.6", "0.47", "--primary-wvln", "0.6")
+    targets = ("--foclen", "4", "--fov", "70", "--fnum", "2.4")
+    summary = start_from_example(tmp_path / "band", *targets, *band)
+    assert not summary["example"].startswith("cellphone")
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        start_from_example(
+            tmp_path / "forced", *targets, *band, "--pick", "cellphone80deg.json"
+        )
+    assert "cannot work at the requested wavelengths" in error.value.stderr

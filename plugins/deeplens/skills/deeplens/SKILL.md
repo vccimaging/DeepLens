@@ -76,8 +76,9 @@ Check first: `python -c "import deeplens, torch; print(deeplens.__file__, torch.
 
 - DeepLens needs Python 3.12. Install with `pip install deeplens-core`, or
   inside a DeepLens checkout with `pip install -e .`.
-- Example lenses live in the repository (`datasets/lenses/`), not the pip
-  package. `GeoLens()` uses CUDA when available, otherwise CPU.
+- The pip package has no example lenses; this skill bundles 14 in
+  `examples/` (more in the repository's `datasets/lenses/`). `GeoLens()` uses
+  CUDA when available, otherwise CPU.
 
 **Optimization runs on a CUDA GPU.** Recipe A stops if none is available. One
 `optimize` iteration of a cellphone lens takes about 0.9 s on an A100,
@@ -89,9 +90,13 @@ CPU.
 
 **Without a GPU, or when nobody can answer you** (a headless or autonomous
 run), do not run longer optimizations on CPU. For a design request, deliver:
-the spec as you understood it, a `create_lens` starting point, recipe D's
-check of it, and the exact recipe A command to run on a GPU. Then stop. Use
-the recipes and `help()`; read the DeepLens source only when a recipe fails.
+the spec as you understood it, a starting point (from the closest example
+lens, recipe A, or `create_lens`), recipe D's check of it, and the exact
+recipe A command to run on a GPU. Then stop. State assumptions instead of
+asking. Use the recipes and `help()`; read the DeepLens source only when a
+recipe fails, and do not write your own tracer, solver, or optimizer. If
+about 15 tool calls pass without a deliverable, deliver what you have and
+say what is missing.
 
 ## 3. Conventions
 
@@ -134,9 +139,21 @@ only when it needs changes. Snippets for other steps are inline.
 
 ### A. Optimize a lens
 
-Start from an existing lens file. To design from targets, first create a
-starting point with flat surfaces and random glasses (its focal length starts
-far from the target; optimization brings it in):
+Start from an existing lens file. To design from targets, first start from
+the closest example lens bundled with the skill (`examples/`: Cooke triplet,
+phone 6P plastic aspheres, and camera primes from 16 to 100 mm).
+`scripts/start_from_example.py` ranks them by field of view and F-number,
+scales the best one to the target focal length, sets the F-number, the
+wavelengths (`--wvln-rgb`, `--primary-wvln`, in µm), and the sensor for the
+target field, refocuses, and writes `start.json` with its spot sizes and
+notes (for example an F-number the example cannot reach). `--list` shows the
+ranking; `--pick NAME` takes another example:
+
+Run: `python "$SKILL_DIR/scripts/start_from_example.py" --foclen 9 --fov 40 --fnum 4 --out results/start`.
+
+When no example is close (misfit above about 1, or a lens type none of them
+is), create a starting point with flat surfaces and random glasses instead
+(its focal length starts far from the target; optimization brings it in):
 
 ```python
 from deeplens.geolens_pkg import create_lens
@@ -229,8 +246,10 @@ check, then loosen a bound or change the lens, and repeat.
    - which limits are flexible. Loosen only those; ask before loosening any
      other, and never loosen a manufacturing minimum (thickness, air gap) on
      your own.
-2. **Start** from an existing lens near the targets, or from `create_lens`
-   with the fewest elements and simplest surfaces the spec allows.
+2. **Start** from an existing lens near the targets: the user's, or the
+   closest bundled example (recipe A, `start_from_example.py`). Otherwise use
+   `create_lens` with the fewest elements and simplest surfaces the spec
+   allows.
 3. **Set the bounds.** Map the limits onto the knobs below with recipe A's
    `--constraint name=value`. Only these bounds are configurable; the loss
    weights are fixed inside `optimize`. Defaults come from a preset chosen by
