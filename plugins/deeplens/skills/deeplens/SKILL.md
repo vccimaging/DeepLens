@@ -52,6 +52,16 @@ server is not installed or not on the client's PATH. Install it with
 cannot start it, register the absolute path, e.g.
 `claude mcp add --scope user deeplens -- "$(uv tool dir --bin)/deeplens-mcp"`.
 
+To say which aberrations dominate, measure before naming them. On axis,
+compute MTF at each of the three RGB wavelengths: if one is much sharper, the
+blur is mainly axial colour, not spherical aberration or defocus, which soften
+all wavelengths alike. At 0.7 and 1.0 relative field, compare tangential and
+sagittal MTF: a split means astigmatism or field curvature. MCP PSFs are
+recentered, so they cannot show lateral colour. Say the type is inferred from
+these measurements. Count elements with `inspect_lens` (`element_count`), not
+from the layout image, and recompute the diffraction cutoff and Airy radius
+for any other F-number you discuss; both scale with it.
+
 ## 2. Environment
 
 Check first: `python -c "import deeplens, torch; print(deeplens.__file__, torch.cuda.is_available())"`.
