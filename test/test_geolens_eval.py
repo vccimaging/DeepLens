@@ -526,3 +526,18 @@ class TestDrawSmoke:
         path = os.path.join(test_output_dir, "test_vignetting.png")
         lens.draw_vignetting(filename=path)
         assert os.path.exists(path)
+
+
+def test_rms_map_at_infinity_matches_a_distant_grid():
+    """depth=inf traces collimated bundles instead of failing on infinite points."""
+    from deeplens import GeoLens
+
+    # float64: a 10 km point-source grid is itself too coarse in float32.
+    lens = GeoLens("datasets/lenses/camera/rf24mm_f1.8.json", dtype=torch.float64)
+    torch.manual_seed(0)
+    far, far_center = lens.rms_map(num_grid=3, depth=-1e7)
+    torch.manual_seed(0)
+    inf, inf_center = lens.rms_map(num_grid=3, depth=float("inf"))
+    assert torch.allclose(inf, far, atol=2e-4)  # mm
+    assert torch.allclose(inf_center, far_center, atol=2e-4)
+    assert lens.rms_map_rgb(num_grid=3, depth=float("inf")).shape == (3, 3, 3)

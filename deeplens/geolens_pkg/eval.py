@@ -606,7 +606,8 @@ class GeoLensEval:
             num_grid (int | tuple[int, int]): Spatial resolution of the field
                 sampling grid. Defaults to 32.
             depth (float): Object distance in mm. When ``None`` (default),
-                falls back to ``self.obj_depth``.
+                falls back to ``self.obj_depth``. ``float('inf')`` traces
+                collimated bundles at each grid cell's field angle.
             wvln (float): Wavelength in µm. When ``None`` (default), falls
                 back to ``self.primary_wvln``.
             center (torch.Tensor | None): External reference centroid with shape
@@ -625,9 +626,31 @@ class GeoLensEval:
         if isinstance(num_grid, int):
             num_grid = (num_grid, num_grid)
 
-        # Generate physical grid points and trace rays to sensor
-        points = self.point_source_grid(depth=depth, grid=num_grid, normalized=False)
-        ray = self.spot_points(points, num_rays=SPP_PSF, wvln=wvln)
+        if math.isinf(depth):
+            # A point source cannot sit at infinity: trace collimated bundles at
+            # the angles the grid's object points subtend through the pinhole
+            # model (object x = -tan(angle) * depth for a negative depth).
+            grid_xy = self.point_source_grid(depth=-1.0, grid=num_grid)
+            fov_x = torch.atan(
+                -grid_xy[0, :, 0] * self.sensor_size[0] / 2 / self.foclen
+            )
+            fov_y = torch.atan(
+                -grid_xy[:, 0, 1] * self.sensor_size[1] / 2 / self.foclen
+            )
+            ray = self.sample_from_fov(
+                fov_x=torch.rad2deg(fov_x).tolist(),
+                fov_y=torch.rad2deg(fov_y).tolist(),
+                depth=float("inf"),
+                num_rays=SPP_PSF,
+                wvln=wvln,
+            )
+            ray = self.trace2sensor(ray)
+        else:
+            # Generate physical grid points and trace rays to sensor
+            points = self.point_source_grid(
+                depth=depth, grid=num_grid, normalized=False
+            )
+            ray = self.spot_points(points, num_rays=SPP_PSF, wvln=wvln)
 
         # Reuse Ray.centroid() — shape [grid_h, grid_w, 3], slice to [grid_h, grid_w, 2]
         centroid = ray.centroid()[..., :2]

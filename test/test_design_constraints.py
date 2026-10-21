@@ -220,3 +220,24 @@ def test_stopping_down_keeps_the_ray_traced_fov():
     assert ray.is_valid.all()
     stop_r = lens.surfaces[lens.aper_idx].r
     assert float(ray.o[..., :2].norm()) < 0.01 * stop_r
+
+
+def test_constraint_overrides_persist_and_presets_widen_to_the_lens(capsys):
+    """Overrides survive post_computation(); a preset maximum the lens exceeds widens."""
+    # The singlet's 3 mm sensor picks the cellphone preset (BFL <= 5 mm), but
+    # its BFL is about 38 mm.
+    lens = GeoLens("datasets/lenses/singlet/example1.json", dtype=torch.float64)
+    assert "bfl_max 5 ->" in capsys.readouterr().out
+    bfl_hi = lens.bound_extents()["bfl"][1]
+    assert lens.bfl_max == pytest.approx(1.1 * bfl_hi, rel=1e-3)
+    assert lens.widened_constraints["bfl_max"][0] == 5.0
+    _, envelope = lens.loss_bound()
+    assert float(envelope) == 0.0
+    assert lens.thick_center_min == 0.25  # minimums are never loosened
+
+    lens.init_constraints({"bfl_max": 50.0, "ttl_max": 60.0})
+    lens.refocus()
+    assert (lens.bfl_max, lens.ttl_max) == (50.0, 60.0)
+    assert "bfl_max" not in lens.widened_constraints
+    with pytest.raises(ValueError, match="Unknown constraint"):
+        lens.init_constraints({"bfl_maximum": 1.0})

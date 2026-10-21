@@ -15,7 +15,9 @@ References:
     Xinge Yang, Qiang Fu, and Wolfgang Heidrich, "Curriculum learning for ab initio deep learned refractive optics," Nature Communications 2024.
 
 Functions:
-    - init_constraints: Initialize constraints for the lens design
+    - init_constraints: Initialize constraints for the lens design, with persistent
+      overrides, widening any maximum bound the loaded lens already exceeds
+    - bound_extents: Measure the gaps, thicknesses, BFL and TTL that loss_bound checks
     - loss_reg: An empirical regularization loss for lens design
     - loss_infocus: Sample parallel rays and compute RMS loss on the sensor plane
     - loss_profile: Penalize per-surface profile shape (sag, slope)
@@ -38,6 +40,29 @@ from datetime import datetime
 import numpy as np
 import torch
 from torch.nn.functional import relu
+
+# Bounds that init_constraints sets and constraint_params may override.
+CONSTRAINT_NAMES = (
+    "air_center_min",
+    "air_edge_min",
+    "air_center_max",
+    "air_edge_max",
+    "thick_center_min",
+    "thick_edge_min",
+    "thick_center_max",
+    "thick_edge_max",
+    "bfl_min",
+    "bfl_max",
+    "ttl_min",
+    "ttl_max",
+    "sag2diam_max",
+    "diam2thick_max",
+    "tmax2tmin_max",
+    "surf_angle_max",
+    "chief_ray_angle_max",
+    "bend_angle_max",
+    "distortion_max",
+)
 from tqdm import tqdm
 
 from ..config import (
@@ -109,13 +134,40 @@ class GeoLensOptim:
         surface-shape, CRA, bend-angle, and distortion limits, and propagates
         the bend-angle limit onto every surface.
 
+        A preset maximum (air gap, thickness, BFL, TTL) that the lens already
+        exceeds is widened to 1.1 times the measured value, with a printed
+        note, so a lens is never loaded in violation of a bound it was not
+        given. Minimums are manufacturing limits and are left as set.
+        Overrides passed in `constraint_params` win over both, are stored in
+        `self.constraint_overrides`, and are reapplied every time this runs
+        (it runs from `post_computation()` after loading and `refocus()`).
+
         Args:
-            constraint_params (dict, optional): Constraint parameters. Currently
-                unused (reserved for future overrides). Defaults to None.
+            constraint_params (dict, optional): Bound overrides by name (see
+                `CONSTRAINT_NAMES`), merged into earlier overrides. Defaults to
+                None, which keeps the stored overrides.
+
+        Raises:
+            ValueError: If an override names an unknown bound.
+
+        Example:
+            ```python
+            lens.init_constraints({"bfl_max": 15.0, "ttl_max": 30.0})
+            lens.refocus()  # the overrides survive post_computation()
+            ```
         """
-        # In the future, we want to use constraint_params to set the constraints.
-        if constraint_params is None:
-            constraint_params = {}
+        overrides = dict(getattr(self, "constraint_overrides", {}))
+        if constraint_params:
+            unknown = sorted(set(constraint_params) - set(CONSTRAINT_NAMES))
+            if unknown:
+                raise ValueError(
+                    f"Unknown constraint(s) {unknown}; valid names: "
+                    f"{', '.join(CONSTRAINT_NAMES)}."
+                )
+            overrides.update(
+                {name: float(value) for name, value in constraint_params.items()}
+            )
+        self.constraint_overrides = overrides
 
         if self.r_sensor < 12.0:
             self.is_cellphone = True
@@ -181,9 +233,117 @@ class GeoLensOptim:
             # Distortion constraint
             self.distortion_max = 0.02  # 2 % relative distortion
 
+        # Widen preset maxima the loaded lens already exceeds; keep minimums.
+        self.widened_constraints = {}
+        if self.surfaces:
+            notes = []
+            with torch.no_grad():
+                extents = self.bound_extents()
+            for group, (_, high) in extents.items():
+                upper = f"{group}_max"
+                if high > getattr(self, upper) and upper not in overrides:
+                    widened = round(1.1 * high, 3)
+                    self.widened_constraints[upper] = (getattr(self, upper), widened)
+                    notes.append(
+                        f"{upper} {getattr(self, upper):g} -> {widened:g} "
+                        f"(lens has {high:.3g})"
+                    )
+                    setattr(self, upper, widened)
+            if notes:
+                print(
+                    "Constraint preset widened to fit the loaded lens: "
+                    + "; ".join(notes)
+                    + ". Set bounds with init_constraints({...})."
+                )
+
+        for name, value in overrides.items():
+            setattr(self, name, value)
+
         # Propagate bend angle limit onto every surface so refract() reads it.
         for s in self.surfaces:
             s.bend_angle_max = self.bend_angle_max
+
+    def bound_extents(self):
+        """Measure the gaps, thicknesses, BFL and TTL that `loss_bound` checks.
+
+        Samples each surface pair exactly as `loss_bound` does.
+
+        Returns:
+            extents (dict): `(lowest, highest)` in mm for `air_center`,
+                `air_edge`, `thick_center`, `thick_edge`, `bfl` and `ttl`;
+                groups with no samples are omitted.
+        """
+        samples = {
+            "air_center": [],
+            "air_edge": [],
+            "thick_center": [],
+            "thick_edge": [],
+        }
+        for is_air, center, edge_lo, edge_hi in self._pair_distances():
+            kind = "air" if is_air else "thick"
+            samples[f"{kind}_center"].append(float(center))
+            samples[f"{kind}_edge"] += [float(edge_lo), float(edge_hi)]
+        extents = {k: (min(v), max(v)) for k, v in samples.items() if v}
+        bfl_lo, bfl_hi = self._bfl_range()
+        extents["bfl"] = (float(bfl_lo), float(bfl_hi))
+        extents["ttl"] = (float(self.d_sensor), float(self.d_sensor))
+        return extents
+
+    def _pair_distances(self):
+        """Yield `(is_air, center, edge_low, edge_high)` for each surface pair."""
+        for i in range(len(self.surfaces) - 1):
+            current_surf = self.surfaces[i]
+            next_surf = self.surfaces[i + 1]
+
+            # Sample surfaces once and reuse for both clearance and envelope
+            r_center = torch.tensor(0.0, device=self.device) * current_surf.r
+            z_prev_center = current_surf.surface_with_offset(
+                r_center, 0.0, valid_check=False, d=self.surf_d(i)
+            )
+            z_next_center = next_surf.surface_with_offset(
+                r_center, 0.0, valid_check=False, d=self.surf_d(i + 1)
+            )
+
+            r_edge = torch.linspace(0.0, 1.0, 16, device=self.device) * min(
+                current_surf.r, next_surf.r
+            )
+            z_prev_edge = current_surf.surface_with_offset(
+                r_edge, 0.0, valid_check=False, d=self.surf_d(i)
+            )
+            z_next_edge = next_surf.surface_with_offset(
+                r_edge, 0.0, valid_check=False, d=self.surf_d(i + 1)
+            )
+
+            dist_center = z_next_center - z_prev_center
+            dist_edges = z_next_edge - z_prev_edge
+            # Keep the same physical-rim sag bracket used by prune_surf.
+            rim_gap = next_surf.surface_with_offset(
+                torch.as_tensor(next_surf.r, device=self.device),
+                0.0,
+                valid_check=False,
+                d=self.surf_d(i + 1),
+            ) - current_surf.surface_with_offset(
+                torch.as_tensor(current_surf.r, device=self.device),
+                0.0,
+                valid_check=False,
+                d=self.surf_d(i),
+            )
+            dist_edges = torch.cat((dist_edges, rim_gap.reshape(1)))
+            yield (
+                current_surf.mat2.name == "air",
+                dist_center,
+                torch.min(dist_edges),
+                torch.max(dist_edges),
+            )
+
+    def _bfl_range(self):
+        """Return the lowest and highest last-surface-to-sensor distance [mm]."""
+        last_surf = self.surfaces[-1]
+        r = torch.linspace(0.0, 1.0, 32, device=self.device) * last_surf.r
+        z_last_surf = self.d_sensor - last_surf.surface_with_offset(
+            r, 0.0, d=self.surf_d(-1)
+        )
+        return torch.min(z_last_surf), torch.max(z_last_surf)
 
     def loss_reg(
         self,
@@ -368,48 +528,8 @@ class GeoLensOptim:
         bfl_range = bfl_max - bfl_min
         ttl_range = ttl_max - ttl_min
 
-        for i in range(len(self.surfaces) - 1):
-            current_surf = self.surfaces[i]
-            next_surf = self.surfaces[i + 1]
-
-            # Sample surfaces once and reuse for both clearance and envelope
-            r_center = torch.tensor(0.0, device=self.device) * current_surf.r
-            z_prev_center = current_surf.surface_with_offset(
-                r_center, 0.0, valid_check=False, d=self.surf_d(i)
-            )
-            z_next_center = next_surf.surface_with_offset(
-                r_center, 0.0, valid_check=False, d=self.surf_d(i + 1)
-            )
-
-            r_edge = torch.linspace(0.0, 1.0, 16, device=self.device) * min(
-                current_surf.r, next_surf.r
-            )
-            z_prev_edge = current_surf.surface_with_offset(
-                r_edge, 0.0, valid_check=False, d=self.surf_d(i)
-            )
-            z_next_edge = next_surf.surface_with_offset(
-                r_edge, 0.0, valid_check=False, d=self.surf_d(i + 1)
-            )
-
-            dist_center = z_next_center - z_prev_center
-            dist_edges = z_next_edge - z_prev_edge
-            # Keep the same physical-rim sag bracket used by prune_surf.
-            rim_gap = next_surf.surface_with_offset(
-                torch.as_tensor(next_surf.r, device=self.device),
-                0.0,
-                valid_check=False,
-                d=self.surf_d(i + 1),
-            ) - current_surf.surface_with_offset(
-                torch.as_tensor(current_surf.r, device=self.device),
-                0.0,
-                valid_check=False,
-                d=self.surf_d(i),
-            )
-            dist_edges = torch.cat((dist_edges, rim_gap.reshape(1)))
-            dist_edge_lo = torch.min(dist_edges)
-            dist_edge_hi = torch.max(dist_edges)
-
-            if current_surf.mat2.name == "air":
+        for is_air, dist_center, dist_edge_lo, dist_edge_hi in self._pair_distances():
+            if is_air:
                 loss_clearance += relu((air_center_min - dist_center) / air_c_range)
                 loss_clearance += relu((air_edge_min - dist_edge_lo) / air_e_range)
                 loss_envelope += relu((dist_center - air_center_max) / air_c_range)
@@ -421,13 +541,7 @@ class GeoLensOptim:
                 loss_envelope += relu((dist_edge_hi - thick_edge_max) / thick_e_range)
 
         # Back focal length
-        last_surf = self.surfaces[-1]
-        r = torch.linspace(0.0, 1.0, 32, device=self.device) * last_surf.r
-        z_last_surf = self.d_sensor - last_surf.surface_with_offset(
-            r, 0.0, d=self.surf_d(-1)
-        )
-        bfl_lo = torch.min(z_last_surf)
-        bfl_hi = torch.max(z_last_surf)
+        bfl_lo, bfl_hi = self._bfl_range()
         loss_clearance += relu((bfl_min - bfl_lo) / bfl_range)
         loss_envelope += relu((bfl_hi - bfl_max) / bfl_range)
 
