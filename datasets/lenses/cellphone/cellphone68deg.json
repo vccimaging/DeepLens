@@ -1,7 +1,7 @@
 {
-    "info": "An cellphone lens (80deg FoV, F/2.0) designed by DeepLens, Xinge Yang",
-    "foclen": 6.525688727904891,
-    "fnum": 3.2628443639524454,
+    "info": "A cellphone lens (68deg FoV, F/2.8) designed by DeepLens, Xinge Yang",
+    "foclen": 5.622400603961005,
+    "fnum": 2.8112003019805023,
     "r_sensor": 3.5649999999999995,
     "d_sensor": 8.093751907348633,
     "sensor_size": [
