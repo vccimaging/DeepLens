@@ -66,13 +66,11 @@ RelativeField = Annotated[
     float,
     Field(
         ge=0,
-        le=4,
+        le=1,
         allow_inf_nan=False,
         strict=True,
-        description="Meridional field as a fraction of the sensor half-height: 1 is "
-        "the half-height; values up to the half-diagonal ratio (sqrt(2) for a "
-        "square sensor) reach the corner's radius, which for a centered lens gives "
-        "the corner field's MTF.",
+        description="Object angle as a fraction of the half-diagonal field of view: "
+        "0 is on axis and 1 the full field at the sensor corner.",
     ),
     Num,
 ]
@@ -99,8 +97,8 @@ FieldAngle = Annotated[
         lt=90,
         allow_inf_nan=False,
         strict=True,
-        description="Object field angle in degrees along sensor y; replaces "
-        "relative_field. May reach the sensor corner's radius.",
+        description="Object field angle in degrees; replaces relative_field. At "
+        "most the half-diagonal field of view (the sensor corner).",
     ),
     Num,
 ]
@@ -296,9 +294,9 @@ def create_server(
             "recentered and cannot show lateral colour. Say the type is inferred. "
             "Count elements with inspect_lens, not the layout image, and recompute "
             "diffraction cutoff and Airy radius for any other F-number. "
-            "MTF relative_field=1 is the sensor half-height, not the corner; values "
-            "up to data.field.corner_relative_field reach the corner's radius. Name "
-            "fields by data.field.object_angle_deg, or pass field_angle_deg. For a "
+            "MTF relative_field is a fraction of the half-diagonal field of view: 1 "
+            "is the full field at the sensor corner. Name fields by "
+            "data.field.object_angle_deg, or pass field_angle_deg. For a "
             "wide-angle lens with a small stop, pass ray_aiming=true. "
             "Tools save new local artifacts and never modify input lenses."
             " For external renderers, generate_camera_rays exports camera-local ray "
@@ -583,8 +581,9 @@ def create_server(
                         }
                     metadata["rays_per_wavelength_per_field"] = 8192
                     metadata["field_convention"] = (
-                        "Meridional angles from zero to the real half-diagonal FoV; "
-                        "these differ from the PSF/MTF normalized sensor coordinates."
+                        "Meridional angles from zero to the real half-diagonal FoV, "
+                        "the same relative fields compute_mtf uses (1 = sensor corner); "
+                        "compute_psf's field_xy are normalized sensor coordinates."
                     )
                     summary = "Polychromatic spot radii relative to the combined RGB centroid."
                 else:
@@ -594,62 +593,49 @@ def create_server(
                     metadata["wavelength_nm"] = wavelength_nm
                     half_w, half_h = (size / 2 for size in lens.sensor_size)
                     foclen = float(lens.foclen)
+                    rfov_deg = math.degrees(float(lens.rfov))
+                    # A relative field is the object angle over the half-diagonal
+                    # FoV (1 = full field at the sensor corner), as in
+                    # analyze_spots; a centered lens is rotationally symmetric,
+                    # so the meridional field along y stands for any azimuth.
                     if settings.get("field_angle_deg") is not None:
-                        # The PSF places its object point at image height
-                        # f tan(angle) (pinhole model), so invert that here.
-                        angle = settings["field_angle_deg"]
                         settings["relative_field"] = (
-                            math.tan(math.radians(angle)) * foclen / half_h
+                            settings["field_angle_deg"] / rfov_deg
                         )
-                        metadata["relative_field"] = settings["relative_field"]
-                    # A centered lens is rotationally symmetric, so the meridional
-                    # field may run out to the corner's radius.
-                    corner = float(lens.r_sensor) / half_h
-                    corner_angle = math.degrees(
-                        math.atan(float(lens.r_sensor) / foclen)
-                    )
-                    if settings.get("relative_field", 0.0) > corner + 1e-9:
-                        asked = settings.get("field_angle_deg")
-                        raise ToolError(
-                            (
-                                f"{asked:g} deg"
-                                if asked is not None
-                                else f"relative_field {settings['relative_field']:g}"
+                    if "field_xy" in settings:
+                        field_xy = settings["field_xy"]
+                    else:
+                        relative = settings.get("relative_field", 0.0)
+                        if relative > 1 + 1e-9:
+                            raise ToolError(
+                                f"{relative * rfov_deg:.4g} deg is beyond the full field "
+                                f"({rfov_deg:.4g} deg, the sensor corner); use "
+                                "relative_field <= 1 or field_angle_deg <= "
+                                f"{rfov_deg:.4g}."
                             )
-                            + " is beyond the sensor corner: at most relative_field "
-                            f"{corner:.4g} or {corner_angle:.4g} deg (image height "
-                            f"{float(lens.r_sensor):.4g} mm). The ray-traced "
-                            f"half-diagonal field is {math.degrees(float(lens.rfov)):.4g} deg."
-                        )
-                    field_xy = settings.get(
-                        "field_xy", (0.0, -settings.get("relative_field", 0.0))
-                    )
+                        metadata["relative_field"] = relative
+                        field_xy = (0.0, -lens.relative_field_to_sensor_y(relative))
                     metadata["field_xy"] = list(field_xy)
-                    image_height = math.hypot(
-                        field_xy[0] * half_w, field_xy[1] * half_h
+                    angle = math.degrees(
+                        math.atan(
+                            math.hypot(field_xy[0] * half_w, field_xy[1] * half_h)
+                            / foclen
+                        )
                     )
                     field = {
-                        "image_height_mm": image_height,
-                        "fraction_of_half_diagonal": image_height
-                        / float(lens.r_sensor),
-                        "object_angle_deg": math.degrees(
-                            math.atan(image_height / foclen)
-                        ),
+                        "relative_field": angle / rfov_deg,
+                        "object_angle_deg": angle,
+                        "full_field_deg": rfov_deg,
                         "half_height_angle_deg": math.degrees(
                             math.atan(half_h / foclen)
                         ),
-                        "corner_relative_field": corner,
-                        "corner_angle_deg": corner_angle,
-                        "half_diagonal_fov_deg": math.degrees(float(lens.rfov)),
                     }
                     metadata["field_convention"] = (
-                        "Normalized sensor x/y; MTF maps relative_field to y=-relative_field, "
-                        "so relative_field=1 is the sensor half-height and "
-                        "data.field.corner_relative_field reaches the corner's radius "
-                        "(the corner field, for a centered lens). data.field gives the "
-                        "image height, the object angle (atan of image height over "
-                        "focal length, where DeepLens places the point), and the "
-                        "half-height, corner and ray-traced half-diagonal angles."
+                        "relative_field is the object angle over the half-diagonal "
+                        "FoV (data.field.full_field_deg): 0 is on axis and 1 the full "
+                        "field at the sensor corner, as in analyze_spots. MTF puts it "
+                        "along sensor y; compute_psf's field_xy are normalized sensor "
+                        "x/y (y=1 is the half-height, at half_height_angle_deg)."
                     )
                     psf = lens.psf(
                         [*field_xy, lens.obj_depth],
@@ -904,7 +890,7 @@ def create_server(
         field_angle_deg: FieldAngle | None = None,
         ray_aiming: RayAiming = False,
     ) -> ToolResult:
-        """Compute geometric tangential/sagittal MTF in cycles/mm at a meridional field and its values at chosen frequencies. relative_field 1 is the sensor half-height and may run to the corner's radius; field_angle_deg gives the field in degrees instead."""
+        """Compute geometric tangential/sagittal MTF in cycles/mm at a field and its values at chosen frequencies. relative_field is a fraction of the half-diagonal FoV (1 = full field at the sensor corner); field_angle_deg gives the angle instead."""
         return run(
             "compute_mtf",
             lens_path,

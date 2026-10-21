@@ -5,8 +5,8 @@ Every measurement uses one object distance, infinity unless
 infinity). `--ray-aiming` aims collimated bundles at the stop. With
 `--mtf-freq`, MTF is reported at the primary wavelength (`mtf_tan_sag`) and
 at each RGB wavelength with the worst value, next to the diffraction-limited
-MTF; rows are sensor heights y (1 is the half-height) plus `corner`, the
-corner's radius along y, each with its image height and object angle.
+MTF; rows are relative fields 0, 0.7 and 1.0 of the target half-diagonal FoV
+(1 is the full field at the sensor corner), each with its object angle.
 """
 
 import argparse
@@ -90,7 +90,6 @@ cra = (
 mtf, mtf_rgb, mtf_fields, mtf_limit = {}, {}, {}, {}
 nyquist = 0.5 / lens.pixel_size
 if args.mtf_freq:  # tangential, sagittal at sensor heights y (y=1 is half-height)
-    half_h = lens.sensor_size[1] / 2
     for wvln in lens.wvln_rgb:
         # Aberration-free MTF of the same F-number pupil at this wavelength.
         nu = min(args.mtf_freq * wvln * 1e-3 * float(lens.fnum), 1.0)
@@ -98,16 +97,14 @@ if args.mtf_freq:  # tangential, sagittal at sensor heights y (y=1 is half-heigh
         mtf_limit[f"{wvln * 1000:.0f}"] = round(
             2 / math.pi * (phi - math.cos(phi) * math.sin(phi)), 3
         )
-    # Rows at sensor heights y (1 is the half-height) and at the corner's
-    # radius along y, which for a centered lens is the corner field.
-    rows = {f"y{y}": y for y in (0.0, 0.7, 1.0)}
-    rows["corner"] = float(lens.r_sensor) / half_h
-    for key, y in rows.items():
+    # Rows at relative fields of the target half-diagonal FoV (1 = full field at
+    # the sensor corner), placed along sensor y.
+    rows = {f"field{r}": r for r in (0.0, 0.7, 1.0)}
+    for key, relative in rows.items():
+        y = lens.relative_field_to_sensor_y(relative)
         mtf_fields[key] = {
-            "image_height_mm": round(y * half_h, 4),
-            "object_angle_deg": round(
-                math.degrees(math.atan(y * half_h / float(lens.foclen))), 2
-            ),
+            "object_angle_deg": round(relative * args.fov / 2, 2),
+            "sensor_y": round(y, 4),
         }
         pairs = {}
         for wvln in dict.fromkeys([*lens.wvln_rgb, lens.primary_wvln]):

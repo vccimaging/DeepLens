@@ -564,3 +564,20 @@ def test_distortion_on_axis_limit_is_stable():
         angles, distortion = wide.calc_distortion_radial(num_points=num_points)
         assert angles[0] == 0 and len(distortion) == num_points
         assert abs(distortion[0]) < 5e-4  # on-axis limit, not the edge value
+
+
+def test_relative_field_one_is_the_full_field_at_the_corner():
+    """Relative field 1 places the PSF object at the half-diagonal FoV, imaged at the corner."""
+    from deeplens import GeoLens
+
+    lens = GeoLens("datasets/lenses/cellphone/cellphone68deg.json", dtype=torch.float64)
+    half_h = lens.sensor_size[1] / 2
+    y = lens.relative_field_to_sensor_y(1.0)
+    assert y * half_h == pytest.approx(float(lens.foclen) * np.tan(float(lens.rfov)))
+    assert y > 1.0  # beyond the sensor half-height
+    depth = -1e4
+    scale = lens.calc_scale(depth)
+    center = lens.psf_center(
+        torch.tensor([[0.0, -y * scale * half_h, depth]], dtype=torch.float64)
+    )
+    assert float(center.norm()) == pytest.approx(lens.r_sensor, rel=0.01)

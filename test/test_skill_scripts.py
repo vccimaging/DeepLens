@@ -31,13 +31,13 @@ def test_check_design_object_distance_and_nyquist():
     assert at_infinity["sensor_nyquist_lp_mm"] > 100
     assert all(len(pair) == 2 for pair in at_infinity["mtf_tan_sag"].values())
     by_wavelength = at_infinity["mtf_tan_sag_by_wavelength_nm"]
-    assert set(by_wavelength["y1.0"]) == {"656", "587", "486"}
+    assert set(by_wavelength["field1.0"]) == {"656", "587", "486"}
     values = [v for pairs in by_wavelength.values() for p in pairs.values() for v in p]
     assert at_infinity["mtf_worst_over_rgb"] == min(values)
     fields = at_infinity["mtf_fields"]
-    assert fields["y1.0"]["object_angle_deg"] < fields["corner"]["object_angle_deg"]
-    assert fields["corner"]["image_height_mm"] == pytest.approx(3.565, abs=1e-3)
-    assert set(at_infinity["mtf_tan_sag"]) == {"y0.0", "y0.7", "y1.0", "corner"}
+    assert set(fields) == {"field0.0", "field0.7", "field1.0"}
+    assert fields["field1.0"]["object_angle_deg"] == pytest.approx(34.0)  # target edge
+    assert fields["field1.0"]["sensor_y"] > 1.0  # the corner, beyond the half-height
     assert 0 < at_infinity["mtf_diffraction_limited_by_wavelength_nm"]["587"] < 1
 
     near = check_design("--mtf-freq", "300", "--object-distance", "20000")

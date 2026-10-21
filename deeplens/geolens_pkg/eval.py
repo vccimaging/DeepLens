@@ -55,6 +55,8 @@ Functions:
             object points (used for warp/unwarp).
 
     MTF (Modulation Transfer Function):
+        relative_field_to_sensor_y: Normalized sensor y of the PSF point for a
+            relative field (fraction of the half-diagonal FoV; 1 = corner).
         mtf: Geometric MTF (tangential + sagittal) at a single field position
             via PSF → FFT.
         psf2mtf: Static utility converting a 2-D PSF array to tangential and
@@ -1134,6 +1136,31 @@ class GeoLensEval:
     # ================================================================
     # MTF
     # ================================================================
+    def relative_field_to_sensor_y(self, relative_field):
+        """Map a relative field to the normalized sensor y of its PSF point.
+
+        A relative field is the object angle as a fraction of the half-diagonal
+        field of view, $\\theta = r \\cdot$ ``self.rfov``: 0 is on axis and 1 is
+        the full field, whose chief ray lands at the sensor corner. A PSF point
+        at normalized sensor y places its object at
+        $\\arctan(y \\, h / 2 / f)$ (pinhole model), so the matching
+        coordinate is
+
+        $$y = \\frac{f \\tan\\theta}{h / 2},$$
+
+        which exceeds 1 beyond the sensor half-height (about $\\sqrt{2}$ at the
+        corner of a square sensor without distortion).
+
+        Args:
+            relative_field (float): Fraction of the half-diagonal FoV, >= 0.
+
+        Returns:
+            sensor_y (float): Normalized sensor y for a PSF point (positive;
+                pass ``-sensor_y`` for the conventional downward field).
+        """
+        theta = float(relative_field) * float(self.rfov)
+        return float(self.foclen) * math.tan(theta) / (self.sensor_size[1] / 2)
+
     def mtf(self, fov, wvln=None):
         """Compute the geometric MTF at a single field position.
 
@@ -1152,8 +1179,9 @@ class GeoLensEval:
         between the two indicates astigmatism.
 
         Args:
-            fov (float): Field angle in radians.  Internally mapped to a
-                normalized point ``[0, -fov/rfov, self.obj_depth]``.
+            fov (float): Field angle in radians. The object is placed at that
+                angle, so ``fov=self.rfov`` is the full field at the sensor
+                corner (see ``relative_field_to_sensor_y``).
             wvln (float): Wavelength in µm. When ``None`` (default), falls
                 back to ``self.primary_wvln``.
 
@@ -1165,7 +1193,8 @@ class GeoLensEval:
             mtf_sag (np.ndarray): Sagittal MTF values, same normalization.
         """
         wvln = self.primary_wvln if wvln is None else wvln
-        point = [0, -fov / self.rfov, self.obj_depth]
+        sensor_y = self.relative_field_to_sensor_y(fov / float(self.rfov))
+        point = [0, -sensor_y, self.obj_depth]
         psf = self.psf(points=point, recenter=True, wvln=wvln)
         freq, mtf_tan, mtf_sag = self.psf2mtf(psf, pixel_size=self.pixel_size)
         return freq, mtf_tan, mtf_sag
@@ -1267,7 +1296,8 @@ class GeoLensEval:
             save_name (str): File path for the output PNG.
                 Defaults to ``'./lens_mtf.png'``.
             relative_fov_list (list[float]): Relative field positions in
-                ``[0, 1]``, where 0 = on-axis and 1 = full field.
+                ``[0, 1]`` as fractions of the half-diagonal FoV, where 0 =
+                on-axis and 1 = full field at the sensor corner.
                 Defaults to ``[0.0, 0.7, 1.0]``.
             depth_list (list[float]): Object distances in mm.
                 ``float('inf')`` is automatically replaced by
@@ -1297,7 +1327,7 @@ class GeoLensEval:
         for depth_idx, depth in enumerate(depth_list):
             for fov_idx, fov_relative in enumerate(relative_fov_list):
                 # Calculate rgb PSF
-                point = [0, -fov_relative, depth]
+                point = [0, -self.relative_field_to_sensor_y(fov_relative), depth]
                 psf_rgb = self.psf_rgb(points=point, ks=psf_ks, recenter=True)
 
                 # Calculate MTF curves for rgb wavelengths

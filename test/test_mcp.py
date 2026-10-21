@@ -156,22 +156,32 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
     saved_mtf = np.loadtxt(
         results["compute_mtf"]["artifacts"]["mtf_csv"], delimiter=",", skiprows=1
     )
-    # Constructor sampling consumes RNG too; seed before creating the comparison lens.
-    with torch.no_grad(), torch.random.fork_rng():
-        torch.manual_seed(settings["seed"])
-        np.random.seed(settings["seed"])
-        lens = GeoLens(str(source), device="cpu", dtype=torch.float64)
-        lens.obj_depth = -settings["object_distance_mm"]
-        direct_psf = lens.psf(
-            [0.0, -0.3, -settings["object_distance_mm"]],
-            wvln=settings["wavelength_nm"] / 1000,
-            ks=settings["kernel_size"],
-            spp=settings["num_rays"],
-            model="geometric",
-            recenter=True,
-        ).numpy()
-    np.testing.assert_allclose(saved_psf, direct_psf, rtol=1e-10, atol=1e-12)
-    direct_mtf = np.column_stack(lens.psf2mtf(direct_psf, lens.pixel_size))
+
+    def direct_psf(sensor_y=None, relative_field=None):
+        # Constructor sampling consumes RNG too; seed before creating the lens,
+        # as each tool call does.
+        with torch.no_grad(), torch.random.fork_rng():
+            torch.manual_seed(settings["seed"])
+            np.random.seed(settings["seed"])
+            lens = GeoLens(str(source), device="cpu", dtype=torch.float64)
+            lens.obj_depth = -settings["object_distance_mm"]
+            if relative_field is not None:
+                sensor_y = lens.relative_field_to_sensor_y(relative_field)
+            psf = lens.psf(
+                [0.0, -sensor_y, -settings["object_distance_mm"]],
+                wvln=settings["wavelength_nm"] / 1000,
+                ks=settings["kernel_size"],
+                spp=settings["num_rays"],
+                model="geometric",
+                recenter=True,
+            ).numpy()
+        return lens, psf
+
+    lens, psf_at_y = direct_psf(sensor_y=0.3)  # compute_psf field_xy [0, -0.3]
+    np.testing.assert_allclose(saved_psf, psf_at_y, rtol=1e-10, atol=1e-12)
+    # compute_mtf relative_field 0.3 is a fraction of the half-diagonal FoV.
+    lens, psf_at_field = direct_psf(relative_field=0.3)
+    direct_mtf = np.column_stack(lens.psf2mtf(psf_at_field, lens.pixel_size))
     np.testing.assert_allclose(saved_mtf, direct_mtf, rtol=1e-10, atol=1e-12)
     mtf = results["compute_mtf"]["data"]
     np.testing.assert_allclose(
@@ -387,24 +397,23 @@ def test_field_angles_and_ray_aiming(tmp_path):
     mtf = asyncio.run(
         server.call_tool("compute_mtf", {**arguments, "field_angle_deg": 20})
     ).structured_content
-    half_h = phone.sensor_size[1] / 2
-    expected = math.tan(math.radians(20)) * float(phone.foclen) / half_h
-    assert mtf["metadata"]["relative_field"] == pytest.approx(expected)
-    field = mtf["data"]["field"]
-    assert field["object_angle_deg"] == pytest.approx(20.0)
-    assert field["image_height_mm"] == pytest.approx(expected * half_h)
-    assert field["half_height_angle_deg"] < field["corner_angle_deg"]
-    corner = asyncio.run(
-        server.call_tool(
-            "compute_mtf",
-            {**arguments, "relative_field": field["corner_relative_field"]},
+    full = math.degrees(float(phone.rfov))
+    # The tool's lens traces its own FoV, so allow sampling-level differences.
+    assert mtf["metadata"]["relative_field"] == pytest.approx(20 / full, rel=1e-3)
+    assert mtf["data"]["field"]["object_angle_deg"] == pytest.approx(20.0)
+    edge = asyncio.run(
+        server.call_tool("compute_mtf", {**arguments, "relative_field": 1.0})
+    ).structured_content
+    # Relative field 1 is the full field at the sensor corner, as in analyze_spots.
+    assert edge["data"]["field"]["object_angle_deg"] == pytest.approx(full, rel=1e-3)
+    assert edge["data"]["field"]["half_height_angle_deg"] < full
+    assert -edge["metadata"]["field_xy"][1] == pytest.approx(
+        phone.relative_field_to_sensor_y(1.0), rel=1e-3
+    )
+    with pytest.raises(ToolError, match="beyond the full field"):
+        asyncio.run(
+            server.call_tool("compute_mtf", {**arguments, "field_angle_deg": 36})
         )
-    ).structured_content["data"]["field"]
-    assert corner["fraction_of_half_diagonal"] == pytest.approx(1.0)
-    assert corner["object_angle_deg"] == pytest.approx(field["corner_angle_deg"])
-    for beyond in ({"field_angle_deg": 36}, {"relative_field": 1.6}):
-        with pytest.raises(ToolError, match="beyond the sensor corner"):
-            asyncio.run(server.call_tool("compute_mtf", {**arguments, **beyond}))
 
     fov = {
         aim: asyncio.run(
