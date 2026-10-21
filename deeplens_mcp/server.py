@@ -37,7 +37,15 @@ def _number_from_text(value):
 
 
 Num = BeforeValidator(_number_from_text)
-LensPath = Annotated[str, Field(min_length=1, max_length=1024)]
+LensPath = Annotated[
+    str,
+    Field(
+        min_length=1,
+        max_length=1024,
+        description="Lens file relative to the workspace, or an absolute path inside "
+        "it or a temporary directory; omitted, the workspace's own lens file.",
+    ),
+]
 Seed = Annotated[int, Field(ge=0, le=2**32 - 1, strict=True), Num]
 Distance = Annotated[
     float,
@@ -82,20 +90,66 @@ class AnalysisResult(BaseModel):
 ToolResult = Annotated[CallToolResult, AnalysisResult]
 
 
-def read_lens_file(workspace: Path, lens_path: str) -> tuple[bytes, str]:
-    """Read a bounded workspace lens file once; return its bytes and suffix."""
-    relative = Path(lens_path)
-    if relative.is_absolute() or ".." in relative.parts or ":" in lens_path:
-        raise ToolError("Use a relative workspace lens path.")
-    path = (workspace / relative).resolve()
-    suffix = path.suffix.lower()
-    if not path.is_relative_to(workspace) or suffix not in LENS_SUFFIXES:
-        raise ToolError(
-            "Lens must be a .json, .zmx or .seq file inside the configured workspace."
+def temporary_dirs() -> tuple[Path, ...]:
+    """System temporary directories, where agents keep scratch copies of lenses."""
+    dirs = {Path(tempfile.gettempdir()).resolve()}
+    if Path("/tmp").is_dir():
+        dirs.add(Path("/tmp").resolve())
+    return tuple(sorted(dirs))
+
+
+def default_lens_path(workspace: Path) -> str:
+    """Return the workspace's own lens file: its only top-level one, or lens.json."""
+    found = sorted(
+        path.name
+        for path in workspace.iterdir()
+        if path.is_file()
+        and path.suffix.lower() in LENS_SUFFIXES
+        and not path.name.startswith(".")
+    )
+    if len(found) == 1:
+        return found[0]
+    if "lens.json" in found:
+        return "lens.json"
+    raise ToolError(
+        "Pass lens_path: the workspace has "
+        + (
+            f"{len(found)} top-level lens files ({', '.join(found[:10])})."
+            if found
+            else "no top-level .json, .zmx or .seq file."
         )
+    )
+
+
+def read_lens_file(
+    workspace: Path, lens_path: str, read_dirs: tuple[Path, ...] = ()
+) -> tuple[bytes, str]:
+    """Read a bounded lens file once; return its bytes and suffix.
+
+    Relative paths resolve in the workspace. Absolute paths, after resolving
+    symlinks, must lie inside the workspace or one of `read_dirs`.
+    """
+    given = Path(lens_path)
+    if ".." in given.parts or (":" in lens_path and not given.is_absolute()):
+        raise ToolError("Use a lens path without '..' or a scheme prefix.")
+    path = (given if given.is_absolute() else workspace / given).resolve()
+    if not any(path.is_relative_to(root) for root in (workspace, *read_dirs)):
+        places = (
+            "the workspace or a temporary directory" if read_dirs else "the workspace"
+        )
+        raise ToolError(
+            f"Lens must be inside {places} (workspace: {workspace}); save a copy "
+            "there and pass its path."
+        )
+    suffix = path.suffix.lower()
+    if suffix not in LENS_SUFFIXES:
+        raise ToolError("Lens must be a .json, .zmx or .seq file.")
     try:
         if not path.is_file():
-            raise ToolError("Lens file was not found in the configured workspace.")
+            raise ToolError(
+                f"Lens file {lens_path} was not found; relative paths resolve in the "
+                f"workspace ({workspace})."
+            )
         with path.open("rb") as source:
             raw = source.read(MAX_INPUT_BYTES + 1)
     except OSError:
@@ -121,8 +175,18 @@ def diffraction_mtf(frequency: float, cutoff: float) -> float:
     return 2 / math.pi * (phi - math.cos(phi) * math.sin(phi))
 
 
-def create_server(workspace: Path, device: str = "cpu", precision: str = "float64"):
-    """Create local optical analysis and camera-ray tools; never start a network listener."""
+def create_server(
+    workspace: Path,
+    device: str = "cpu",
+    precision: str = "float64",
+    read_temporary_dirs: bool = True,
+):
+    """Create local optical analysis and camera-ray tools; never start a network listener.
+
+    Tools read lens files in the workspace and, unless `read_temporary_dirs`
+    is False, in the system temporary directories; they write only under
+    `<workspace>/.deeplens-mcp`.
+    """
     workspace = Path(workspace).expanduser().resolve(strict=True)
     if not workspace.is_dir():
         raise ValueError("Workspace must be an existing directory.")
@@ -155,6 +219,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
     # Small analysis batches are slower with large CPU thread pools.
     if torch_device.type == "cpu":
         torch.set_num_threads(1)
+    read_dirs = temporary_dirs() if read_temporary_dirs else ()
     output_root = workspace / ".deeplens-mcp"
     if output_root.is_symlink():
         raise ValueError("The .deeplens-mcp output directory must not be a symlink.")
@@ -169,7 +234,14 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
             "freeform, and illumination systems are out of scope, so say so instead of "
             "building workarounds. Read lens properties with inspect_lens, not from the "
             "file text, whose header fields may be stale. "
-            "Use a relative workspace path. Distances are positive object "
+            "lens_path is relative to the workspace, or an absolute path inside it"
+            + (
+                " or a temporary directory, such as an agent's scratch copy"
+                if read_dirs
+                else ""
+            )
+            + "; omitted, it is the workspace's only top-level lens file (or lens.json). "
+            "Distances are positive object "
             "distances in mm, wavelengths in nm; omitting object_distance_mm uses the "
             "lens file's object distance (often DeepLens's 20 m default), and 1e9 "
             "stands in for an object at infinity. Use matching settings for comparisons. "
@@ -181,8 +253,10 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
             "deriving them: inspect_lens gives back focal length, total track, sensor "
             "Nyquist, diffraction cutoff and Airy radius; compute_mtf gives values at "
             "chosen frequencies next to the diffraction-limited MTF. "
-            "Check inspect_lens focus first: a sensor offset beyond the depth of focus "
-            "adds defocus to every spot, PSF and MTF result, so report it. "
+            "Check inspect_lens focus first: past the depth of focus, results include "
+            "defocus, which refocusing may reduce in some fields and increase in "
+            "others; report the offset, and measure a refocused copy before "
+            "attributing blur to either defocus or aberrations. "
             "Measure before naming dominant aberrations: compute_mtf on axis at each "
             "RGB wavelength (one much sharper means axial colour, not spherical "
             "aberration or defocus) and tangential vs sagittal MTF at relative field "
@@ -205,7 +279,9 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
         started = time.monotonic()
         try:
             with redirect_stdout(sys.stderr), torch.no_grad():
-                raw, suffix = read_lens_file(workspace, lens_path)
+                if lens_path is None:
+                    lens_path = default_lens_path(workspace)
+                raw, suffix = read_lens_file(workspace, lens_path, read_dirs)
                 if output_root.is_symlink() or output_root.resolve() != output_root:
                     raise ToolError(
                         "The output directory must remain inside the workspace."
@@ -249,6 +325,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                         "length; afocal and diverging systems are not supported."
                     )
                 metadata = {
+                    "lens_path": lens_path,
                     "deeplens_version": package_version,
                     "torch_version": torch.__version__,
                     "device": str(torch_device),
@@ -375,10 +452,11 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                             f"The sensor is {abs(offset_um):.3g} um {side} best focus "
                             f"for an object {where} "
                             f"({abs(offset_um) / depth_of_focus_um:.2g} times the "
-                            f"+/-{depth_of_focus_um:.2g} um depth of focus), so defocus "
-                            "adds to every spot, PSF and MTF result. Say so before "
-                            "naming aberrations; GeoLens.refocus(foc_dist="
-                            f"{target}) moves the sensor there."
+                            f"+/-{depth_of_focus_um:.2g} um depth of focus). Spot, PSF "
+                            "and MTF results include this defocus, but refocusing can "
+                            "sharpen some fields and blur others: before attributing "
+                            "blur to defocus or to aberrations, save a copy after "
+                            f"GeoLens.refocus(foc_dist={target}) and measure both."
                         )
                     data = {
                         "focal_length_mm": float(lens.foclen),
@@ -633,7 +711,9 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
         annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
     )
     def inspect_lens(
-        lens_path: LensPath, object_distance_mm: Distance | None = None, seed: Seed = 0
+        lens_path: LensPath | None = None,
+        object_distance_mm: Distance | None = None,
+        seed: Seed = 0,
     ) -> ToolResult:
         """Inspect a .json/.zmx/.seq lens: f, F#, FoV, TTL, BFL, Nyquist, diffraction limits, focus offset, element counts, mm surfaces, native JSON."""
         return run("inspect_lens", lens_path, seed, object_distance_mm)
@@ -642,7 +722,9 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
         annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
     )
     def plot_layout(
-        lens_path: LensPath, object_distance_mm: Distance | None = None, seed: Seed = 0
+        lens_path: LensPath | None = None,
+        object_distance_mm: Distance | None = None,
+        seed: Seed = 0,
     ) -> ToolResult:
         """Plot surfaces and rays. Positive object distance in mm; omitted uses the prescription."""
         return run("plot_layout", lens_path, seed, object_distance_mm)
@@ -651,7 +733,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
         annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
     )
     def analyze_spots(
-        lens_path: LensPath,
+        lens_path: LensPath | None = None,
         num_fields: Annotated[int, Field(ge=1, le=9, strict=True), Num] = 3,
         object_distance_mm: Distance | None = None,
         seed: Seed = 0,
@@ -665,7 +747,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
         annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
     )
     def compute_psf(
-        lens_path: LensPath,
+        lens_path: LensPath | None = None,
         field_xy: tuple[Coordinate, Coordinate] = (0.0, 0.0),
         wavelength_nm: Wavelength | None = None,
         kernel_size: KernelSize = 64,
@@ -689,7 +771,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
         annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
     )
     def compute_mtf(
-        lens_path: LensPath,
+        lens_path: LensPath | None = None,
         relative_field: RelativeField = 0.0,
         wavelength_nm: Wavelength | None = None,
         kernel_size: KernelSize = 64,

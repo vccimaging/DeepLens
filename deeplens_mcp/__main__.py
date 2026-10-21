@@ -18,6 +18,11 @@ def main():
     parser.add_argument(
         "--precision", choices=("float32", "float64"), default="float64"
     )
+    parser.add_argument(
+        "--workspace-only",
+        action="store_true",
+        help="read lenses only inside the workspace, not temporary directories",
+    )
     args = parser.parse_args()
     try:
         from .server import create_server
@@ -28,7 +33,12 @@ def main():
             )
         raise
     try:
-        server = create_server(args.workspace, args.device, args.precision)
+        server = create_server(
+            args.workspace,
+            args.device,
+            args.precision,
+            read_temporary_dirs=not args.workspace_only,
+        )
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     # Flush startup buffers before the SDK takes ownership of the protocol streams.

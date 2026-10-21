@@ -19,7 +19,7 @@ from mcp.client.stdio import stdio_client
 from mcp.server.mcpserver.exceptions import ToolError
 
 from deeplens import GeoLens
-from deeplens_mcp.server import create_server
+from deeplens_mcp.server import create_server, temporary_dirs
 
 
 def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
@@ -33,7 +33,15 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
     (tmp_path / "oversized.json").write_bytes(b" " * (1024 * 1024 + 1))
     parameters = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "deeplens_mcp", "--workspace", str(tmp_path), "--device", "cpu"],
+        args=[
+            "-m",
+            "deeplens_mcp",
+            "--workspace",
+            str(tmp_path),
+            "--device",
+            "cpu",
+            "--workspace-only",
+        ],
         cwd=tmp_path,
         env={**os.environ, "MPLCONFIGDIR": str(tmp_path / "matplotlib")},
     )
@@ -67,7 +75,8 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         "generate_camera_rays",
                     }
                     psf_schema = tools["compute_psf"].input_schema
-                    assert "lens_path" in psf_schema["required"]
+                    assert "lens_path" not in psf_schema.get("required", [])
+                    assert psf_schema["properties"]["lens_path"]["anyOf"]
                     assert psf_schema["properties"]["num_rays"]["maximum"] == 16384
                     assert psf_schema["properties"]["kernel_size"]["maximum"] == 128
                     assert tools["compute_psf"].output_schema is not None
@@ -199,6 +208,47 @@ def test_native_lens_formats_are_inspected(tmp_path, lens_file):
     )
 
 
+def test_saved_copies_and_default_lens(tmp_path):
+    """Agents can analyze copies saved in temporary directories; lens_path has a default."""
+    workspace = tmp_path / "project"
+    scratch = tmp_path / "scratch"
+    workspace.mkdir()
+    scratch.mkdir()
+    source = Path("datasets/lenses/cellphone/cellphone68deg.json")
+    (workspace / "phone.json").write_bytes(source.read_bytes())
+    lens = GeoLens(str(source), dtype=torch.float64)
+    lens.refocus(foc_dist=float("inf"))
+    copy = scratch / "refocused.json"
+    lens.write_lens_json(str(copy))
+
+    def inspect(server, **arguments):
+        return asyncio.run(
+            server.call_tool("inspect_lens", {"object_distance_mm": 1e9, **arguments})
+        ).structured_content
+
+    server = create_server(workspace)
+    assert inspect(server)["metadata"]["lens_path"] == "phone.json"
+    assert inspect(server, lens_path=str(workspace / "phone.json"))["data"]["focus"]
+    saved = inspect(server, lens_path=str(copy))["data"]["focus"]
+    assert abs(saved["sensor_offset_um"]) < saved["depth_of_focus_um"]
+    with pytest.raises(ToolError, match="relative paths resolve in the workspace"):
+        inspect(server, lens_path="refocused.json")
+
+    strict = create_server(workspace, read_temporary_dirs=False)
+    with pytest.raises(ToolError, match="inside the workspace"):
+        inspect(strict, lens_path=str(copy))
+    outside = source.resolve()
+    if not any(outside.is_relative_to(root) for root in temporary_dirs()):
+        with pytest.raises(ToolError, match="save a copy there"):
+            inspect(server, lens_path=str(outside))
+
+    (workspace / "other.zmx").write_bytes(
+        Path("datasets/lenses/camera/ef35mm_f2.0.zmx").read_bytes()
+    )
+    with pytest.raises(ToolError, match="Pass lens_path: the workspace has 2"):
+        inspect(server)
+
+
 def test_load_errors_and_assumed_sensor_reach_the_agent(tmp_path):
     """Agents see why a file fails to load and which sensor values were assumed."""
     for name in ("zemax_double_gaussian.zmx", "camera/ef35mm_f2.0.zmx"):
@@ -314,6 +364,7 @@ def test_focus_offset_is_reported(tmp_path):
     assert any(
         "behind best focus for an object at infinity" in w
         and 'refocus(foc_dist=float("inf"))' in w
+        and "sharpen some fields and blur others" in w
         for w in shipped["warnings"]
     )
     offset = focused["data"]["focus"]["sensor_offset_um"]

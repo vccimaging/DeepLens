@@ -38,8 +38,11 @@ types inferred from spots and MTF are fine if you say they are inferred.
 | Check a design against its targets and bounds | Python, recipe D |
 | Anything else | Python, using the API in section 6 |
 
-The MCP tools take `lens_path`, a path relative to the project directory
-(`.json`, `.zmx`, or `.seq`), and never optimize or modify lenses. Read each
+The MCP tools take `lens_path` (`.json`, `.zmx`, or `.seq`): relative to the
+project directory, or an absolute path inside it or a temporary directory, so
+they can analyze copies you save in a scratch folder. Omitted, it is the
+project's only top-level lens file (or `lens.json`). They never optimize or
+modify lenses. Read each
 result's `warnings`: they say when the file lacked sensor size or resolution
 and DeepLens assumed one, which changes every pixel-based number. Quote BFL,
 total track, Nyquist, diffraction cutoff, Airy radius, and MTF at a frequency
@@ -55,8 +58,9 @@ cannot start it, register the absolute path, e.g.
 To say which aberrations dominate, measure before naming them. First check
 focus: `inspect_lens` `focus` gives the sensor's offset from best focus at the
 analysis object distance (the criterion `refocus()` uses) and the depth of
-focus. Beyond it, defocus adds to every spot, PSF, and MTF result; say so, or
-analyze in Python after `lens.refocus(foc_dist=...)`. On axis,
+focus. Beyond it, results include defocus, but refocusing can sharpen some
+fields and blur others: say so, and before attributing blur to either, save a
+copy after `lens.refocus(foc_dist=...)` and measure both. On axis,
 compute MTF at each of the three RGB wavelengths: if one is much sharper, the
 blur is mainly axial colour, not spherical aberration or defocus, which soften
 all wavelengths alike. At 0.7 and 1.0 relative field, compare tangential and
@@ -194,8 +198,12 @@ Unsupported Zemax surface types (for example `PARAXIAL`) raise
 `scripts/check_design.py` grades at the target field angles, not the lens's
 own FoV: actual f, F#, FoV, TTL, BFL and their % errors, violated bound groups,
 spot RMS (um and pixels) and throughput at 0, 0.5, and 1.0 field, maximum
-distortion, edge chief-ray angle, and with `--mtf-freq` the MTF at that
-frequency. Pass the same `--constraint` values as the run.
+distortion, edge chief-ray angle, the sensor's offset from best focus, and
+with `--mtf-freq` the MTF at that frequency (null past the sensor Nyquist).
+It measures for an object at infinity unless `--object-distance MM` is given,
+while MCP tools default to the file's distance (often 20 m), so pass
+`object_distance_mm=1e9` when comparing. Add `--ray-aiming` for a wide-angle
+lens with a small stop. Pass the same `--constraint` values as the run.
 
 
 Run: `python "$SKILL_DIR/scripts/check_design.py" results/opt-01/final_lens.json --foclen 6.1 --fov 85 --fnum 1.9 --constraint ttl_max=7.3`.
