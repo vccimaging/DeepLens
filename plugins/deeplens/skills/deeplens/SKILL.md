@@ -116,7 +116,10 @@ say what is missing.
   half-height, not the corner. PSF points, MTF `relative_field`, and recipe
   D's `y` rows use them; MCP results (`data.field`) and recipe D
   (`mtf_fields`) give each row's image height and object angle, and
-  `compute_mtf` takes `field_angle_deg` instead. Name a field by its angle.
+  `compute_mtf` takes `field_angle_deg` instead. For the corner field of a
+  centered lens, use `relative_field` up to `data.field.corner_relative_field`
+  (the corner's radius along y) or recipe D's `corner` row. Name a field by
+  its angle.
 - `lens.foclen` (mm), `lens.fnum`, and `lens.rfov` are recomputed from the
   surfaces by `post_computation()`. Change them with `set_fnum`,
   `set_target_fov_fnum`, or `refocus`, not by assignment.

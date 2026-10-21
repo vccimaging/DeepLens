@@ -63,7 +63,18 @@ Wavelength = Annotated[
 ]
 Coordinate = Annotated[float, Field(ge=-1, le=1, allow_inf_nan=False, strict=True), Num]
 RelativeField = Annotated[
-    float, Field(ge=0, le=1, allow_inf_nan=False, strict=True), Num
+    float,
+    Field(
+        ge=0,
+        le=4,
+        allow_inf_nan=False,
+        strict=True,
+        description="Meridional field as a fraction of the sensor half-height: 1 is "
+        "the half-height; values up to the half-diagonal ratio (sqrt(2) for a "
+        "square sensor) reach the corner's radius, which for a centered lens gives "
+        "the corner field's MTF.",
+    ),
+    Num,
 ]
 KernelSize = Annotated[int, Field(ge=8, le=128, strict=True), Num]
 RayCount = Annotated[int, Field(ge=1024, le=16384, strict=True), Num]
@@ -89,7 +100,7 @@ FieldAngle = Annotated[
         allow_inf_nan=False,
         strict=True,
         description="Object field angle in degrees along sensor y; replaces "
-        "relative_field. Must be within the sensor half-height.",
+        "relative_field. May reach the sensor corner's radius.",
     ),
     Num,
 ]
@@ -285,7 +296,8 @@ def create_server(
             "recentered and cannot show lateral colour. Say the type is inferred. "
             "Count elements with inspect_lens, not the layout image, and recompute "
             "diffraction cutoff and Airy radius for any other F-number. "
-            "MTF relative_field=1 is the sensor half-height, not the corner: name "
+            "MTF relative_field=1 is the sensor half-height, not the corner; values "
+            "up to data.field.corner_relative_field reach the corner's radius. Name "
             "fields by data.field.object_angle_deg, or pass field_angle_deg. For a "
             "wide-angle lens with a small stop, pass ray_aiming=true. "
             "Tools save new local artifacts and never modify input lenses."
@@ -586,16 +598,29 @@ def create_server(
                         # The PSF places its object point at image height
                         # f tan(angle) (pinhole model), so invert that here.
                         angle = settings["field_angle_deg"]
-                        relative = math.tan(math.radians(angle)) * foclen / half_h
-                        if relative > 1 + 1e-9:
-                            raise ToolError(
-                                f"{angle:g} deg is beyond the sensor half-height "
-                                f"({math.degrees(math.atan(half_h / foclen)):.3g} deg), "
-                                "the largest field MTF can use; the half-diagonal "
-                                f"field is {math.degrees(float(lens.rfov)):.3g} deg."
+                        settings["relative_field"] = (
+                            math.tan(math.radians(angle)) * foclen / half_h
+                        )
+                        metadata["relative_field"] = settings["relative_field"]
+                    # A centered lens is rotationally symmetric, so the meridional
+                    # field may run out to the corner's radius.
+                    corner = float(lens.r_sensor) / half_h
+                    corner_angle = math.degrees(
+                        math.atan(float(lens.r_sensor) / foclen)
+                    )
+                    if settings.get("relative_field", 0.0) > corner + 1e-9:
+                        asked = settings.get("field_angle_deg")
+                        raise ToolError(
+                            (
+                                f"{asked:g} deg"
+                                if asked is not None
+                                else f"relative_field {settings['relative_field']:g}"
                             )
-                        settings["relative_field"] = relative
-                        metadata["relative_field"] = relative
+                            + " is beyond the sensor corner: at most relative_field "
+                            f"{corner:.4g} or {corner_angle:.4g} deg (image height "
+                            f"{float(lens.r_sensor):.4g} mm). The ray-traced "
+                            f"half-diagonal field is {math.degrees(float(lens.rfov)):.4g} deg."
+                        )
                     field_xy = settings.get(
                         "field_xy", (0.0, -settings.get("relative_field", 0.0))
                     )
@@ -613,14 +638,18 @@ def create_server(
                         "half_height_angle_deg": math.degrees(
                             math.atan(half_h / foclen)
                         ),
+                        "corner_relative_field": corner,
+                        "corner_angle_deg": corner_angle,
                         "half_diagonal_fov_deg": math.degrees(float(lens.rfov)),
                     }
                     metadata["field_convention"] = (
                         "Normalized sensor x/y; MTF maps relative_field to y=-relative_field, "
-                        "so relative_field=1 is the sensor half-height, not the diagonal "
-                        "corner. data.field gives the image height, the object angle "
-                        "(atan of image height over focal length, where DeepLens places "
-                        "the point), and the half-height and half-diagonal angles."
+                        "so relative_field=1 is the sensor half-height and "
+                        "data.field.corner_relative_field reaches the corner's radius "
+                        "(the corner field, for a centered lens). data.field gives the "
+                        "image height, the object angle (atan of image height over "
+                        "focal length, where DeepLens places the point), and the "
+                        "half-height, corner and ray-traced half-diagonal angles."
                     )
                     psf = lens.psf(
                         [*field_xy, lens.obj_depth],
@@ -875,7 +904,7 @@ def create_server(
         field_angle_deg: FieldAngle | None = None,
         ray_aiming: RayAiming = False,
     ) -> ToolResult:
-        """Compute geometric tangential/sagittal MTF in cycles/mm at a meridional field and its values at chosen frequencies. relative_field 0..1 runs to the sensor half-height (not the corner); field_angle_deg gives the field in degrees instead."""
+        """Compute geometric tangential/sagittal MTF in cycles/mm at a meridional field and its values at chosen frequencies. relative_field 1 is the sensor half-height and may run to the corner's radius; field_angle_deg gives the field in degrees instead."""
         return run(
             "compute_mtf",
             lens_path,

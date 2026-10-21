@@ -393,11 +393,18 @@ def test_field_angles_and_ray_aiming(tmp_path):
     field = mtf["data"]["field"]
     assert field["object_angle_deg"] == pytest.approx(20.0)
     assert field["image_height_mm"] == pytest.approx(expected * half_h)
-    assert field["half_height_angle_deg"] < field["half_diagonal_fov_deg"]
-    with pytest.raises(ToolError, match="beyond the sensor half-height"):
-        asyncio.run(
-            server.call_tool("compute_mtf", {**arguments, "field_angle_deg": 30})
+    assert field["half_height_angle_deg"] < field["corner_angle_deg"]
+    corner = asyncio.run(
+        server.call_tool(
+            "compute_mtf",
+            {**arguments, "relative_field": field["corner_relative_field"]},
         )
+    ).structured_content["data"]["field"]
+    assert corner["fraction_of_half_diagonal"] == pytest.approx(1.0)
+    assert corner["object_angle_deg"] == pytest.approx(field["corner_angle_deg"])
+    for beyond in ({"field_angle_deg": 36}, {"relative_field": 1.6}):
+        with pytest.raises(ToolError, match="beyond the sensor corner"):
+            asyncio.run(server.call_tool("compute_mtf", {**arguments, **beyond}))
 
     fov = {
         aim: asyncio.run(

@@ -5,8 +5,8 @@ Every measurement uses one object distance, infinity unless
 infinity). `--ray-aiming` aims collimated bundles at the stop. With
 `--mtf-freq`, MTF is reported at the primary wavelength (`mtf_tan_sag`) and
 at each RGB wavelength with the worst value, next to the diffraction-limited
-MTF; rows are sensor heights y (1 is the half-height, not the corner) with
-their image height and object angle.
+MTF; rows are sensor heights y (1 is the half-height) plus `corner`, the
+corner's radius along y, each with its image height and object angle.
 """
 
 import argparse
@@ -98,8 +98,11 @@ if args.mtf_freq:  # tangential, sagittal at sensor heights y (y=1 is half-heigh
         mtf_limit[f"{wvln * 1000:.0f}"] = round(
             2 / math.pi * (phi - math.cos(phi) * math.sin(phi)), 3
         )
-    for y in (0.0, 0.7, 1.0):
-        key = f"y{y}"
+    # Rows at sensor heights y (1 is the half-height) and at the corner's
+    # radius along y, which for a centered lens is the corner field.
+    rows = {f"y{y}": y for y in (0.0, 0.7, 1.0)}
+    rows["corner"] = float(lens.r_sensor) / half_h
+    for key, y in rows.items():
         mtf_fields[key] = {
             "image_height_mm": round(y * half_h, 4),
             "object_angle_deg": round(
