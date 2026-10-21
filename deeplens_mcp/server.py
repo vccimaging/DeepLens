@@ -181,6 +181,8 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
             "deriving them: inspect_lens gives back focal length, total track, sensor "
             "Nyquist, diffraction cutoff and Airy radius; compute_mtf gives values at "
             "chosen frequencies next to the diffraction-limited MTF. "
+            "Check inspect_lens focus first: a sensor offset beyond the depth of focus "
+            "adds defocus to every spot, PSF and MTF result, so report it. "
             "Measure before naming dominant aberrations: compute_mtf on axis at each "
             "RGB wavelength (one much sharper means axial colour, not spherical "
             "aberration or defocus) and tangential vs sagittal MTF at relative field "
@@ -337,6 +339,47 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                     glass = [
                         surf.mat2.get_name().lower() != "air" for surf in lens.surfaces
                     ]
+                    # Focus check at the analysis object distance, by the criterion
+                    # GeoLens.refocus uses; depth of focus is the quarter-wave
+                    # tolerance +/- 2 lambda N^2.
+                    distance = -lens.obj_depth
+                    best = float(lens.calc_sensor_plane(depth=lens.obj_depth))
+                    offset_um = (float(lens.d_sensor) - best) * 1000
+                    depth_of_focus_um = 2 * lens.primary_wvln * float(lens.fnum) ** 2
+                    focus = {
+                        "object_distance_mm": distance,
+                        "best_focus_sensor_position_mm": best,
+                        "sensor_offset_um": offset_um,
+                        "depth_of_focus_um": depth_of_focus_um,
+                        "criterion": (
+                            "Mean axial crossing of on-axis rays at the primary "
+                            "wavelength, the position GeoLens.refocus sets; a positive "
+                            "offset means the sensor is behind that focus. Depth of "
+                            "focus is +/- 2 lambda N^2."
+                        ),
+                    }
+                    if not math.isfinite(offset_um):
+                        focus = None
+                        warnings.append(
+                            "Best focus could not be computed for this lens."
+                        )
+                    elif abs(offset_um) > depth_of_focus_um:
+                        where = (
+                            "at infinity"
+                            if distance >= 1e9
+                            else f"{distance:g} mm away"
+                        )
+                        side = "behind" if offset_um > 0 else "in front of"
+                        target = 'float("inf")' if distance >= 1e9 else f"{-distance:g}"
+                        warnings.append(
+                            f"The sensor is {abs(offset_um):.3g} um {side} best focus "
+                            f"for an object {where} "
+                            f"({abs(offset_um) / depth_of_focus_um:.2g} times the "
+                            f"+/-{depth_of_focus_um:.2g} um depth of focus), so defocus "
+                            "adds to every spot, PSF and MTF result. Say so before "
+                            "naming aberrations; GeoLens.refocus(foc_dist="
+                            f"{target}) moves the sensor there."
+                        )
                     data = {
                         "focal_length_mm": float(lens.foclen),
                         "f_number": float(lens.fnum),
@@ -351,6 +394,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                         "diffraction_limit": diffraction_limit(
                             lens.primary_wvln * 1000, float(lens.fnum)
                         ),
+                        "focus": focus,
                         "surface_count": len(lens.surfaces),
                         "element_count": sum(glass),
                         "group_count": sum(
@@ -369,7 +413,8 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                         "sensor; back_focal_length_mm from the last surface to the "
                         "sensor, and its paraxial value to the rear focal point for an "
                         "object at infinity. Diffraction limits use the paraxial "
-                        "F-number at the primary wavelength."
+                        "F-number at the primary wavelength. focus compares the sensor "
+                        "with best focus at the analysis object distance."
                     )
                 elif operation == "plot_layout":
                     preview = run_dir / "layout.png"
@@ -590,7 +635,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
     def inspect_lens(
         lens_path: LensPath, object_distance_mm: Distance | None = None, seed: Seed = 0
     ) -> ToolResult:
-        """Inspect a .json/.zmx/.seq lens: f, F#, FoV, TTL, BFL, Nyquist, diffraction limits, element counts, mm surfaces, native JSON."""
+        """Inspect a .json/.zmx/.seq lens: f, F#, FoV, TTL, BFL, Nyquist, diffraction limits, focus offset, element counts, mm surfaces, native JSON."""
         return run("inspect_lens", lens_path, seed, object_distance_mm)
 
     @mcp.tool(

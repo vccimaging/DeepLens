@@ -205,7 +205,7 @@ Restart or reconnect your agent after registration, and check `/mcp` in Codex CL
 
 | Tool | Result |
 | --- | --- |
-| `inspect_lens` | Prescription and derived properties with units: focal length, F-number, FoV, total track, back focal length, sensor Nyquist, diffraction cutoff and Airy radius |
+| `inspect_lens` | Prescription and derived properties with units: focal length, F-number, FoV, total track, back focal length, sensor Nyquist, diffraction cutoff and Airy radius, and the sensor's offset from best focus at the object distance |
 | `plot_layout` | Lens layout and traced rays |
 | `analyze_spots` | Polychromatic spot radii and ray throughput per field |
 | `compute_psf` | Geometric PSF at a normalized `field_xy` position, with the Airy radius |

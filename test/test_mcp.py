@@ -224,9 +224,13 @@ def test_load_errors_and_assumed_sensor_reach_the_agent(tmp_path):
         files("deeplens_mcp").joinpath("examples/singlet.json").read_bytes()
     )
     phone, singlet = (
-        asyncio.run(
-            server.call_tool("inspect_lens", {"lens_path": name})
-        ).structured_content["warnings"]
+        [
+            w
+            for w in asyncio.run(
+                server.call_tool("inspect_lens", {"lens_path": name})
+            ).structured_content["warnings"]
+            if "no sensor" in w
+        ]
         for name in ("phone.json", "singlet.json")
     )
     assert len(phone) == 1 and "no sensor resolution" in phone[0]
@@ -281,6 +285,40 @@ def test_derived_quantities_are_reported(tmp_path):
         "diffraction_limited": 0.0,
     }
     assert any("700 cycles/mm is beyond" in w for w in chosen["warnings"])
+
+
+def test_focus_offset_is_reported(tmp_path):
+    """inspect_lens compares the sensor with refocus()'s best focus and warns past the depth of focus."""
+    source = Path("datasets/lenses/cellphone/cellphone68deg.json")
+    (tmp_path / "lens.json").write_bytes(source.read_bytes())
+    lens = GeoLens(str(source), dtype=torch.float64)
+    expected_um = (
+        float(lens.d_sensor) - float(lens.calc_sensor_plane(depth=float("inf")))
+    ) * 1000
+    lens.refocus(foc_dist=float("inf"))
+    lens.write_lens_json(str(tmp_path / "focused.json"))
+    server = create_server(tmp_path)
+    shipped, focused = (
+        asyncio.run(
+            server.call_tool(
+                "inspect_lens", {"lens_path": name, "object_distance_mm": 1e9}
+            )
+        ).structured_content
+        for name in ("lens.json", "focused.json")
+    )
+    focus = shipped["data"]["focus"]
+    assert focus["object_distance_mm"] == 1e9
+    assert focus["sensor_offset_um"] == pytest.approx(expected_um, abs=2.0)
+    assert focus["sensor_offset_um"] > focus["depth_of_focus_um"] > 0
+    assert focus["criterion"]
+    assert any(
+        "behind best focus for an object at infinity" in w
+        and 'refocus(foc_dist=float("inf"))' in w
+        for w in shipped["warnings"]
+    )
+    offset = focused["data"]["focus"]["sensor_offset_um"]
+    assert abs(offset) < focused["data"]["focus"]["depth_of_focus_um"]
+    assert not any("best focus" in w for w in focused["warnings"])
 
 
 def test_numbers_sent_as_text_and_element_counts(tmp_path):

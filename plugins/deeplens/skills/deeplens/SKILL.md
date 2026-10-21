@@ -52,7 +52,11 @@ server is not installed or not on the client's PATH. Install it with
 cannot start it, register the absolute path, e.g.
 `claude mcp add --scope user deeplens -- "$(uv tool dir --bin)/deeplens-mcp"`.
 
-To say which aberrations dominate, measure before naming them. On axis,
+To say which aberrations dominate, measure before naming them. First check
+focus: `inspect_lens` `focus` gives the sensor's offset from best focus at the
+analysis object distance (the criterion `refocus()` uses) and the depth of
+focus. Beyond it, defocus adds to every spot, PSF, and MTF result; say so, or
+analyze in Python after `lens.refocus(foc_dist=...)`. On axis,
 compute MTF at each of the three RGB wavelengths: if one is much sharper, the
 blur is mainly axial colour, not spherical aberration or defocus, which soften
 all wavelengths alike. At 0.7 and 1.0 relative field, compare tangential and
