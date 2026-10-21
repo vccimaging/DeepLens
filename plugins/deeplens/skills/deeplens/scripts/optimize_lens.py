@@ -1,0 +1,104 @@
+"""Optimize a lens with DeepLens on a GPU and report before/after spot size."""
+
+import argparse
+import json
+import math
+
+import torch
+
+from deeplens import GeoLens
+from deeplens.utils import set_seed
+
+# Design bounds that optimize() reads (section 5).
+KNOBS = (
+    "air_center_min",
+    "air_edge_min",
+    "air_center_max",
+    "air_edge_max",
+    "thick_center_min",
+    "thick_edge_min",
+    "thick_center_max",
+    "thick_edge_max",
+    "bfl_min",
+    "bfl_max",
+    "ttl_min",
+    "ttl_max",
+    "sag2diam_max",
+    "surf_angle_max",
+    "chief_ray_angle_max",
+    "bend_angle_max",
+    "distortion_max",
+)
+
+parser = argparse.ArgumentParser()
+parser.add_argument("lens")
+parser.add_argument("out")
+parser.add_argument("--iterations", type=int, default=1000)
+parser.add_argument("--fov", type=float, help="target full diagonal FoV [deg]")
+parser.add_argument("--fnum", type=float, help="target F-number")
+parser.add_argument(
+    "--constraint",
+    action="append",
+    default=[],
+    metavar="NAME=VALUE",
+    help="override a design bound, e.g. ttl_max=7.3; repeatable",
+)
+parser.add_argument(
+    "--lr-scale", type=float, default=1.0, help="multiply all learning rates"
+)
+parser.add_argument("--optim-mat", action="store_true", help="also optimize glasses")
+parser.add_argument("--device", default="cuda")
+args = parser.parse_args()
+if (args.fov is None) != (args.fnum is None):
+    parser.error("pass both --fov and --fnum, or neither")
+overrides = {}
+for item in args.constraint:
+    name, _, value = item.partition("=")
+    if name not in KNOBS:
+        parser.error(f"unknown constraint {name!r}; use one of: {', '.join(KNOBS)}")
+    overrides[name] = float(value)
+if args.device.startswith("cuda") and not torch.cuda.is_available():
+    raise SystemExit("No CUDA GPU found: run lens optimization on a GPU machine.")
+
+set_seed(0)
+lens = GeoLens(filename=args.lens, device=args.device)
+before = lens.analysis_spot(num_field=3)
+if args.fov is not None:
+    lens.set_target_fov_fnum(rfov=math.radians(args.fov / 2), fnum=args.fnum)
+
+# post_computation() resets the bounds, so set them last, right before optimize.
+for name, value in overrides.items():
+    setattr(lens, name, value)
+for surf in lens.surfaces:
+    surf.bend_angle_max = lens.bend_angle_max  # refraction reads it per surface
+constraints = {name: getattr(lens, name) for name in KNOBS}
+
+# lrs are learning rates for [thickness, curvature, conic, aspheric] parameters.
+lens.optimize(
+    lrs=[lr * args.lr_scale for lr in (1e-3, 1e-3, 1e-3, 1e-4)],
+    iterations=args.iterations,
+    test_per_iter=max(args.iterations // 20, 1),
+    shape_control=True,
+    optim_mat=args.optim_mat,
+    result_dir=args.out,
+)
+lens.prune_surf()
+if args.optim_mat:
+    lens.match_materials()  # snap optimized index/Abbe values to catalog glasses
+lens.post_computation()
+lens.write_lens_json(f"{args.out}/final_lens.json")
+lens.analysis(save_name=f"{args.out}/final_lens", full_eval=True)
+after = lens.analysis_spot(num_field=3)
+print(
+    json.dumps(
+        {
+            "before_um": before,
+            "after_um": after,
+            "foclen_mm": float(lens.foclen),
+            "fnum": float(lens.fnum),
+            "full_fov_deg": math.degrees(2 * float(lens.rfov)),
+            "constraints": constraints,
+        },
+        indent=2,
+    )
+)

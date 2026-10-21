@@ -146,7 +146,7 @@ def test_camera_stdio_artifacts_and_direct_optical_parity(tmp_path):
                         {"resolution_px": [True, 3]},
                         {"focus_distance_mm": -1},
                         {"focus_distance_mm": True},
-                        {"wavelength_nm": "550"},
+                        {"wavelength_nm": "green"},
                         {"wavelength_nm": 10000},
                         {"samples_per_pixel": 0},
                         {"samples_per_pixel": 257},

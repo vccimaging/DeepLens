@@ -126,9 +126,9 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         {"lens_path": "lens.json", "wavelength_nm": 100},
                         {"lens_path": "lens.json", "object_distance_mm": -1},
                         {"lens_path": "lens.json", "object_distance_mm": True},
-                        {"lens_path": "lens.json", "wavelength_nm": "550"},
+                        {"lens_path": "lens.json", "wavelength_nm": "green"},
                         {"lens_path": "lens.json", "field_xy": [False, 0.0]},
-                        {"lens_path": "lens.json", "num_rays": "1024"},
+                        {"lens_path": "lens.json", "num_rays": True},
                     ):
                         rejected = await client.call_tool("compute_psf", arguments)
                         assert rejected.is_error
@@ -215,6 +215,32 @@ def test_load_errors_and_assumed_sensor_reach_the_agent(tmp_path):
     warnings = " ".join(result.structured_content["warnings"])
     assert "no sensor resolution" in warnings and "2000 x 2000" in warnings
     assert "no sensor size" in warnings and "30.5 x 30.5 mm" in warnings
+
+
+def test_numbers_sent_as_text_and_element_counts(tmp_path):
+    """Clients may send numbers as strings; inspect_lens counts elements and groups."""
+    source = Path("datasets/lenses/cellphone/cellphone68deg.json")
+    (tmp_path / "lens.json").write_bytes(source.read_bytes())
+    server = create_server(tmp_path)
+    result = asyncio.run(
+        server.call_tool(
+            "compute_mtf",
+            {
+                "lens_path": "lens.json",
+                "relative_field": "0.7",
+                "kernel_size": "32",
+                "num_rays": "1024",
+                "object_distance_mm": "1e9",
+            },
+        )
+    )
+    assert result.structured_content["metadata"]["object_distance_mm"] == 1e9
+    data = asyncio.run(
+        server.call_tool("inspect_lens", {"lens_path": "lens.json"})
+    ).structured_content["data"]
+    assert (data["element_count"], data["group_count"]) == (6, 6)
+    assert data["stop_surface_index"] == 0
+    assert data["surface_types"] == {"Aperture": 1, "Aspheric": 12}
 
 
 def test_invalid_optical_results_are_not_reported_as_perfect(tmp_path, monkeypatch):

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from contextlib import redirect_stdout
 from importlib.metadata import version
 from pathlib import Path
@@ -19,12 +20,25 @@ from typing import Annotated, Any
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 MAX_INPUT_BYTES = 1024 * 1024
 LENS_SUFFIXES = {".json", ".zmx", ".seq"}
+
+
+def _number_from_text(value):
+    """Accept numbers that clients send as text ("1e9", "550"); booleans stay invalid."""
+    if isinstance(value, str):
+        try:
+            return int(value) if value.strip().lstrip("+-").isdigit() else float(value)
+        except ValueError:
+            return value
+    return value
+
+
+Num = BeforeValidator(_number_from_text)
 LensPath = Annotated[str, Field(min_length=1, max_length=1024)]
-Seed = Annotated[int, Field(ge=0, le=2**32 - 1, strict=True)]
+Seed = Annotated[int, Field(ge=0, le=2**32 - 1, strict=True), Num]
 Distance = Annotated[
     float,
     Field(
@@ -34,15 +48,22 @@ Distance = Annotated[
         strict=True,
         description="Positive distance in mm; 1e9 stands in for infinity.",
     ),
+    Num,
 ]
-Wavelength = Annotated[float, Field(gt=100, lt=10000, allow_inf_nan=False, strict=True)]
-Coordinate = Annotated[float, Field(ge=-1, le=1, allow_inf_nan=False, strict=True)]
-RelativeField = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False, strict=True)]
-KernelSize = Annotated[int, Field(ge=8, le=128, strict=True)]
-RayCount = Annotated[int, Field(ge=1024, le=16384, strict=True)]
-SensorLength = Annotated[float, Field(gt=0, le=1000, allow_inf_nan=False, strict=True)]
-Resolution = Annotated[int, Field(ge=1, le=65536, strict=True)]
-PixelIndex = Annotated[int, Field(ge=0, le=65535, strict=True)]
+Wavelength = Annotated[
+    float, Field(gt=100, lt=10000, allow_inf_nan=False, strict=True), Num
+]
+Coordinate = Annotated[float, Field(ge=-1, le=1, allow_inf_nan=False, strict=True), Num]
+RelativeField = Annotated[
+    float, Field(ge=0, le=1, allow_inf_nan=False, strict=True), Num
+]
+KernelSize = Annotated[int, Field(ge=8, le=128, strict=True), Num]
+RayCount = Annotated[int, Field(ge=1024, le=16384, strict=True), Num]
+SensorLength = Annotated[
+    float, Field(gt=0, le=1000, allow_inf_nan=False, strict=True), Num
+]
+Resolution = Annotated[int, Field(ge=1, le=65536, strict=True), Num]
+PixelIndex = Annotated[int, Field(ge=0, le=65535, strict=True), Num]
 
 
 class AnalysisResult(BaseModel):
@@ -263,6 +284,11 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                     lens.write_lens_json(str(run_dir / "lens.json"))
                     artifacts["lens_json"] = str(run_dir / "lens.json")
                     exported = json.loads((run_dir / "lens.json").read_text())
+                    # An element is one glass between two surfaces; a group is a
+                    # run of elements cemented together.
+                    glass = [
+                        surf.mat2.get_name().lower() != "air" for surf in lens.surfaces
+                    ]
                     data = {
                         "focal_length_mm": float(lens.foclen),
                         "f_number": float(lens.fnum),
@@ -271,6 +297,15 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                         "sensor_resolution_px": list(lens.sensor_res),
                         "sensor_position_mm": float(lens.d_sensor),
                         "surface_count": len(lens.surfaces),
+                        "element_count": sum(glass),
+                        "group_count": sum(
+                            g and (i == 0 or not glass[i - 1])
+                            for i, g in enumerate(glass)
+                        ),
+                        "stop_surface_index": int(lens.aper_idx),
+                        "surface_types": dict(
+                            Counter(type(surf).__name__ for surf in lens.surfaces)
+                        ),
                         "surfaces": exported["surfaces"],
                     }
                     summary = "Computed lens properties; surface lengths are in mm."
@@ -434,9 +469,11 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
     @mcp.tool(
         annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
     )
-    def inspect_lens(lens_path: LensPath, seed: Seed = 0) -> ToolResult:
-        """Inspect a .json/.zmx/.seq lens; return computed properties, mm surface data and native JSON."""
-        return run("inspect_lens", lens_path, seed)
+    def inspect_lens(
+        lens_path: LensPath, object_distance_mm: Distance | None = None, seed: Seed = 0
+    ) -> ToolResult:
+        """Inspect a .json/.zmx/.seq lens: computed properties, element and group counts, mm surfaces, native JSON."""
+        return run("inspect_lens", lens_path, seed, object_distance_mm)
 
     @mcp.tool(
         annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
@@ -452,7 +489,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
     )
     def analyze_spots(
         lens_path: LensPath,
-        num_fields: Annotated[int, Field(ge=1, le=9, strict=True)] = 3,
+        num_fields: Annotated[int, Field(ge=1, le=9, strict=True), Num] = 3,
         object_distance_mm: Distance | None = None,
         seed: Seed = 0,
     ) -> ToolResult:
@@ -519,11 +556,11 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
         focus_distance_mm: Distance | None,
         wavelength_nm: Wavelength,
         tile_px: tuple[PixelIndex, PixelIndex, Resolution, Resolution] | None = None,
-        samples_per_pixel: Annotated[int, Field(ge=1, le=256, strict=True)] = 4,
+        samples_per_pixel: Annotated[int, Field(ge=1, le=256, strict=True), Num] = 4,
         seed: Seed = 0,
         subpixel: Annotated[bool, Field(strict=True)] = True,
         pupil_scale: Annotated[
-            float, Field(ge=1, le=4, allow_inf_nan=False, strict=True)
+            float, Field(ge=1, le=4, allow_inf_nan=False, strict=True), Num
         ] = 1.0,
     ) -> ToolResult:
         """Export real-lens rays for a renderer, capped at 65536 attempted rays per call.

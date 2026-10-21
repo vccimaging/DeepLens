@@ -1,6 +1,6 @@
 ---
 name: deeplens
-description: Design, optimize, and analyze refractive lens systems (camera, phone, objective, eyepiece, and other centered sequential lenses) with the DeepLens Python library (differentiable ray tracing). Use when the user wants to optimize or refine a lens, design a lens from targets (focal length, FoV, F-number), convert Zemax .zmx or Code V .seq files, or report spot diagrams, spot size, MTF, PSF, or layouts for a lens file.
+description: Design, optimize, and analyze refractive lens systems (camera, phone, objective, eyepiece, and other centered sequential lenses) with the DeepLens Python library (differentiable ray tracing). Use when the user wants to optimize or refine a lens, design a lens from targets (focal length, FoV, F-number), convert Zemax .zmx or Code V .seq files, or report aberrations, spot diagrams, spot size, MTF, PSF, or layouts for a lens file.
 ---
 
 # DeepLens lens design and analysis
@@ -16,7 +16,8 @@ DeepLens simulates centered, sequential refractive lenses with spherical,
 even-aspheric, plane, and aperture surfaces: focal length, F-number, FoV,
 spots, PSF, MTF, distortion, vignetting, layouts, and gradient optimization.
 It does not do afocal systems (telescopes, beam expanders), diverging lenses as
-imaging systems, tilted, decentered, off-axis, or freeform systems,
+imaging systems, curved mirrors (only flat fold mirrors exist), tilted,
+decentered, off-axis, or freeform systems,
 illumination or non-imaging design (sources, detectors, irradiance), Gaussian
 beams, interferometers, spectrometer gratings, wavefront PV or Zernike
 reports, Seidel coefficients, tolerancing, or patent search. If the request
@@ -91,18 +92,30 @@ the recipes and `help()`; read the DeepLens source only when a recipe fails.
   surfaces by `post_computation()`. Change them with `set_fnum`,
   `set_target_fov_fnum`, or `refocus`, not by assignment.
 - After changing surfaces by hand, call `lens.post_computation()`.
+- Set the wavelength band with `GeoLens(..., primary_wvln=..., wvln_rgb=[r, g,
+  b])` in µm (0.1-10 µm). A glass used outside its valid range raises
+  `ValueError`; visible glasses stop near 2.5 µm, so for infrared use
+  `germanium`, `silicon`, `znse`, `caf2`, or `sapphire`.
+- Finite conjugates: set `obj_depth` (negative mm) and call
+  `refocus(foc_dist=obj_depth)`; analysis and `optimize` then use that object
+  distance. No loss term targets magnification or NA; measure magnification
+  from traced image heights and report it.
 - File type is chosen by extension: `GeoLens(filename="x.json" | "x.zmx" | "x.seq")`;
   add `ray_aiming=True` for a wide-angle lens with a small stop (else its FoV shrinks).
 
 ## 4. Recipes
 
-Write the script into the user's project (not into the DeepLens package), run
-it in the background, and keep its output directory.
+Recipes A, B, and D are scripts in `scripts/` next to this file; below,
+`$SKILL_DIR` is this skill's directory (Claude Code prints it as the skill's
+base directory). Run them from the user's project, in the background for
+optimization, and keep their output directories. Copy one into the project
+only when it needs changes. Snippets for other steps are inline.
 
 ### A. Optimize a lens
 
 Start from an existing lens file. To design from targets, first create a
-starting point with flat surfaces and random glasses:
+starting point with flat surfaces and random glasses (its focal length starts
+far from the target; optimization brings it in):
 
 ```python
 from deeplens.geolens_pkg import create_lens
@@ -116,91 +129,14 @@ create_lens(
 )  # writes results/start/starting_point_*.json and a layout PNG
 ```
 
-Then optimize; pass `--fov` and `--fnum` to hold those targets:
+Then optimize with `scripts/optimize_lens.py`; pass `--fov` and `--fnum` to
+hold those targets. It saves `final_lens.json` and plots in the output
+directory and prints before/after spot RMS per field, f, F#, FoV, and the
+bounds it used (`--constraint NAME=VALUE`, section 5; `--lr-scale`;
+`--optim-mat` also optimizes glasses; `--device cpu` for a smoke test).
 
-```python
-"""Optimize a lens with DeepLens on a GPU and report before/after spot size."""
 
-import argparse
-import json
-import math
-
-import torch
-
-from deeplens import GeoLens
-from deeplens.utils import set_seed
-
-# Design bounds that optimize() reads (section 5).
-KNOBS = (
-    "air_center_min", "air_edge_min", "air_center_max", "air_edge_max",
-    "thick_center_min", "thick_edge_min", "thick_center_max", "thick_edge_max",
-    "bfl_min", "bfl_max", "ttl_min", "ttl_max", "sag2diam_max", "surf_angle_max",
-    "chief_ray_angle_max", "bend_angle_max", "distortion_max",
-)
-
-parser = argparse.ArgumentParser()
-parser.add_argument("lens")
-parser.add_argument("out")
-parser.add_argument("--iterations", type=int, default=1000)
-parser.add_argument("--fov", type=float, help="target full diagonal FoV [deg]")
-parser.add_argument("--fnum", type=float, help="target F-number")
-parser.add_argument("--constraint", action="append", default=[], metavar="NAME=VALUE",
-                    help="override a design bound, e.g. ttl_max=7.3; repeatable")
-parser.add_argument("--lr-scale", type=float, default=1.0, help="multiply all learning rates")
-parser.add_argument("--optim-mat", action="store_true", help="also optimize glasses")
-parser.add_argument("--device", default="cuda")
-args = parser.parse_args()
-if (args.fov is None) != (args.fnum is None):
-    parser.error("pass both --fov and --fnum, or neither")
-overrides = {}
-for item in args.constraint:
-    name, _, value = item.partition("=")
-    if name not in KNOBS:
-        parser.error(f"unknown constraint {name!r}; use one of: {', '.join(KNOBS)}")
-    overrides[name] = float(value)
-if args.device.startswith("cuda") and not torch.cuda.is_available():
-    raise SystemExit("No CUDA GPU found: run lens optimization on a GPU machine.")
-
-set_seed(0)
-lens = GeoLens(filename=args.lens, device=args.device)
-before = lens.analysis_spot(num_field=3)
-if args.fov is not None:
-    lens.set_target_fov_fnum(rfov=math.radians(args.fov / 2), fnum=args.fnum)
-
-# post_computation() resets the bounds, so set them last, right before optimize.
-for name, value in overrides.items():
-    setattr(lens, name, value)
-for surf in lens.surfaces:
-    surf.bend_angle_max = lens.bend_angle_max  # refraction reads it per surface
-constraints = {name: getattr(lens, name) for name in KNOBS}
-
-# lrs are learning rates for [thickness, curvature, conic, aspheric] parameters.
-lens.optimize(
-    lrs=[lr * args.lr_scale for lr in (1e-3, 1e-3, 1e-3, 1e-4)],
-    iterations=args.iterations,
-    test_per_iter=max(args.iterations // 20, 1),
-    shape_control=True,
-    optim_mat=args.optim_mat,
-    result_dir=args.out,
-)
-lens.prune_surf()
-if args.optim_mat:
-    lens.match_materials()  # snap optimized index/Abbe values to catalog glasses
-lens.post_computation()
-lens.write_lens_json(f"{args.out}/final_lens.json")
-lens.analysis(save_name=f"{args.out}/final_lens", full_eval=True)
-after = lens.analysis_spot(num_field=3)
-print(json.dumps({
-    "before_um": before,
-    "after_um": after,
-    "foclen_mm": float(lens.foclen),
-    "fnum": float(lens.fnum),
-    "full_fov_deg": math.degrees(2 * float(lens.rfov)),
-    "constraints": constraints,
-}, indent=2))
-```
-
-Run: `python -u optimize_lens.py lens.json results/opt-01 --iterations 2000 --fov 85 --fnum 1.9 --constraint ttl_max=7.3 > results/opt-01.txt 2>&1`.
+Run: `python -u "$SKILL_DIR/scripts/optimize_lens.py" lens.json results/opt-01 --iterations 2000 --fov 85 --fnum 1.9 --constraint ttl_max=7.3 > results/opt-01.txt 2>&1`.
 `after_um` is measured at the lens's own final FoV, which can be narrower than
 the target; grade against the targets with recipe D. `optimize` warms the learning rate up
 over its first 100 iterations, then decays it on a cosine schedule. Expect:
@@ -215,76 +151,13 @@ over its first 100 iterations, then decays it on a cosine schedule. Expect:
 
 ### B. Analyze a lens
 
-Spot diagrams, spot size by field and by sensor region, MTF, and PSF:
+`scripts/analyze_lens.py` reports spot diagrams, spot size by field and by
+sensor region (center, edge midpoints, corners, worst), MTF curves with values
+at 1/4 and 1/2 of the sensor Nyquist frequency, and PSF maps, as PNGs plus a
+JSON summary.
 
-```python
-"""Report spot diagrams, spot size by region, MTF, and PSF for one lens."""
 
-import json
-import os
-import sys
-
-import numpy as np
-import torch
-
-from deeplens import GeoLens
-
-torch.set_grad_enabled(False)
-src, out = sys.argv[1], sys.argv[2]
-os.makedirs(out, exist_ok=True)
-lens = GeoLens(filename=src)
-depth = lens.obj_depth  # object distance [mm], negative; set it for close objects
-
-lens.draw_layout(f"{out}/layout.png", depth=depth)
-
-# Spot diagrams: a radial slice of fields, and a 5x5 grid over the sensor.
-lens.draw_spot_radial(f"{out}/spot_radial.png", num_fov=5, depth=depth)
-lens.draw_spot_map(f"{out}/spot_map.png", num_grid=5, depth=depth)
-
-# Spot size by field angle, axis to full diagonal field, RGB pooled [um].
-fields = lens.analysis_spot(num_field=5, depth=depth)
-
-# Spot size by sensor region: 9x9 polychromatic RMS map about the green
-# centroid [um]. Corner cells sit at about 94% of the sensor corner.
-rms = (lens.rms_map_rgb(num_grid=9, depth=depth) ** 2).mean(0).sqrt() * 1000
-rms = rms.cpu().numpy()
-np.save(f"{out}/rms_map_um.npy", rms)
-regions = {
-    "center": rms[4, 4],
-    "edge_midpoints": rms[[4, 4, 0, 8], [0, 8, 4, 4]].mean(),
-    "corners": rms[[0, 0, 8, 8], [0, 8, 0, 8]].mean(),
-    "worst": rms.max(),
-}
-
-# MTF: RGB tangential/sagittal curves at relative fields along sensor y,
-# plus primary-wavelength values at fractions of the sensor Nyquist frequency.
-rel_fields = [0.0, 0.5, 0.7, 1.0]
-lens.draw_mtf(f"{out}/mtf.png", relative_fov_list=rel_fields, depth_list=[depth])
-nyquist = 0.5 / lens.pixel_size  # cycles/mm
-mtf = {}
-for rel in rel_fields:
-    psf = lens.psf(points=[0.0, -rel, depth], ks=128, recenter=True)
-    freq, tan, sag = lens.psf2mtf(psf, pixel_size=lens.pixel_size)
-    mtf[f"y{rel}"] = {
-        f"{f:.0f}_cyc_per_mm": [round(float(np.interp(f, freq, c)), 3) for c in (tan, sag)]
-        for f in (nyquist / 4, nyquist / 2)
-    }
-
-# PSF: RGB PSFs from center to corner, and a 5x5 map over the sensor.
-lens.draw_psf_radial(M=5, depth=depth, ks=64, save_name=f"{out}/psf_radial.png")
-lens.draw_psf_map(grid=(5, 5), ks=64, depth=depth, save_name=f"{out}/psf_map.png")
-
-print(json.dumps({
-    "foclen_mm": float(lens.foclen),
-    "fnum": float(lens.fnum),
-    "full_fov_deg": float(np.degrees(2 * float(lens.rfov))),
-    "spot_by_field_um": fields,
-    "rms_by_region_um": {k: round(float(v), 3) for k, v in regions.items()},
-    "mtf_tan_sag": mtf,
-}, indent=2))
-```
-
-Run: `python analyze_lens.py lens.json results/analysis-01`, and show the
+Run: `python "$SKILL_DIR/scripts/analyze_lens.py" lens.json results/analysis-01`, and show the
 user the PNGs along with the numbers.
 
 ### C. Convert formats
@@ -301,66 +174,14 @@ Unsupported Zemax surface types (for example `PARAXIAL`) raise
 
 ### D. Check a design against its targets
 
-Grades at the target field angles, not the lens's own FoV, and reports which
-bounds the design violates. Pass the same `--constraint` values as the run.
+`scripts/check_design.py` grades at the target field angles, not the lens's
+own FoV: actual f, F#, FoV, TTL, BFL and their % errors, violated bound groups,
+spot RMS (um and pixels) and throughput at 0, 0.5, and 1.0 field, maximum
+distortion, edge chief-ray angle, and with `--mtf-freq` the MTF at that
+frequency. Pass the same `--constraint` values as the run.
 
-```python
-"""Check a lens against design targets at the target field angles."""
 
-import argparse
-import json
-import math
-
-import torch
-
-from deeplens import GeoLens
-
-parser = argparse.ArgumentParser()
-parser.add_argument("lens")
-parser.add_argument("--foclen", type=float, required=True, help="target [mm]")
-parser.add_argument("--fov", type=float, required=True, help="target full diagonal FoV [deg]")
-parser.add_argument("--fnum", type=float, required=True)
-parser.add_argument("--constraint", action="append", default=[], metavar="NAME=VALUE")
-args = parser.parse_args()
-
-torch.set_grad_enabled(False)
-lens = GeoLens(filename=args.lens)
-actual = {
-    "foclen_mm": float(lens.foclen),
-    "fnum": float(lens.fnum),
-    "full_fov_deg": math.degrees(2 * float(lens.rfov)),
-    "ttl_mm": float(lens.d_sensor),
-    "bfl_mm": float(lens.surfaces[-1].d_next),
-}
-error_pct = {
-    "foclen": 100 * (actual["foclen_mm"] / args.foclen - 1),
-    "fnum": 100 * (actual["fnum"] / args.fnum - 1),
-    "fov": 100 * (actual["full_fov_deg"] / args.fov - 1),
-}
-
-for item in args.constraint:
-    name, _, value = item.partition("=")
-    setattr(lens, name, float(value))
-for surf in lens.surfaces:
-    surf.bend_angle_max = lens.bend_angle_max
-lens.rfov = math.radians(args.fov / 2)  # grade at the target field
-_, terms = lens.loss_reg()  # a term above 0 names a violated group of bounds
-spots = lens.analysis_spot(num_field=3)
-pixel_um = lens.pixel_size * 1000
-
-print(json.dumps({
-    "actual": actual,
-    "error_pct": {k: round(v, 2) for k, v in error_pct.items()},
-    "bound_terms": terms,
-    "spot_at_target_fields": {
-        field: {"rms_um": v["rms"], "rms_px": round(v["rms"] / pixel_um, 2),
-                "throughput": v["throughput"]}
-        for field, v in spots.items()
-    },
-}, indent=2))
-```
-
-Run: `python check_design.py results/opt-01/final_lens.json --foclen 6.1 --fov 85 --fnum 1.9 --constraint ttl_max=7.3`.
+Run: `python "$SKILL_DIR/scripts/check_design.py" results/opt-01/final_lens.json --foclen 6.1 --fov 85 --fnum 1.9 --constraint ttl_max=7.3`.
 It also works on any `iter<N>.json` checkpoint. Bound terms:
 `loss_clearance` is a minimum (gap, thickness, BFL, TTL) not met,
 `loss_envelope` a maximum exceeded, `loss_profile` a surface too curved or
