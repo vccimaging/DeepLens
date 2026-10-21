@@ -743,14 +743,20 @@ class GeoLensEval:
         Algorithm:
             1. Derive ``rfov_deg`` from ``self.rfov`` (radians → degrees).
             2. Sample ``num_points`` field angles uniformly in
-               ``[0, rfov_deg]``.  The on-axis sample (0°) is replaced by a
-               tiny positive angle to avoid 0/0.
+               ``[0, rfov_deg]``.  The on-axis value is the limit as the
+               angle goes to 0, extrapolated from helper angles at 5% and
+               10% of the field (distortion is even in the angle,
+               ``D ~ D0 + a theta^2``).
             3. Compute ``h_ideal = foclen * tan(angle)`` for each sample.
             4. Compute the physical-stop chief ray at the sensor via
                ``calc_chief_ray(fov=...)``.
             5. Extract ``h_actual`` from the appropriate transverse coordinate
                (x for sagittal, y for meridional).
             6. Return ``(h_actual - h_ideal) / h_ideal``.
+
+        Measuring the on-axis point at a tiny angle instead would divide the
+        chief-ray sampling error by a near-zero ideal height, so its value
+        swung by percent between calls while the other samples were stable.
 
         Args:
             num_points (int): Number of evenly-spaced field-angle samples from
@@ -777,19 +783,16 @@ class GeoLensEval:
         rfov_deg = self.rfov * 180 / torch.pi
 
         # Sample field angles uniformly from 0 to rfov_deg.
-        # For the on-axis point (FOV=0), distortion is 0/0.  We compute it at a
-        # tiny positive angle to obtain the correct limit, which may be non-zero
-        # when the sensor is not at the paraxial focus.
+        # For the on-axis point (FOV=0), distortion is 0/0. Its limit may be
+        # non-zero when the sensor is not at the paraxial focus.
         rfov_samples = torch.linspace(0, rfov_deg, num_points)
-        rfov_compute = rfov_samples.clone()
-        if rfov_compute[0] == 0:
-            # Guard rfov_samples[1] for the single-sample case (num_points == 1).
-            tiny = (
-                rfov_samples[1].item() * 0.01
-                if len(rfov_samples) > 1
-                else min(0.01, float(rfov_deg) * 0.01)
-            )
-            rfov_compute[0] = min(0.01, tiny)
+        on_axis = rfov_samples == 0
+        if float(rfov_deg) <= 0:
+            return rfov_samples.numpy(), np.zeros(num_points)
+        # Two helper angles near the axis (5% and 10% of the field) for the
+        # on-axis limit, traced together with the requested off-axis samples.
+        helpers = torch.tensor([0.05, 0.1]) * float(rfov_deg)
+        rfov_compute = torch.cat((rfov_samples[~on_axis], helpers))
 
         # Ideal image height: h_ideal = f * tan(theta)
         eff_foclen = float(self.foclen)
@@ -806,13 +809,14 @@ class GeoLensEval:
             fov=rfov_compute, plane=plane, wvln=wvln, num_rays=num_rays
         )
         actual_imgh = chief_ray.o[..., 0, axis].abs().cpu().numpy()
+        computed = (actual_imgh - ideal_imgh) / ideal_imgh
 
-        # Fractional distortion, with safe handling of the on-axis singularity
-        ideal_imgh = np.asarray(ideal_imgh)
-        mask = np.abs(ideal_imgh) < EPSILON
-        distortions = np.where(
-            mask, 0.0, (actual_imgh - ideal_imgh) / np.where(mask, 1.0, ideal_imgh)
-        )
+        # Distortion is even in theta, D(theta) ~ D0 + a theta^2: extrapolate
+        # the on-axis limit from the two helper angles.
+        (d1, d2), (t1, t2) = computed[-2:], np.radians(helpers.numpy()) ** 2
+        d0 = (d1 * t2 - d2 * t1) / (t2 - t1)
+        distortions = np.full(num_points, d0)
+        distortions[~on_axis.numpy()] = computed[:-2]
 
         return rfov_samples.numpy(), distortions
 

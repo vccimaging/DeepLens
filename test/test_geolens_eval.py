@@ -541,3 +541,26 @@ def test_rms_map_at_infinity_matches_a_distant_grid():
     assert torch.allclose(inf, far, atol=2e-4)  # mm
     assert torch.allclose(inf_center, far_center, atol=2e-4)
     assert lens.rms_map_rgb(num_grid=3, depth=float("inf")).shape == (3, 3, 3)
+
+
+def test_distortion_on_axis_limit_is_stable():
+    """The on-axis value is extrapolated, not measured at a noisy tiny angle."""
+    from deeplens import GeoLens
+
+    lens = GeoLens("datasets/lenses/cooke.json", dtype=torch.float64)
+    peaks, axis = [], []
+    for seed in range(3):
+        torch.manual_seed(seed)
+        _, distortion = lens.calc_distortion_radial()
+        peaks.append(np.abs(distortion).max())
+        axis.append(distortion[0])
+    # The Cooke triplet stays within about 0.16%; the tiny-angle sample used to
+    # read between -1.3% and -5.3% from call to call.
+    assert max(peaks) < 0.003 and max(peaks) - min(peaks) < 5e-4
+    assert max(abs(a) for a in axis) < 0.003
+
+    wide = GeoLens("datasets/lenses/camera/rf24mm_f1.8.json", dtype=torch.float64)
+    for num_points in (1, 2, 5):
+        angles, distortion = wide.calc_distortion_radial(num_points=num_points)
+        assert angles[0] == 0 and len(distortion) == num_points
+        assert abs(distortion[0]) < 5e-4  # on-axis limit, not the edge value
