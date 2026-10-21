@@ -205,11 +205,11 @@ Restart or reconnect your agent after registration, and check `/mcp` in Codex CL
 
 | Tool | Result |
 | --- | --- |
-| `inspect_lens` | Prescription and derived optical properties with units |
+| `inspect_lens` | Prescription and derived properties with units: focal length, F-number, FoV, total track, back focal length, sensor Nyquist, diffraction cutoff and Airy radius |
 | `plot_layout` | Lens layout and traced rays |
 | `analyze_spots` | Polychromatic spot radii and ray throughput per field |
-| `compute_psf` | Geometric PSF at a normalized `field_xy` position |
-| `compute_mtf` | Meridional-field tangential and sagittal MTF curves |
+| `compute_psf` | Geometric PSF at a normalized `field_xy` position, with the Airy radius |
+| `compute_mtf` | Meridional-field tangential and sagittal MTF curves, their values at chosen frequencies (default sensor Nyquist/4, /2, /1), and the diffraction-limited MTF there |
 | `generate_camera_rays` | Camera-local rays, validity, pixel mapping, and geometric weights for an external renderer |
 
 The server accepts any lens file inside the workspace that `GeoLens` loads (`.json`, `.zmx`, or `.seq`, at most 1 MiB). `inspect_lens` also saves the lens as native DeepLens JSON, which converts Zemax and Code V files. Use `wavelength_nm` for monochromatic calculations and positive `object_distance_mm` for object distance; omitting the distance uses the prescription. `field_xy` gives normalized sensor x/y coordinates for PSF. MTF maps `relative_field` in [0, 1] to normalized sensor y = -relative_field, so 1 means the nominal sensor half-height. Spot analysis follows the existing library's meridional angles up to the real half-diagonal FoV and reports each angle in degrees; its field fractions differ from MTF's. A `seed` controls repeatable sampling.

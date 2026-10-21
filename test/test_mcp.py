@@ -216,6 +216,72 @@ def test_load_errors_and_assumed_sensor_reach_the_agent(tmp_path):
     assert "no sensor resolution" in warnings and "2000 x 2000" in warnings
     assert "no sensor size" in warnings and "30.5 x 30.5 mm" in warnings
 
+    # The JSON reader fills sensor_res silently; the warning must still fire.
+    (tmp_path / "phone.json").write_bytes(
+        Path("datasets/lenses/cellphone/cellphone68deg.json").read_bytes()
+    )
+    (tmp_path / "singlet.json").write_bytes(
+        files("deeplens_mcp").joinpath("examples/singlet.json").read_bytes()
+    )
+    phone, singlet = (
+        asyncio.run(
+            server.call_tool("inspect_lens", {"lens_path": name})
+        ).structured_content["warnings"]
+        for name in ("phone.json", "singlet.json")
+    )
+    assert len(phone) == 1 and "no sensor resolution" in phone[0]
+    assert singlet == []
+
+
+def test_derived_quantities_are_reported(tmp_path):
+    """BFL, track, Nyquist, diffraction limits, and MTF at chosen frequencies."""
+    source = Path("datasets/lenses/cellphone/cellphone68deg.json")
+    (tmp_path / "lens.json").write_bytes(source.read_bytes())
+    server = create_server(tmp_path)
+    lens = GeoLens(str(source), dtype=torch.float64)
+    data = asyncio.run(
+        server.call_tool("inspect_lens", {"lens_path": "lens.json"})
+    ).structured_content["data"]
+    assert data["total_track_mm"] == pytest.approx(float(lens.d_sensor))
+    assert data["back_focal_length_mm"] == pytest.approx(
+        float(lens.surfaces[-1].d_next)
+    )
+    assert data["paraxial_back_focal_length_mm"] == pytest.approx(
+        data["back_focal_length_mm"], abs=0.01
+    )
+    assert data["sensor_nyquist_cycles_per_mm"] == pytest.approx(0.5 / lens.pixel_size)
+    limit = data["diffraction_limit"]
+    assert limit["cutoff_cycles_per_mm"] == pytest.approx(606.0, abs=0.1)
+    assert limit["airy_radius_um"] == pytest.approx(2.013, abs=1e-3)
+
+    arguments = {"lens_path": "lens.json", "kernel_size": 32, "num_rays": 1024}
+    default = asyncio.run(server.call_tool("compute_mtf", arguments)).structured_content
+    nyquist = data["sensor_nyquist_cycles_per_mm"]
+    at = default["data"]["at_frequencies"]
+    assert [row["frequency_cycles_per_mm"] for row in at] == pytest.approx(
+        [nyquist / 4, nyquist / 2, nyquist]
+    )
+    assert at[-1]["tangential"] == pytest.approx(default["data"]["tangential"][-1])
+    chosen = asyncio.run(
+        server.call_tool(
+            "compute_mtf",
+            {**arguments, "frequencies_cycles_per_mm": ["50", 700.0]},
+        )
+    ).structured_content
+    curve = chosen["data"]
+    inside, beyond = curve["at_frequencies"]
+    assert inside["sagittal"] == pytest.approx(
+        np.interp(50, curve["frequency_cycles_per_mm"], curve["sagittal"])
+    )
+    assert 0 < inside["diffraction_limited"] < 1
+    assert beyond == {
+        "frequency_cycles_per_mm": 700.0,
+        "tangential": None,
+        "sagittal": None,
+        "diffraction_limited": 0.0,
+    }
+    assert any("700 cycles/mm is beyond" in w for w in chosen["warnings"])
+
 
 def test_numbers_sent_as_text_and_element_counts(tmp_path):
     """Clients may send numbers as strings; inspect_lens counts elements and groups."""

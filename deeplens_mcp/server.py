@@ -64,6 +64,9 @@ SensorLength = Annotated[
 ]
 Resolution = Annotated[int, Field(ge=1, le=65536, strict=True), Num]
 PixelIndex = Annotated[int, Field(ge=0, le=65535, strict=True), Num]
+Frequency = Annotated[
+    float, Field(gt=0, le=10000, allow_inf_nan=False, strict=True), Num
+]
 
 
 class AnalysisResult(BaseModel):
@@ -100,6 +103,22 @@ def read_lens_file(workspace: Path, lens_path: str) -> tuple[bytes, str]:
     if not 0 < len(raw) <= MAX_INPUT_BYTES:
         raise ToolError("Lens file must be nonempty and at most one MiB.")
     return raw, suffix
+
+
+def diffraction_limit(wavelength_nm: float, f_number: float) -> dict[str, float]:
+    """Incoherent cutoff frequency and Airy radius of a circular pupil."""
+    return {
+        "wavelength_nm": wavelength_nm,
+        "f_number": f_number,
+        "cutoff_cycles_per_mm": 1e6 / (wavelength_nm * f_number),
+        "airy_radius_um": 1.22e-3 * wavelength_nm * f_number,
+    }
+
+
+def diffraction_mtf(frequency: float, cutoff: float) -> float:
+    """Aberration-free MTF of a circular pupil at one frequency."""
+    phi = math.acos(min(frequency / cutoff, 1.0))
+    return 2 / math.pi * (phi - math.cos(phi) * math.sin(phi))
 
 
 def create_server(workspace: Path, device: str = "cpu", precision: str = "float64"):
@@ -158,6 +177,10 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
             "contain invalid fields; never call zero surviving rays perfect optics. "
             "Read each result's warnings: they name sensor values the file did not give "
             "and DeepLens assumed, which change every pixel-based number. "
+            "Quote numbers from result fields instead of reading them off plots or "
+            "deriving them: inspect_lens gives back focal length, total track, sensor "
+            "Nyquist, diffraction cutoff and Airy radius; compute_mtf gives values at "
+            "chosen frequencies next to the diffraction-limited MTF. "
             "Tools save new local artifacts and never modify input lenses."
             " For external renderers, generate_camera_rays exports camera-local ray "
             "bundles: the renderer owns camera extrinsics, scene units and scene transport."
@@ -232,14 +255,32 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                 artifacts = {}
                 # Report sensor geometry the file did not specify, from the final values
                 # (the loader's own size message predates the radius-based resize).
+                # The JSON reader fills a missing sensor_res silently, so also check
+                # the file's own keys; a given sensor_res fixes the size's aspect.
+                # Camera rays take the renderer's sensor instead.
                 warnings = []
-                if "Sensor_size not found" in loader_log.getvalue():
+                log = loader_log.getvalue()
+                keys = set(json.loads(raw)) if suffix == ".json" else None
+
+                def assumed(message, *names):
+                    if operation == "generate_camera_rays":
+                        return False
+                    return message in log or (
+                        keys is not None and not keys & set(names)
+                    )
+
+                if assumed(
+                    "Sensor_size not found",
+                    "sensor_size",
+                    "(sensor_size)",
+                    "sensor_res",
+                ):
                     warnings.append(
-                        "The lens file gives no sensor size; DeepLens assumed a square "
+                        "The lens file gives no sensor size; DeepLens assumed a "
                         f"{lens.sensor_size[0]:.3g} x {lens.sensor_size[1]:.3g} mm sensor "
                         f"from its image height (r_sensor {lens.r_sensor:.3g} mm)."
                     )
-                if "Sensor_res not found" in loader_log.getvalue():
+                if assumed("Sensor_res not found", "sensor_res"):
                     warnings.append(
                         "The lens file gives no sensor resolution; DeepLens assumed "
                         f"{lens.sensor_res[0]} x {lens.sensor_res[1]} pixels "
@@ -296,6 +337,13 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                         "sensor_size_mm": list(lens.sensor_size),
                         "sensor_resolution_px": list(lens.sensor_res),
                         "sensor_position_mm": float(lens.d_sensor),
+                        "total_track_mm": float(lens.d_sensor - lens.surf_d(0)),
+                        "back_focal_length_mm": float(lens.d_sensor - lens.surf_d(-1)),
+                        "paraxial_back_focal_length_mm": float(lens.bfl),
+                        "sensor_nyquist_cycles_per_mm": 0.5 / lens.pixel_size,
+                        "diffraction_limit": diffraction_limit(
+                            lens.primary_wvln * 1000, float(lens.fnum)
+                        ),
                         "surface_count": len(lens.surfaces),
                         "element_count": sum(glass),
                         "group_count": sum(
@@ -308,7 +356,14 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                         ),
                         "surfaces": exported["surfaces"],
                     }
-                    summary = "Computed lens properties; surface lengths are in mm."
+                    summary = (
+                        "Computed lens properties; lengths are in mm. total_track_mm "
+                        "runs from the first surface (the stop, if it leads) to the "
+                        "sensor; back_focal_length_mm from the last surface to the "
+                        "sensor, and its paraxial value to the rear focal point for an "
+                        "object at infinity. Diffraction limits use the paraxial "
+                        "F-number at the primary wavelength."
+                    )
                 elif operation == "plot_layout":
                     preview = run_dir / "layout.png"
                     lens.draw_layout(
@@ -373,6 +428,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                             "No finite PSF energy reached the sampled image window."
                         )
                     array = psf.detach().cpu().numpy()
+                    limit = diffraction_limit(wavelength_nm, float(lens.fnum))
                     warnings.append(
                         "Geometric optics only. Finite ray sampling and PSF cropping affect "
                         "accuracy; normalized PSF energy does not measure throughput."
@@ -388,6 +444,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                         data = {
                             "shape": list(array.shape),
                             "normalized_energy": float(array.sum()),
+                            "diffraction_limit": limit,
                         }
                         summary = "Geometric PSF; the full non-pickled array is saved as NumPy data."
                     else:
@@ -402,7 +459,52 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                             title="Geometric MTF",
                         )
                         ax.legend()
+                        # Interpolate the curve, which starts at 1 at DC, at the
+                        # requested frequencies; the sensor Nyquist ends it.
+                        nyquist = 0.5 / lens.pixel_size
+                        requested = settings["frequencies_cycles_per_mm"] or [
+                            nyquist / 4,
+                            nyquist / 2,
+                            nyquist,
+                        ]
+                        metadata["frequencies_cycles_per_mm"] = requested
+                        grid = np.concatenate(([0.0], frequency))
+                        at_frequencies = []
+                        for value in requested:
+                            inside = value <= grid[-1] * (1 + 1e-9)
+                            if not inside:
+                                warnings.append(
+                                    f"{value:g} cycles/mm is beyond the computed range "
+                                    f"(up to {grid[-1]:.4g}, set by the pixel pitch); "
+                                    "its geometric MTF is unavailable."
+                                )
+                            at_frequencies.append(
+                                {
+                                    "frequency_cycles_per_mm": value,
+                                    **{
+                                        name: float(
+                                            np.interp(
+                                                value,
+                                                grid,
+                                                np.concatenate(([1.0], curve)),
+                                            )
+                                        )
+                                        if inside
+                                        else None
+                                        for name, curve in (
+                                            ("tangential", tangential),
+                                            ("sagittal", sagittal),
+                                        )
+                                    },
+                                    "diffraction_limited": diffraction_mtf(
+                                        value, limit["cutoff_cycles_per_mm"]
+                                    ),
+                                }
+                            )
                         data = {
+                            "at_frequencies": at_frequencies,
+                            "sensor_nyquist_cycles_per_mm": nyquist,
+                            "diffraction_limit": limit,
                             "frequency_cycles_per_mm": frequency.tolist(),
                             "tangential": tangential.tolist(),
                             "sagittal": sagittal.tolist(),
@@ -416,7 +518,11 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                         )
                         artifacts["mtf_csv"] = str(run_dir / "mtf.csv")
                         summary = (
-                            "Geometric meridional-field MTF; frequencies exclude DC."
+                            "Geometric meridional-field MTF; frequencies exclude DC. "
+                            "at_frequencies interpolates it at the requested "
+                            "frequencies (default sensor Nyquist/4, /2 and /1). "
+                            "Geometric MTF ignores diffraction; the real MTF is at "
+                            "most about diffraction_limited."
                         )
                     preview = run_dir / f"{operation}.png"
                     fig.savefig(preview, dpi=110)
@@ -472,7 +578,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
     def inspect_lens(
         lens_path: LensPath, object_distance_mm: Distance | None = None, seed: Seed = 0
     ) -> ToolResult:
-        """Inspect a .json/.zmx/.seq lens: computed properties, element and group counts, mm surfaces, native JSON."""
+        """Inspect a .json/.zmx/.seq lens: f, F#, FoV, TTL, BFL, Nyquist, diffraction limits, element counts, mm surfaces, native JSON."""
         return run("inspect_lens", lens_path, seed, object_distance_mm)
 
     @mcp.tool(
@@ -510,7 +616,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
         object_distance_mm: Distance | None = None,
         seed: Seed = 0,
     ) -> ToolResult:
-        """Compute one geometric PSF. field_xy are normalized sensor x/y, not degrees; wavelength is nm."""
+        """Compute one geometric PSF and the Airy radius. field_xy are normalized sensor x/y, not degrees; wavelength is nm."""
         return run(
             "compute_psf",
             lens_path,
@@ -533,8 +639,18 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
         num_rays: RayCount = 8192,
         object_distance_mm: Distance | None = None,
         seed: Seed = 0,
+        frequencies_cycles_per_mm: Annotated[
+            list[Frequency],
+            Field(
+                min_length=1,
+                max_length=16,
+                description="Frequencies (cycles/mm = lp/mm) to report MTF values at; "
+                "omitted reports the sensor Nyquist/4, /2 and /1.",
+            ),
+        ]
+        | None = None,
     ) -> ToolResult:
-        """Compute geometric tangential/sagittal MTF in cycles/mm; relative_field 0..1 is meridional."""
+        """Compute geometric tangential/sagittal MTF in cycles/mm and its values at chosen frequencies; relative_field 0..1 is meridional."""
         return run(
             "compute_mtf",
             lens_path,
@@ -544,6 +660,7 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
             wavelength_nm=wavelength_nm,
             kernel_size=kernel_size,
             num_rays=num_rays,
+            frequencies_cycles_per_mm=frequencies_cycles_per_mm,
         )
 
     @mcp.tool(
