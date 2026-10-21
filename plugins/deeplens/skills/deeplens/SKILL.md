@@ -91,7 +91,8 @@ the recipes and `help()`; read the DeepLens source only when a recipe fails.
   surfaces by `post_computation()`. Change them with `set_fnum`,
   `set_target_fov_fnum`, or `refocus`, not by assignment.
 - After changing surfaces by hand, call `lens.post_computation()`.
-- File type is chosen by extension: `GeoLens(filename="x.json" | "x.zmx" | "x.seq")`.
+- File type is chosen by extension: `GeoLens(filename="x.json" | "x.zmx" | "x.seq")`;
+  add `ray_aiming=True` for a wide-angle lens with a small stop (else its FoV shrinks).
 
 ## 4. Recipes
 
@@ -479,7 +480,7 @@ surface `"use_ai2": false`, or its first `ai` value is read as the
 | `lens.set_fnum(2.0)` | Resizes the stop to reach the F-number |
 | `lens.write_lens_json / write_lens_zmx / write_lens_seq(path)` | Save |
 
-Read the docstrings (`help(GeoLens.optimize)`) before using anything else.
+Read the docstrings (`help(GeoLens.optimize)`) for anything else.
 
 ## 7. Monitor and report
 
