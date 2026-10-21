@@ -381,7 +381,12 @@ def create_server(workspace: Path, device: str = "cpu", precision: str = "float6
                     )
                     artifacts["preview_png"] = str(preview)
                     data = {"surface_count": len(lens.surfaces)}
-                    summary = "Lens layout with sampled geometric rays."
+                    summary = (
+                        "Lens layout with sampled geometric rays. Colours mark fields "
+                        "(red on-axis, green mid, blue edge; half-angles in the "
+                        "legend), not wavelengths; each field is traced at all three "
+                        "RGB wavelengths."
+                    )
                 elif operation == "analyze_spots":
                     spots = lens.analysis_spot(
                         num_field=settings["num_fields"], depth=lens.obj_depth
