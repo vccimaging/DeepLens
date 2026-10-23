@@ -5,8 +5,10 @@ Every measurement uses one object distance, infinity unless
 infinity). `--ray-aiming` aims collimated bundles at the stop. With
 `--mtf-freq`, MTF is reported at the primary wavelength (`mtf_tan_sag`) and
 at each RGB wavelength with the worst value, next to the diffraction-limited
-MTF; rows are relative fields 0, 0.7 and 1.0 of the target half-diagonal FoV
-(1 is the full field at the sensor corner), each with its object angle.
+MTF and their product (`mtf_with_diffraction_by_wavelength_nm`,
+`mtf_worst_with_diffraction`), the estimate to check MTF specs against; rows
+are relative fields 0, 0.7 and 1.0 of the target half-diagonal FoV (1 is the
+full field at the sensor corner), each with its object angle.
 """
 
 import argparse
@@ -121,6 +123,16 @@ if args.mtf_freq:  # tangential, sagittal at sensor heights y (y=1 is half-heigh
         mtf[key] = pairs[lens.primary_wvln]
         mtf_rgb[key] = {f"{w * 1000:.0f}": pairs[w] for w in lens.wvln_rgb}
 values = [v for pairs in mtf_rgb.values() for p in pairs.values() if p for v in p]
+# Geometric MTF ignores diffraction; times the diffraction-limited MTF it
+# estimates the real MTF, which MTF specs should be checked against.
+mtf_real = {
+    key: {
+        w: [round(v * mtf_limit[w], 3) for v in pair] if pair else None
+        for w, pair in pairs.items()
+    }
+    for key, pairs in mtf_rgb.items()
+}
+real = [v for pairs in mtf_real.values() for p in pairs.values() if p for v in p]
 
 print(
     json.dumps(
@@ -143,6 +155,8 @@ print(
             "mtf_tan_sag_by_wavelength_nm": mtf_rgb,
             "mtf_worst_over_rgb": min(values) if values else None,
             "mtf_diffraction_limited_by_wavelength_nm": mtf_limit,
+            "mtf_with_diffraction_by_wavelength_nm": mtf_real,
+            "mtf_worst_with_diffraction": min(real) if real else None,
             "spot_at_target_fields": {
                 field: {
                     "rms_um": v["rms"],

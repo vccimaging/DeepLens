@@ -282,7 +282,8 @@ def create_server(
             "Quote numbers from result fields instead of reading them off plots or "
             "deriving them: inspect_lens gives back focal length, total track, sensor "
             "Nyquist, diffraction cutoff and Airy radius; compute_mtf gives values at "
-            "chosen frequencies next to the diffraction-limited MTF. "
+            "chosen frequencies next to the diffraction-limited MTF, and their "
+            "product (*_with_diffraction), the estimate to check MTF specs against. "
             "Check inspect_lens focus first: past the depth of focus, results include "
             "defocus, which refocusing may reduce in some fields and increase in "
             "others; report the offset, and measure a refocused copy before "
@@ -701,29 +702,34 @@ def create_server(
                                     f"(up to {grid[-1]:.4g}, set by the pixel pitch); "
                                     "its geometric MTF is unavailable."
                                 )
-                            at_frequencies.append(
-                                {
-                                    "frequency_cycles_per_mm": value,
-                                    **{
-                                        name: float(
-                                            np.interp(
-                                                value,
-                                                grid,
-                                                np.concatenate(([1.0], curve)),
-                                            )
+                            row = {"frequency_cycles_per_mm": value}
+                            for name, curve in (
+                                ("tangential", tangential),
+                                ("sagittal", sagittal),
+                            ):
+                                row[name] = (
+                                    float(
+                                        np.interp(
+                                            value,
+                                            grid,
+                                            np.concatenate(([1.0], curve)),
                                         )
-                                        if inside
-                                        else None
-                                        for name, curve in (
-                                            ("tangential", tangential),
-                                            ("sagittal", sagittal),
-                                        )
-                                    },
-                                    "diffraction_limited": diffraction_mtf(
-                                        value, limit["cutoff_cycles_per_mm"]
-                                    ),
-                                }
+                                    )
+                                    if inside
+                                    else None
+                                )
+                            row["diffraction_limited"] = diffraction_mtf(
+                                value, limit["cutoff_cycles_per_mm"]
                             )
+                            # Geometric MTF ignores diffraction; their product
+                            # estimates the real MTF for spec checks.
+                            for name in ("tangential", "sagittal"):
+                                row[f"{name}_with_diffraction"] = (
+                                    row[name] * row["diffraction_limited"]
+                                    if inside
+                                    else None
+                                )
+                            at_frequencies.append(row)
                         data = {
                             "field": field,
                             "at_frequencies": at_frequencies,
@@ -745,8 +751,9 @@ def create_server(
                             "Geometric meridional-field MTF; frequencies exclude DC. "
                             "at_frequencies interpolates it at the requested "
                             "frequencies (default sensor Nyquist/4, /2 and /1). "
-                            "Geometric MTF ignores diffraction; the real MTF is at "
-                            "most about diffraction_limited."
+                            "Geometric MTF ignores diffraction; *_with_diffraction "
+                            "multiplies it by the diffraction-limited MTF to estimate "
+                            "the real MTF, so check MTF specs against those values."
                         )
                     preview = run_dir / f"{operation}.png"
                     fig.savefig(preview, dpi=110)

@@ -38,7 +38,19 @@ def test_check_design_object_distance_and_nyquist():
     assert set(fields) == {"field0.0", "field0.7", "field1.0"}
     assert fields["field1.0"]["object_angle_deg"] == pytest.approx(34.0)  # target edge
     assert fields["field1.0"]["sensor_y"] > 1.0  # the corner, beyond the half-height
-    assert 0 < at_infinity["mtf_diffraction_limited_by_wavelength_nm"]["587"] < 1
+    limit = at_infinity["mtf_diffraction_limited_by_wavelength_nm"]
+    assert 0 < limit["587"] < 1
+    real = at_infinity["mtf_with_diffraction_by_wavelength_nm"]
+    for key, pairs in by_wavelength.items():
+        for wvln, pair in pairs.items():
+            assert real[key][wvln] == pytest.approx(
+                [v * limit[wvln] for v in pair], abs=1e-3
+            )
+    worst_real = at_infinity["mtf_worst_with_diffraction"]
+    assert worst_real == min(
+        v for pairs in real.values() for p in pairs.values() for v in p
+    )
+    assert worst_real < at_infinity["mtf_worst_over_rgb"]
 
     near = check_design("--mtf-freq", "300", "--object-distance", "20000")
     assert near["object_distance_mm"] == 20000

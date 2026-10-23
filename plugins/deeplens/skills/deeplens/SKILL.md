@@ -224,7 +224,10 @@ Unsupported Zemax surface types (for example `PARAXIAL`) raise
 own FoV: actual f, F#, FoV, TTL, BFL and their % errors, violated bound groups,
 spot RMS (um and pixels) and throughput at 0, 0.5, and 1.0 field, maximum
 distortion, edge chief-ray angle, the sensor's offset from best focus, and
-with `--mtf-freq` the MTF at that frequency (null past the sensor Nyquist).
+with `--mtf-freq` the MTF at that frequency (null past the sensor Nyquist),
+per RGB wavelength and with diffraction (`mtf_worst_with_diffraction`).
+Geometric MTF ignores diffraction: judge an MTF spec by the with-diffraction
+values here or MCP `*_with_diffraction`, never by geometric MTF alone.
 It measures for an object at infinity unless `--object-distance MM` is given,
 while MCP tools default to the file's distance (often 20 m), so pass
 `object_distance_mm=1e9` when comparing. Add `--ray-aiming` for a wide-angle

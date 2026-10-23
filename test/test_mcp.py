@@ -339,11 +339,19 @@ def test_derived_quantities_are_reported(tmp_path):
         np.interp(50, curve["frequency_cycles_per_mm"], curve["sagittal"])
     )
     assert 0 < inside["diffraction_limited"] < 1
+    # The spec-check estimate is geometric MTF times the diffraction limit.
+    for name in ("tangential", "sagittal"):
+        assert inside[f"{name}_with_diffraction"] == pytest.approx(
+            inside[name] * inside["diffraction_limited"]
+        )
+        assert inside[f"{name}_with_diffraction"] < inside[name]
     assert beyond == {
         "frequency_cycles_per_mm": 700.0,
         "tangential": None,
         "sagittal": None,
         "diffraction_limited": 0.0,
+        "tangential_with_diffraction": None,
+        "sagittal_with_diffraction": None,
     }
     assert any("700 cycles/mm is beyond" in w for w in chosen["warnings"])
 
