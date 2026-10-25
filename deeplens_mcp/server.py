@@ -329,12 +329,15 @@ def create_server(
             "0.7 and 1.0 means astigmatism or field curvature), and "
             "compute_distortion gives distortion and lateral colour, which recentered "
             "PSFs cannot show and spot radii do not separate. Say the type is "
-            "inferred. Every summary names the lens file measured: label every "
-            "number with that lens state (the file as saved, or a refocused or "
-            "edited copy) and its wavelength and field, and never present a copy's "
-            "numbers as the saved lens's. For any statement across fields, "
-            "wavelengths or frequencies ('every field is under X'), quote "
-            "compute_mtf_fields bounds or compute_distortion ranges, which give the "
+            "inferred. Every result's data.lens_state, repeated at the start of its "
+            "summary, gives the file measured and its sensor offset from best "
+            "focus (near 0 for a refocused copy): label every number with that "
+            "lens state and its wavelength and field, never present a copy's "
+            "numbers as the saved lens's, and measure each state you report "
+            "(distortion and lateral colour change when the sensor moves). For any "
+            "statement across fields, wavelengths or frequencies ('every field is "
+            "under X', 'peaks at 0.5 field'), quote compute_mtf_fields bounds, "
+            "analyze_spots bounds or compute_distortion ranges, which give the "
             "extremes and where they occur, instead of scanning rows. "
             "Count elements with inspect_lens, not the layout image, and recompute "
             "diffraction cutoff and Airy radius for any other F-number. "
@@ -461,6 +464,32 @@ def create_server(
                         "(Nyquist, MTF frequency range, PSF pixels) depend on it."
                     )
                 bundle_arrays = None
+
+                def measure_focus(depth):
+                    """Sensor offset from best focus, by the criterion GeoLens.refocus uses."""
+                    # Own seeded samples: every tool reports the same offset for the
+                    # same lens, and the caller's random stream is left as it was.
+                    devices = (
+                        [torch_device.index or 0] if torch_device.type == "cuda" else []
+                    )
+                    with torch.random.fork_rng(devices=devices):
+                        torch.manual_seed(seed)
+                        best = float(lens.calc_sensor_plane(depth=depth))
+                    offset_um = (float(lens.d_sensor) - best) * 1000
+                    if not math.isfinite(offset_um):
+                        return None
+                    return {
+                        "object_distance_mm": "infinity"
+                        if math.isinf(depth)
+                        else -depth,
+                        "best_focus_sensor_position_mm": best,
+                        "sensor_offset_um": offset_um,
+                        # Quarter-wave tolerance +/- 2 lambda N^2.
+                        "depth_of_focus_um": 2
+                        * lens.primary_wvln
+                        * float(lens.fnum) ** 2,
+                    }
+
                 if operation == "generate_camera_rays":
                     try:
                         bundle_arrays, camera_metadata = trace_camera_bundle(
@@ -507,27 +536,21 @@ def create_server(
                     # GeoLens.refocus uses; depth of focus is the quarter-wave
                     # tolerance +/- 2 lambda N^2.
                     distance = -lens.obj_depth
-                    best = float(lens.calc_sensor_plane(depth=lens.obj_depth))
-                    offset_um = (float(lens.d_sensor) - best) * 1000
-                    depth_of_focus_um = 2 * lens.primary_wvln * float(lens.fnum) ** 2
-                    focus = {
-                        "object_distance_mm": distance,
-                        "best_focus_sensor_position_mm": best,
-                        "sensor_offset_um": offset_um,
-                        "depth_of_focus_um": depth_of_focus_um,
-                        "criterion": (
+                    focus = measure_focus(lens.obj_depth)
+                    if focus is None:
+                        warnings.append(
+                            "Best focus could not be computed for this lens."
+                        )
+                    else:
+                        focus["criterion"] = (
                             "Mean axial crossing of on-axis rays at the primary "
                             "wavelength, the position GeoLens.refocus sets; a positive "
                             "offset means the sensor is behind that focus. Depth of "
                             "focus is +/- 2 lambda N^2."
-                        ),
-                    }
-                    if not math.isfinite(offset_um):
-                        focus = None
-                        warnings.append(
-                            "Best focus could not be computed for this lens."
                         )
-                    elif abs(offset_um) > depth_of_focus_um:
+                        offset_um = focus["sensor_offset_um"]
+                        depth_of_focus_um = focus["depth_of_focus_um"]
+                    if focus is not None and abs(offset_um) > depth_of_focus_um:
                         where = (
                             "at infinity"
                             if distance >= 1e9
@@ -623,13 +646,49 @@ def create_server(
                             "geometric_radius_um": values["radius"] if valid else None,
                             "throughput": values["throughput"],
                         }
+                    # Extremes over the valid fields, so statements across fields
+                    # can quote them instead of scanning the rows.
+                    measured = [
+                        (name, field)
+                        for name, field in data["fields"].items()
+                        if field["valid"]
+                    ]
+                    rfov_deg = math.degrees(float(lens.rfov))
+                    data["bounds"] = {
+                        metric: {
+                            end: {
+                                "value": chosen[1][metric],
+                                "field": chosen[0],
+                                "relative_field": chosen[1]["field_angle_deg"]
+                                / rfov_deg
+                                if rfov_deg > 0
+                                else 0.0,
+                                "field_angle_deg": chosen[1]["field_angle_deg"],
+                            }
+                            for end, chosen in (
+                                ("min", min(measured, key=lambda m: m[1][metric])),
+                                ("max", max(measured, key=lambda m: m[1][metric])),
+                            )
+                        }
+                        if measured
+                        else None
+                        for metric in (
+                            "rms_radius_um",
+                            "geometric_radius_um",
+                            "throughput",
+                        )
+                    }
                     metadata["rays_per_wavelength_per_field"] = 8192
                     metadata["field_convention"] = (
                         "Meridional angles from zero to the real half-diagonal FoV, "
                         "the same relative fields compute_mtf uses (1 = sensor corner); "
                         "compute_psf's field_xy are normalized sensor coordinates."
                     )
-                    summary = "Polychromatic spot radii relative to the combined RGB centroid."
+                    summary = (
+                        "Polychromatic spot radii relative to the combined RGB "
+                        "centroid. bounds gives the minimum and maximum over the "
+                        "fields and where each occurs."
+                    )
                 elif operation == "compute_distortion":
                     # Both come from chief rays of collimated bundles, so they
                     # describe an object at infinity whatever the file says.
@@ -1086,6 +1145,40 @@ def create_server(
                     plt.close(fig)
                     artifacts["preview_png"] = str(preview)
 
+                # State the measured lens as a number: a refocused copy reads about
+                # zero offset. Traced after the measurement, so its samples are the
+                # same with or without this check.
+                state_prefix = f"Lens file {lens_path}, as saved"
+                if operation != "generate_camera_rays":
+                    if operation == "inspect_lens":
+                        state = focus
+                    elif operation == "compute_distortion" or -lens.obj_depth >= 1e9:
+                        state = measure_focus(float("inf"))
+                    else:
+                        state = measure_focus(lens.obj_depth)
+                    data["lens_state"] = {"lens_path": lens_path}
+                    if state is not None:
+                        data["lens_state"].update(
+                            {
+                                key: state[key]
+                                for key in (
+                                    "object_distance_mm",
+                                    "sensor_offset_um",
+                                    "depth_of_focus_um",
+                                )
+                            }
+                        )
+                        distance = state["object_distance_mm"]
+                        where = (
+                            "infinity"
+                            if distance == "infinity" or distance >= 1e9
+                            else f"{distance:g} mm"
+                        )
+                        state_prefix += (
+                            f" (sensor {state['sensor_offset_um']:+.3g} um from best "
+                            f"focus for an object at {where}; depth of focus "
+                            f"+/-{state['depth_of_focus_um']:.2g} um)"
+                        )
                 metadata["elapsed_seconds"] = round(time.monotonic() - started, 3)
                 if bundle_arrays is not None:
                     np.savez(
@@ -1097,7 +1190,7 @@ def create_server(
                 result = AnalysisResult(
                     # Name the measured file, so a copy's results are not
                     # mistaken for the original lens's.
-                    summary=f"Lens file {lens_path}, as saved: {summary}",
+                    summary=f"{state_prefix}: {summary}",
                     metadata=metadata,
                     data=data,
                     artifacts=artifacts,

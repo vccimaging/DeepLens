@@ -115,8 +115,9 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         json.dumps(payload, allow_nan=False)
                         assert payload["metadata"]["precision"] == "float64"
                         assert payload["summary"].startswith(
-                            "Lens file lens.json, as saved: "
+                            "Lens file lens.json, as saved (sensor "
                         )
+                        assert payload["data"]["lens_state"]["lens_path"] == "lens.json"
                         if name in {
                             "compute_psf",
                             "compute_mtf",
@@ -413,6 +414,61 @@ def test_focus_offset_is_reported(tmp_path):
     offset = focused["data"]["focus"]["sensor_offset_um"]
     assert abs(offset) < focused["data"]["focus"]["depth_of_focus_um"]
     assert not any("best focus" in w for w in focused["warnings"])
+
+
+def test_every_result_states_the_lens_focus(tmp_path):
+    """Each result gives its file's sensor offset from best focus; spots carry field bounds."""
+    source = Path("datasets/lenses/cellphone/cellphone68deg.json")
+    (tmp_path / "lens.json").write_bytes(source.read_bytes())
+    lens = GeoLens(str(source), dtype=torch.float64)
+    lens.refocus(foc_dist=float("inf"))
+    lens.write_lens_json(str(tmp_path / "focused.json"))
+    server = create_server(tmp_path)
+
+    def call(name, **arguments):
+        return asyncio.run(
+            server.call_tool(name, {"object_distance_mm": 1e9, **arguments})
+        ).structured_content
+
+    states = {}
+    for path in ("lens.json", "focused.json"):
+        results = {
+            "inspect_lens": call("inspect_lens", lens_path=path),
+            "analyze_spots": call("analyze_spots", lens_path=path, num_fields=5),
+            "compute_mtf": call("compute_mtf", lens_path=path, num_rays=1024),
+            "compute_mtf_fields": call(
+                "compute_mtf_fields", lens_path=path, relative_fields=[0.0]
+            ),
+        }
+        distortion = asyncio.run(
+            server.call_tool("compute_distortion", {"lens_path": path})
+        ).structured_content
+        results["compute_distortion"] = distortion
+        offsets = {
+            name: result["data"]["lens_state"]["sensor_offset_um"]
+            for name, result in results.items()
+        }
+        # One seeded focus check: every tool reports the same offset (inspect_lens
+        # traces 1e9 mm, the others infinity).
+        assert max(offsets.values()) - min(offsets.values()) < 1e-3, offsets
+        assert (
+            offsets["inspect_lens"]
+            == (results["inspect_lens"]["data"]["focus"]["sensor_offset_um"])
+        )
+        for result in results.values():
+            assert result["data"]["lens_state"]["lens_path"] == path
+            assert result["summary"].startswith(f"Lens file {path}, as saved (sensor ")
+        assert distortion["data"]["lens_state"]["object_distance_mm"] == "infinity"
+        states[path] = results["compute_mtf"]["data"]["lens_state"]
+        spots = results["analyze_spots"]["data"]
+        rms = {name: f["rms_radius_um"] for name, f in spots["fields"].items()}
+        bounds = spots["bounds"]["rms_radius_um"]
+        assert bounds["max"]["value"] == max(rms.values())
+        assert bounds["min"]["value"] == min(rms.values())
+        assert rms[bounds["max"]["field"]] == bounds["max"]["value"]
+    saved, focused = states["lens.json"], states["focused.json"]
+    assert saved["sensor_offset_um"] > saved["depth_of_focus_um"]  # about 24 um
+    assert abs(focused["sensor_offset_um"]) < focused["depth_of_focus_um"] / 4
 
 
 def test_field_angles_and_ray_aiming(tmp_path):

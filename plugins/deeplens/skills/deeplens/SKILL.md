@@ -72,11 +72,14 @@ PSFs cannot show lateral colour, and spot radii mix it into the blur. Say the
 type is inferred from these measurements. Label every number with the lens
 state it came from (the file as saved, or a refocused or edited copy) and its
 wavelength and field; keep the two states in separate tables and never present
-a copy's numbers as the saved lens's (each MCP summary names the file it
-measured). Distortion against f tan(theta) moves with the sensor too. For a
-statement across fields, wavelengths or frequencies ("every field is under
-X"), quote `compute_mtf_fields` `bounds` or `compute_distortion` ranges, which
-give the extremes and where they occur, rather than scanning rows. Count
+a copy's numbers as the saved lens's. Each MCP result's `lens_state` gives
+the file it measured and the sensor's offset from best focus (near 0 for a
+refocused copy). Distortion against f tan(theta) and lateral colour move with
+the sensor too, so measure each state you report. For a statement across
+fields, wavelengths or frequencies ("every field is under X", "peaks at 0.5
+field"), quote `compute_mtf_fields` or `analyze_spots` `bounds`, or the
+`compute_distortion` ranges, which give the extremes and where they occur,
+rather than scanning rows. Count
 elements with `inspect_lens` (`element_count`), not
 from the layout image, and recompute the diffraction cutoff and Airy radius
 for any other F-number you discuss; both scale with it.
