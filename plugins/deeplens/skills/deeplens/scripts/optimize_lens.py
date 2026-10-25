@@ -30,6 +30,8 @@ KNOBS = (
     "distortion_max",
 )
 
+CPU_SMOKE_ITERATIONS = 20
+
 parser = argparse.ArgumentParser()
 parser.add_argument("lens")
 parser.add_argument("out")
@@ -64,6 +66,13 @@ for item in args.constraint:
     overrides[name] = float(value)
 if args.device.startswith("cuda") and not torch.cuda.is_available():
     raise SystemExit("No CUDA GPU found: run lens optimization on a GPU machine.")
+# A CPU run only checks that the setup works; it cannot improve a design in the
+# time it has, so longer runs are refused rather than left to grind.
+if args.device == "cpu" and args.iterations > CPU_SMOKE_ITERATIONS:
+    parser.error(
+        f"--device cpu is a smoke test of at most {CPU_SMOKE_ITERATIONS} iterations; "
+        "deliver the start and this command for a GPU instead."
+    )
 
 set_seed(0)
 lens = GeoLens(filename=args.lens, device=args.device, ray_aiming=args.ray_aiming)
@@ -103,6 +112,14 @@ print(
             "full_fov_deg": math.degrees(2 * float(lens.rfov)),
             "constraints": constraints,
             "widened_constraints": widened,
+            **(
+                {
+                    "note": "CPU smoke test: this checks the setup and does not "
+                    "optimize the design. Report the start and the GPU command."
+                }
+                if args.device == "cpu"
+                else {}
+            ),
         },
         indent=2,
     )

@@ -20,7 +20,10 @@ imaging systems, curved mirrors (only flat fold mirrors exist), tilted,
 decentered, off-axis, or freeform systems,
 illumination or non-imaging design (sources, detectors, irradiance), Gaussian
 beams, interferometers, spectrometer gratings, wavefront PV or Zernike
-reports, Seidel coefficients, tolerancing, or patent search. If the request
+reports, Seidel coefficients, ray-fan or OPD plots, f-theta or other mapping
+targets (distortion is measured against f tan(theta) only), surfaces held
+fixed during optimization (`optimize` moves every surface), tolerancing, or
+patent search. If the request
 needs one of these, say so in your first lines, do the part DeepLens can do
 (for example the centered refractive part, or the properties of the open
 lens), and stop. Every number you report must come from DeepLens: do not
@@ -32,6 +35,7 @@ types inferred from spots and MTF are fine if you say they are inferred.
 | --- | --- |
 | Quick look: properties, layout, spot, PSF, MTF, distortion and lateral colour of an existing file | MCP tools `inspect_lens`, `plot_layout`, `analyze_spots`, `compute_psf`, `compute_mtf`, `compute_mtf_fields`, `compute_distortion`, if connected |
 | Design a lens to a spec (targets and limits) | The design loop, section 5 |
+| Start from a prescription you write or transcribe (infrared, immersion, windows, prisms, a paper's lens) | Python, recipe E |
 | One optimization run: refine a lens, or one round of the loop | Python, recipe A, on a GPU |
 | Analysis report: spot diagrams, spot size by region, MTF, PSF | Python, recipe B |
 | Convert `.zmx`/`.seq` to DeepLens JSON, or back | Python, recipe C (or `inspect_lens`, which saves native JSON) |
@@ -109,8 +113,13 @@ run), do not run longer optimizations on CPU. For a design request, deliver:
 the spec as you understood it, a starting point (from the closest example
 lens, recipe A, or `create_lens`), recipe D's check of it, and the exact
 recipe A command to run on a GPU. Then stop. State assumptions instead of
-asking. Use the recipes and `help()`; read the DeepLens source only when a
-recipe fails, and do not write your own tracer, solver, or optimizer. If
+asking. Get the start in one or two commands: `start_from_example.py`, or a
+prescription you write by hand (recipe E: the JSON format, surface types,
+materials and an infrared example are there) prepared with
+`start_from_example.py --start`. This skill documents everything a start
+needs, so do not read the DeepLens source for a design brief, and do not
+write your own tracer, solver, or optimizer. `optimize_lens.py` refuses CPU
+runs longer than 20 iterations; a smoke test does not improve a design. If
 about 15 tool calls pass without a deliverable, deliver what you have and
 say what is missing.
 
@@ -149,6 +158,11 @@ say what is missing.
   `refocus(foc_dist=obj_depth)`; analysis and `optimize` then use that object
   distance. No loss term targets magnification or NA; measure magnification
   from traced image heights and report it.
+- A medium other than air before the image (immersion): set the last
+  surface's `mat2` to it (for example `h2o`), so the sensor sits in it.
+  `foclen` is then the image-side focal length n' times the EFL, and `fnum`
+  is `foclen` over the entrance pupil diameter, so the image-side NA is about
+  n' / (2 `fnum`).
 - File type is chosen by extension: `GeoLens(filename="x.json" | "x.zmx" | "x.seq")`;
   add `ray_aiming=True` for a wide-angle lens with a small stop (else its FoV shrinks);
   the MCP tools, recipe A, and recipe D take `ray_aiming` / `--ray-aiming`.
@@ -175,9 +189,12 @@ ranking; `--pick NAME` takes another example:
 
 Run: `python "$SKILL_DIR/scripts/start_from_example.py" --foclen 9 --fov 40 --fnum 4 --out results/start`.
 
-When no example is close (misfit above about 1, or a lens type none of them
-is), create a starting point with flat surfaces and random glasses instead
-(its focal length starts far from the target; optimization brings it in):
+For a system none of the examples is (infrared, immersion, a window or
+prism block, a relay, a prescription from a paper), write it by hand (recipe
+E) and prepare it with `--start FILE`. When no example is close (misfit above
+about 1) and you have no prescription, create a starting point with flat
+surfaces and random visible glasses instead (its focal length starts far
+from the target; optimization brings it in):
 
 ```python
 from deeplens.geolens_pkg import create_lens
@@ -256,6 +273,53 @@ It also works on any `iter<N>.json` checkpoint. Bound terms:
 `loss_envelope` a maximum exceeded, `loss_profile` a surface too curved or
 steep (`sag2diam_max`, `surf_angle_max`), `loss_cra` the chief-ray angle, and
 `loss_ray_bend` a ray bending too hard at one surface.
+
+### E. Write a prescription by hand
+
+A lens JSON lists surfaces in order from the object. Each has `type`, `r`
+(semi-diameter), `d_next` (axial distance to the next surface; the last
+surface's `d_next` is the distance to the sensor), and `mat2` (the medium
+after it). `Spheric` takes `roc` (radius of curvature, signed, 0 for flat) or
+`c` (curvature); `Aspheric` adds conic `k` and `ai` = [a4, a6, ...] with
+`"use_ai2": false`; `Plane` is a flat surface (windows, filters, cover glass,
+a prism unfolded as a glass block); `Aperture` is the stop (no `mat2`).
+Materials are catalog names (`known_material_names()` in
+`deeplens.material.materials` lists them; for example `n-bk7`, `h-k9l`,
+`silicon`, `germanium`, `znse`, `caf2`, `sapphire`, `h2o`) or a model glass
+`"n/V"` such as `"1.5168/64.17"`. Top level: `primary_wvln` and `wvln_rgb`
+in µm, `obj_depth` (negative mm), `r_sensor` (half-diagonal, mm) and
+`sensor_res`. Header fields such as `foclen` are optional notes. This
+mid-wave infrared example (sapphire window, stop, silicon and germanium
+lenses, one asphere) loads as f = 99.3 mm, F/3.97; its semi-diameters leave
+room to open the stop to about F/2.5. Give every surface an `r` large enough
+for the F-number and field you will ask for, since rays outside it are
+clipped:
+
+```json
+{
+  "info": "MWIR Si/Ge doublet behind a sapphire window, written by hand",
+  "primary_wvln": 4.0,
+  "wvln_rgb": [5.0, 4.0, 3.0],
+  "obj_depth": -1e8,
+  "r_sensor": 6.0,
+  "sensor_res": [640, 512],
+  "surfaces": [
+    {"type": "Plane", "r": 26.0, "d_next": 2.0, "mat2": "sapphire"},
+    {"type": "Plane", "r": 26.0, "d_next": 5.0, "mat2": "air"},
+    {"type": "Aperture", "r": 12.5, "d_next": 2.0},
+    {"type": "Spheric", "r": 24.0, "roc": 80.0, "d_next": 5.0, "mat2": "silicon"},
+    {"type": "Aspheric", "r": 24.0, "roc": 200.0, "k": 0.0, "ai": [0.0, 0.0],
+     "use_ai2": false, "d_next": 3.0, "mat2": "air"},
+    {"type": "Spheric", "r": 23.0, "roc": 300.0, "d_next": 3.0, "mat2": "germanium"},
+    {"type": "Spheric", "r": 23.0, "roc": 150.0, "d_next": 87.3, "mat2": "air"}
+  ]
+}
+```
+
+Save it, check it with `inspect_lens`, then prepare it for the targets (scale
+to f, set F#, wavelengths and sensor, refocus) and grade it:
+
+Run: `python "$SKILL_DIR/scripts/start_from_example.py" --start mwir.json --foclen 60 --fov 12 --fnum 2.5 --wvln-rgb 5.0 4.0 3.0 --primary-wvln 4.0 --out results/start`, then recipe D on `results/start/start.json`.
 
 ## 5. Design loop
 

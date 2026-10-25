@@ -4,8 +4,10 @@ Ranks the lenses in `../examples` by how well their field of view and
 F-number fit the targets, scales the best one (or `--pick`) to the target
 focal length, sets the target F-number and wavelengths, sizes the sensor for
 the target field, refocuses for the object distance, and writes `start.json`
-plus a JSON summary. Grade the start with `check_design.py`; refine it with
-`optimize_lens.py` on a GPU.
+plus a JSON summary. `--start FILE` prepares your own lens file (for
+example a hand-written prescription) the same way instead of an example.
+Grade the start with `check_design.py`; refine it with `optimize_lens.py` on
+a GPU.
 """
 
 import argparse
@@ -18,7 +20,7 @@ from pathlib import Path
 import torch
 
 from deeplens import GeoLens
-from deeplens.geometric_surface import Aperture, Aspheric, Spheric
+from deeplens.geometric_surface import Aperture, Aspheric, Plane, Spheric
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
 
@@ -30,6 +32,9 @@ parser.add_argument(
 parser.add_argument("--fnum", type=float, required=True, help="target F-number")
 parser.add_argument("--out", default="results/start", help="output directory")
 parser.add_argument("--pick", help="example file name to use instead of the best")
+parser.add_argument(
+    "--start", help="your own lens file to prepare instead of an example lens"
+)
 parser.add_argument("--list", action="store_true", help="only rank the examples")
 parser.add_argument(
     "--object-distance",
@@ -93,7 +98,7 @@ def misfit(spec):
 def scale(lens, s):
     """Scale every length by s; curvatures and aspheric terms follow."""
     for surf in lens.surfaces:
-        if not isinstance(surf, (Aperture, Aspheric, Spheric)):
+        if not isinstance(surf, (Aperture, Aspheric, Plane, Spheric)):
             raise SystemExit(f"Cannot scale a {type(surf).__name__} surface.")
         surf.d_next.mul_(s)
         surf.r = surf.r * s
@@ -114,27 +119,33 @@ def scale(lens, s):
 
 
 ranking = []
-for path in sorted(EXAMPLES.glob("*.json")):
-    example = load(path)
-    spec = describe(example)
-    row = {"example": path.name, "misfit": misfit(spec), **spec}
-    if problem := band_problem(example):
-        row["band_error"] = problem  # never picked automatically
-    ranking.append(row)
-ranking.sort(key=lambda row: ("band_error" in row, row["misfit"]))
-if args.list:
-    print(json.dumps(ranking, indent=2))
-    raise SystemExit
-
-pick = args.pick or ranking[0]["example"]
-chosen = next((row for row in ranking if row["example"] == pick), None)
-if chosen is None:
-    raise SystemExit(f"No example named {pick}; see --list.")
-if "band_error" in chosen:
-    raise SystemExit(
-        f"{pick} cannot work at the requested wavelengths: {chosen['band_error']}"
-    )
-lens = load(EXAMPLES / pick)
+if args.start:
+    path = Path(args.start)
+    pick = str(path)
+    if problem := band_problem(load(path)):
+        raise SystemExit(f"{pick} cannot work at the requested wavelengths: {problem}")
+else:
+    for path in sorted(EXAMPLES.glob("*.json")):
+        example = load(path)
+        spec = describe(example)
+        row = {"example": path.name, "misfit": misfit(spec), **spec}
+        if problem := band_problem(example):
+            row["band_error"] = problem  # never picked automatically
+        ranking.append(row)
+    ranking.sort(key=lambda row: ("band_error" in row, row["misfit"]))
+    if args.list:
+        print(json.dumps(ranking, indent=2))
+        raise SystemExit
+    pick = args.pick or ranking[0]["example"]
+    chosen = next((row for row in ranking if row["example"] == pick), None)
+    if chosen is None:
+        raise SystemExit(f"No example named {pick}; see --list.")
+    if "band_error" in chosen:
+        raise SystemExit(
+            f"{pick} cannot work at the requested wavelengths: {chosen['band_error']}"
+        )
+    path = EXAMPLES / pick
+lens = load(path)
 source = describe(lens)
 notes = []
 if args.primary_wvln or args.wvln_rgb:
@@ -180,7 +191,7 @@ infinite = math.isinf(args.object_distance)
 lens.obj_depth = -1e9 if infinite else -args.object_distance
 lens.refocus(foc_dist=float("inf") if infinite else -args.object_distance)
 lens.lens_info = (
-    f"Start scaled by {factor:.4g} from example {pick} "
+    f"Start scaled by {factor:.4g} from {'' if args.start else 'example '}{pick} "
     f"(f {source['foclen_mm']} mm, F/{source['fnum']}) by start_from_example.py"
 )
 

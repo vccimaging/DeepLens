@@ -111,3 +111,57 @@ def test_examples_invalid_in_the_band_are_not_picked(tmp_path):
             tmp_path / "forced", *targets, *band, "--pick", "cellphone80deg.json"
         )
     assert "cannot work at the requested wavelengths" in error.value.stderr
+
+
+def skill_prescription_example(tmp_path):
+    """Save recipe E's hand-written JSON from SKILL.md and return its path."""
+    text = (SCRIPTS.parent / "SKILL.md").read_text()
+    recipe = text[text.index("### E. Write a prescription by hand") :]
+    start = recipe.index("```json\n") + len("```json\n")
+    block = recipe[start : recipe.index("\n```", start)]
+    path = tmp_path / "mwir.json"
+    path.write_text(block)
+    return path
+
+
+def test_hand_written_prescription_in_the_skill_loads_as_stated(tmp_path):
+    """Recipe E's example loads at the focal length and F-number the text states."""
+    import torch
+
+    from deeplens import GeoLens
+
+    lens = GeoLens(str(skill_prescription_example(tmp_path)), dtype=torch.float64)
+    assert float(lens.foclen) == pytest.approx(99.3, abs=0.1)
+    assert float(lens.fnum) == pytest.approx(3.97, abs=0.01)
+    assert [w for w in lens.wvln_rgb] == [5.0, 4.0, 3.0]
+    # The last d_next puts the sensor near best focus for infinity.
+    best = float(lens.calc_sensor_plane(depth=float("inf")))
+    assert abs(float(lens.d_sensor) - best) < 0.1
+
+
+def test_start_from_a_hand_written_prescription(tmp_path):
+    """--start prepares the user's own lens (Plane surfaces included) for the targets."""
+    summary = start_from_example(
+        tmp_path / "start",
+        *("--start", str(skill_prescription_example(tmp_path))),
+        *("--foclen", "60", "--fov", "12", "--fnum", "2.5"),
+        *("--wvln-rgb", "5.0", "4.0", "3.0", "--primary-wvln", "4.0"),
+    )
+    assert summary["example"].endswith("mwir.json")
+    start = summary["start_lens"]
+    assert start["foclen_mm"] == pytest.approx(60.0, rel=1e-3)
+    assert start["fnum"] == pytest.approx(2.5, rel=0.01)
+    assert start["full_fov_deg"] == pytest.approx(12.0, rel=0.01)
+    assert start["materials"] == ["germanium", "sapphire", "silicon"]
+
+
+def test_cpu_optimization_is_capped_at_a_smoke_test(tmp_path):
+    """Long CPU runs are refused instead of grinding without improving a design."""
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / "optimize_lens.py"), LENS, str(tmp_path)]
+        + ["--device", "cpu", "--iterations", "200"],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "smoke test of at most 20 iterations" in result.stderr
