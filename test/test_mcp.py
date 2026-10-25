@@ -523,7 +523,8 @@ def test_distortion_and_lateral_colour(tmp_path):
         server.call_tool("compute_distortion", {"num_fields": 5})
     ).structured_content
     assert result["metadata"]["object_distance_mm"] == "infinity"
-    data, fields = result["data"], result["data"]["fields"]
+    data = result["data"]["as_saved"]
+    fields = data["fields"]
     # The field of view is traced at load, so seed it as the tool does.
     with torch.random.fork_rng():
         torch.manual_seed(0)
@@ -549,7 +550,7 @@ def test_distortion_and_lateral_colour(tmp_path):
     assert data["max_lateral_color_pixels"] == pytest.approx(
         abs(corner) / (lens.pixel_size * 1000)
     )
-    assert data["airy_radius_um"] == pytest.approx(2.013, abs=1e-3)
+    assert result["data"]["airy_radius_um"] == pytest.approx(2.013, abs=1e-3)
     assert data["max_abs_distortion_percent"] == pytest.approx(
         max(abs(f["distortion_percent"]) for f in fields)
     )
@@ -562,6 +563,25 @@ def test_distortion_and_lateral_colour(tmp_path):
     blue = data["lateral_color_range_um"]["486"]
     assert blue["min"]["value"] == min(f["lateral_color_um"]["486"] for f in fields)
     assert blue["min"]["object_angle_deg"] == fields[-1]["object_angle_deg"]
+
+    # The same call measures the lens refocused for infinity, by the criterion
+    # lens_state reports; the file stays as it was.
+    moved = result["data"]["refocused_for_infinity"]
+    offset = result["data"]["lens_state"]["sensor_offset_um"]
+    assert moved["sensor_shift_um"] == pytest.approx(-offset)
+    assert moved["sensor_position_mm"] == pytest.approx(
+        data["sensor_position_mm"] - offset / 1000
+    )
+    lens.refocus(foc_dist=float("inf"))
+    _, refocused = lens.calc_distortion_radial(num_points=5, num_rays=8192)
+    assert [f["distortion_percent"] for f in moved["fields"]] == pytest.approx(
+        (refocused * 100).tolist(), abs=0.05
+    )
+    # Moving the sensor 24 um toward the lens changes both quantities: the
+    # corner goes from about -6.5% to -7.0%, lateral colour from 6.6 to 7.0 um.
+    assert moved["distortion_range_percent"]["min"]["value"] < low["value"] - 0.3
+    assert moved["max_abs_lateral_color_um"] > data["max_abs_lateral_color_um"]
+    assert Path(tmp_path / "lens.json").read_bytes() == Path(source).read_bytes()
 
 
 def test_mtf_fields_reports_bounds_across_fields_and_wavelengths(tmp_path):

@@ -75,7 +75,9 @@ wavelength and field; keep the two states in separate tables and never present
 a copy's numbers as the saved lens's. Each MCP result's `lens_state` gives
 the file it measured and the sensor's offset from best focus (near 0 for a
 refocused copy). Distortion against f tan(theta) and lateral colour move with
-the sensor too, so measure each state you report. For a statement across
+the sensor too: `compute_distortion` reports both the file as saved
+(`as_saved`) and refocused for infinity (`refocused_for_infinity`), so quote
+the block that matches the state you describe. For a statement across
 fields, wavelengths or frequencies ("every field is under X", "peaks at 0.5
 field"), quote `compute_mtf_fields` or `analyze_spots` `bounds`, or the
 `compute_distortion` ranges, which give the extremes and where they occur,

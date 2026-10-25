@@ -210,7 +210,7 @@ Restart or reconnect your agent after registration, and check `/mcp` in Codex CL
 | `analyze_spots` | Polychromatic spot radii and ray throughput per field, with their minimum and maximum over fields |
 | `compute_psf` | Geometric PSF at a normalized `field_xy` position, with the Airy radius |
 | `compute_mtf_fields` | MTF at several relative fields and every RGB wavelength in one call, with the minimum and maximum over fields, wavelengths and orientations at each frequency (geometric and with diffraction) and where each occurs |
-| `compute_distortion` | Chief-ray distortion and lateral colour (each RGB wavelength's image height minus the primary's) per field, axis to corner, for an object at infinity, with their ranges over fields and the worst values in µm, pixels and against the Airy radius |
+| `compute_distortion` | Chief-ray distortion and lateral colour (each RGB wavelength's image height minus the primary's) per field, axis to corner, for an object at infinity, for the file as saved and refocused for infinity, with their ranges over fields and the worst values in µm, pixels and against the Airy radius |
 | `compute_mtf` | Tangential and sagittal MTF curves at a relative field (fraction of the half-diagonal FoV, 1 = corner) or a field angle, their values at chosen frequencies (default sensor Nyquist/4, /2, /1), the diffraction-limited MTF there and its product with the geometric MTF (the estimate to check specs against), and the field's angle |
 | `generate_camera_rays` | Camera-local rays, validity, pixel mapping, and geometric weights for an external renderer |
 

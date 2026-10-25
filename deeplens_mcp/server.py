@@ -328,13 +328,16 @@ def create_server(
             "aberration or defocus; a tangential vs sagittal split at relative field "
             "0.7 and 1.0 means astigmatism or field curvature), and "
             "compute_distortion gives distortion and lateral colour, which recentered "
-            "PSFs cannot show and spot radii do not separate. Say the type is "
+            "PSFs cannot show and spot radii do not separate, for the file as saved "
+            "and refocused for infinity in one call. Say the type is "
             "inferred. Every result's data.lens_state, repeated at the start of its "
             "summary, gives the file measured and its sensor offset from best "
             "focus (near 0 for a refocused copy): label every number with that "
             "lens state and its wavelength and field, never present a copy's "
             "numbers as the saved lens's, and measure each state you report "
-            "(distortion and lateral colour change when the sensor moves). For any "
+            "(distortion and lateral colour change when the sensor moves: quote "
+            "compute_distortion's as_saved or refocused_for_infinity block to "
+            "match). For any "
             "statement across fields, wavelengths or frequencies ('every field is "
             "under X', 'peaks at 0.5 field'), quote compute_mtf_fields bounds, "
             "analyze_spots bounds or compute_distortion ranges, which give the "
@@ -693,12 +696,6 @@ def create_server(
                     # Both come from chief rays of collimated bundles, so they
                     # describe an object at infinity whatever the file says.
                     num_fields, num_rays = settings["num_fields"], settings["num_rays"]
-                    angles, distortion = lens.calc_distortion_radial(
-                        num_points=num_fields, num_rays=num_rays
-                    )
-                    _, lateral = lens.calc_lateral_color(
-                        num_points=num_fields, num_rays=num_rays, seed=seed
-                    )
                     metadata["object_distance_mm"] = "infinity"
                     metadata["field_convention"] = (
                         "Meridional angles from zero to the real half-diagonal FoV; "
@@ -708,123 +705,182 @@ def create_server(
                     wavelengths = [w * 1000 for w in lens.wvln_rgb]
                     short = int(np.argmin(wavelengths))
                     long = int(np.argmax(wavelengths))
-                    lateral_um = lateral * 1000
-                    fields = []
-                    for i, angle in enumerate(angles.tolist()):
-                        valid = bool(np.isfinite(lateral_um[:, i]).all())
-                        if not valid:
-                            warnings.append(
-                                f"{angle:.4g} deg: a chief ray is clipped; its "
-                                "distortion and lateral colour are unavailable."
-                            )
-                        fields.append(
-                            {
-                                # Samples are evenly spaced from the axis to the corner.
-                                "relative_field": i / (num_fields - 1),
-                                "object_angle_deg": angle,
-                                "valid": valid,
-                                "distortion_percent": float(distortion[i]) * 100
-                                if valid
-                                else None,
-                                "lateral_color_um": {
-                                    f"{w:g}": float(lateral_um[j, i]) if valid else None
-                                    for j, w in enumerate(wavelengths)
-                                },
-                                "lateral_color_short_minus_long_um": float(
-                                    lateral_um[short, i] - lateral_um[long, i]
-                                )
-                                if valid
-                                else None,
-                            }
+
+                    def measure_distortion(target, state):
+                        """Distortion and lateral colour per field for one sensor position."""
+                        angles, distortion = target.calc_distortion_radial(
+                            num_points=num_fields, num_rays=num_rays
                         )
-                    measured = [field for field in fields if field["valid"]]
-                    if not measured:
-                        raise ToolError("No chief ray reached the sensor at any field.")
-                    worst_distortion = max(
-                        measured, key=lambda field: abs(field["distortion_percent"])
+                        _, lateral = target.calc_lateral_color(
+                            num_points=num_fields, num_rays=num_rays, seed=seed
+                        )
+                        lateral_um = lateral * 1000
+                        fields = []
+                        for i, angle in enumerate(angles.tolist()):
+                            valid = bool(np.isfinite(lateral_um[:, i]).all())
+                            if not valid:
+                                warnings.append(
+                                    f"{state}, {angle:.4g} deg: a chief ray is "
+                                    "clipped; its distortion and lateral colour are "
+                                    "unavailable."
+                                )
+                            fields.append(
+                                {
+                                    # Samples are evenly spaced from axis to corner.
+                                    "relative_field": i / (num_fields - 1),
+                                    "object_angle_deg": angle,
+                                    "valid": valid,
+                                    "distortion_percent": float(distortion[i]) * 100
+                                    if valid
+                                    else None,
+                                    "lateral_color_um": {
+                                        f"{w:g}": float(lateral_um[j, i])
+                                        if valid
+                                        else None
+                                        for j, w in enumerate(wavelengths)
+                                    },
+                                    "lateral_color_short_minus_long_um": float(
+                                        lateral_um[short, i] - lateral_um[long, i]
+                                    )
+                                    if valid
+                                    else None,
+                                }
+                            )
+                        measured = [field for field in fields if field["valid"]]
+                        if not measured:
+                            raise ToolError(
+                                "No chief ray reached the sensor at any field."
+                            )
+
+                        # Ranges over every measured field, so statements across
+                        # fields can quote them instead of scanning the rows.
+                        def extremes(value):
+                            return {
+                                name: {
+                                    "value": value(chosen),
+                                    "object_angle_deg": chosen["object_angle_deg"],
+                                    "relative_field": chosen["relative_field"],
+                                }
+                                for name, chosen in (
+                                    ("min", min(measured, key=value)),
+                                    ("max", max(measured, key=value)),
+                                )
+                            }
+
+                        worst_distortion = max(
+                            measured, key=lambda field: abs(field["distortion_percent"])
+                        )
+                        worst_color = max(
+                            measured,
+                            key=lambda field: abs(
+                                field["lateral_color_short_minus_long_um"]
+                            ),
+                        )
+                        color_um = worst_color["lateral_color_short_minus_long_um"]
+                        block = {
+                            "sensor_position_mm": float(target.d_sensor),
+                            "distortion_range_percent": extremes(
+                                lambda field: field["distortion_percent"]
+                            ),
+                            "lateral_color_range_um": {
+                                f"{w:g}": extremes(
+                                    lambda field, key=f"{w:g}": field[
+                                        "lateral_color_um"
+                                    ][key]
+                                )
+                                for w in wavelengths
+                            },
+                            "max_abs_distortion_percent": abs(
+                                worst_distortion["distortion_percent"]
+                            ),
+                            "max_distortion_at_angle_deg": worst_distortion[
+                                "object_angle_deg"
+                            ],
+                            "max_abs_lateral_color_um": abs(color_um),
+                            "max_lateral_color_at_angle_deg": worst_color[
+                                "object_angle_deg"
+                            ],
+                            "max_lateral_color_pixels": abs(color_um)
+                            / (target.pixel_size * 1000),
+                            "fields": fields,
+                        }
+                        return block, angles, lateral_um
+
+                    saved, angles, saved_lateral = measure_distortion(lens, "as saved")
+                    # Distortion and lateral colour move with the sensor, so also
+                    # measure an in-memory copy refocused for infinity, by the
+                    # seeded criterion lens_state uses; the file is unchanged.
+                    refocused = lens.clone()
+                    devices = (
+                        [torch_device.index or 0] if torch_device.type == "cuda" else []
                     )
-                    worst_color = max(
-                        measured,
-                        key=lambda field: abs(
-                            field["lateral_color_short_minus_long_um"]
-                        ),
+                    with torch.random.fork_rng(devices=devices):
+                        torch.manual_seed(seed)
+                        refocused.refocus(foc_dist=float("inf"))
+                    moved, _, moved_lateral = measure_distortion(
+                        refocused, "refocused for infinity"
                     )
+                    moved["sensor_shift_um"] = (
+                        float(refocused.d_sensor) - float(lens.d_sensor)
+                    ) * 1000
                     limit = diffraction_limit(
                         lens.primary_wvln * 1000, float(lens.fnum)
                     )
-                    color_um = worst_color["lateral_color_short_minus_long_um"]
-
-                    # Ranges over every measured field, so statements across
-                    # fields can quote them instead of scanning the rows.
-                    def extremes(value):
-                        return {
-                            name: {
-                                "value": value(chosen),
-                                "object_angle_deg": chosen["object_angle_deg"],
-                                "relative_field": chosen["relative_field"],
-                            }
-                            for name, chosen in (
-                                ("min", min(measured, key=value)),
-                                ("max", max(measured, key=value)),
-                            )
-                        }
-
                     data = {
-                        "distortion_range_percent": extremes(
-                            lambda field: field["distortion_percent"]
-                        ),
-                        "lateral_color_range_um": {
-                            f"{w:g}": extremes(
-                                lambda field, key=f"{w:g}": field["lateral_color_um"][
-                                    key
-                                ]
-                            )
-                            for w in wavelengths
-                        },
-                        "fields": fields,
-                        "max_abs_distortion_percent": abs(
-                            worst_distortion["distortion_percent"]
-                        ),
-                        "max_distortion_at_angle_deg": worst_distortion[
-                            "object_angle_deg"
-                        ],
-                        "max_abs_lateral_color_um": abs(color_um),
-                        "max_lateral_color_at_angle_deg": worst_color[
-                            "object_angle_deg"
-                        ],
-                        "max_lateral_color_pixels": abs(color_um)
-                        / (lens.pixel_size * 1000),
+                        "as_saved": saved,
+                        "refocused_for_infinity": moved,
                         "airy_radius_um": limit["airy_radius_um"],
                         "short_minus_long_nm": [wavelengths[short], wavelengths[long]],
                     }
                     fig, (left, right) = plt.subplots(
                         1, 2, figsize=(9, 4), layout="constrained"
                     )
-                    left.plot([field["distortion_percent"] for field in fields], angles)
+                    for block, style, label in (
+                        (saved, "-", "as saved"),
+                        (moved, "--", "refocused"),
+                    ):
+                        left.plot(
+                            [field["distortion_percent"] for field in block["fields"]],
+                            angles,
+                            linestyle=style,
+                            color="tab:gray",
+                            label=label,
+                        )
                     left.axvline(0, color="gray", linewidth=0.8)
                     left.set(
                         xlabel="Distortion (%)",
                         ylabel="Field angle (deg)",
                         title="Distortion vs f tan(theta)",
                     )
-                    for j, w in enumerate(wavelengths):
-                        color = {short: "tab:blue", long: "tab:red"}.get(j, "tab:green")
-                        right.plot(
-                            angles, lateral_um[j], color=color, label=f"{w:g} nm"
-                        )
+                    left.legend()
+                    for lateral_um, style, suffix in (
+                        (saved_lateral, "-", ""),
+                        (moved_lateral, "--", ", refocused"),
+                    ):
+                        for j, w in enumerate(wavelengths):
+                            color = {short: "tab:blue", long: "tab:red"}.get(
+                                j, "tab:green"
+                            )
+                            right.plot(
+                                angles,
+                                lateral_um[j],
+                                color=color,
+                                linestyle=style,
+                                label=f"{w:g} nm{suffix}",
+                            )
                     for sign in (1, -1):
                         right.axhline(
                             sign * limit["airy_radius_um"],
                             color="gray",
-                            linestyle="--",
+                            linestyle=":",
                             linewidth=0.8,
                         )
                     right.set(
                         xlabel="Field angle (deg)",
                         ylabel="Chief-ray height minus primary (um)",
-                        title="Lateral colour (dashed: Airy radius)",
+                        title="Lateral colour (dotted: Airy radius)",
                     )
-                    right.legend()
+                    right.legend(fontsize="small")
                     preview = run_dir / "compute_distortion.png"
                     fig.savefig(preview, dpi=110)
                     plt.close(fig)
@@ -835,8 +891,11 @@ def create_server(
                         "read large negative values by design) and lateral colour "
                         "(each wavelength's chief-ray image height minus the "
                         "primary's; positive = farther from the axis), from the axis "
-                        "to the sensor corner for an object at infinity. "
-                        "distortion_range_percent and lateral_color_range_um give "
+                        "to the sensor corner for an object at infinity, for two "
+                        "lens states: as_saved (the file's sensor) and "
+                        "refocused_for_infinity (the sensor moved by sensor_shift_um "
+                        "to best focus; the file is unchanged). Quote each state's "
+                        "numbers for that state. Each state's *_range_* fields give "
                         "the minimum and maximum over all fields and where they "
                         "occur."
                     )
@@ -1332,7 +1391,7 @@ def create_server(
         seed: Seed = 0,
         ray_aiming: RayAiming = False,
     ) -> ToolResult:
-        """Compute chief-ray distortion and lateral colour (lateral color, transverse chromatic aberration) per field from axis to the sensor corner, for an object at infinity."""
+        """Compute chief-ray distortion and lateral colour (lateral color, transverse chromatic aberration) per field from axis to the sensor corner, for an object at infinity, for the file as saved and refocused for infinity."""
         return run(
             "compute_distortion",
             lens_path,
