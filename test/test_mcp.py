@@ -73,8 +73,10 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         "analyze_spots",
                         "compute_psf",
                         "compute_mtf",
+                        "compute_distortion",
                         "generate_camera_rays",
                     }
+                    assert "compute_distortion" in initialization.instructions
                     psf_schema = tools["compute_psf"].input_schema
                     assert "lens_path" not in psf_schema.get("required", [])
                     assert psf_schema["properties"]["lens_path"]["anyOf"]
@@ -91,6 +93,12 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         },
                         "compute_psf": {**settings, "field_xy": [0.0, -0.3]},
                         "compute_mtf": {**settings, "relative_field": 0.3},
+                        "compute_distortion": {
+                            "lens_path": "lens.json",
+                            "num_fields": 3,
+                            "num_rays": 1024,
+                            "seed": 23,
+                        },
                     }
                     for name, arguments in requests.items():
                         result = await client.call_tool(name, arguments)
@@ -99,7 +107,12 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         assert payload is not None
                         json.dumps(payload, allow_nan=False)
                         assert payload["metadata"]["precision"] == "float64"
-                        if name in {"compute_psf", "compute_mtf", "analyze_spots"}:
+                        if name in {
+                            "compute_psf",
+                            "compute_mtf",
+                            "analyze_spots",
+                            "compute_distortion",
+                        }:
                             assert payload["metadata"]["field_convention"]
                         text = next(
                             item.text for item in result.content if item.type == "text"
@@ -432,6 +445,47 @@ def test_field_angles_and_ray_aiming(tmp_path):
         for aim in (False, True)
     }
     assert fov[True] == pytest.approx(90.0, abs=0.5) and fov[False] < 80.0
+
+
+def test_distortion_and_lateral_colour(tmp_path):
+    """compute_distortion reports the library's chief-ray distortion and lateral colour."""
+    source = "datasets/lenses/cellphone/cellphone68deg.json"
+    (tmp_path / "lens.json").write_bytes(Path(source).read_bytes())
+    server = create_server(tmp_path)
+    result = asyncio.run(
+        server.call_tool("compute_distortion", {"num_fields": 5})
+    ).structured_content
+    assert result["metadata"]["object_distance_mm"] == "infinity"
+    data, fields = result["data"], result["data"]["fields"]
+    # The field of view is traced at load, so seed it as the tool does.
+    with torch.random.fork_rng():
+        torch.manual_seed(0)
+        np.random.seed(0)
+        lens = GeoLens(source, dtype=torch.float64)
+    angles, lateral = lens.calc_lateral_color(num_points=5)
+    assert [f["object_angle_deg"] for f in fields] == pytest.approx(angles.tolist())
+    assert fields[-1]["relative_field"] == pytest.approx(1.0)
+    _, distortion = lens.calc_distortion_radial(num_points=5, num_rays=8192)
+    for field, shift, value in zip(fields, lateral.T * 1000, distortion * 100):
+        assert field["valid"]
+        assert list(field["lateral_color_um"].values()) == pytest.approx(
+            shift.tolist(), abs=1e-6
+        )
+        # 486 minus 656 nm, from the same shared pupil samples.
+        assert field["lateral_color_short_minus_long_um"] == pytest.approx(
+            shift[2] - shift[0], abs=1e-6
+        )
+        assert field["distortion_percent"] == pytest.approx(value, abs=0.05)
+    corner = fields[-1]["lateral_color_short_minus_long_um"]
+    assert corner < -5  # about -6.6 um: blue images nearer the axis than red
+    assert data["max_abs_lateral_color_um"] == pytest.approx(abs(corner))
+    assert data["max_lateral_color_pixels"] == pytest.approx(
+        abs(corner) / (lens.pixel_size * 1000)
+    )
+    assert data["airy_radius_um"] == pytest.approx(2.013, abs=1e-3)
+    assert data["max_abs_distortion_percent"] == pytest.approx(
+        max(abs(f["distortion_percent"]) for f in fields)
+    )
 
 
 def test_numbers_sent_as_text_and_element_counts(tmp_path):

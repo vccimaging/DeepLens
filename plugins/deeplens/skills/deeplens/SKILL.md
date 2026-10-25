@@ -30,7 +30,7 @@ types inferred from spots and MTF are fine if you say they are inferred.
 
 | Task | Use |
 | --- | --- |
-| Quick look: properties, layout, spot, PSF, MTF of an existing file | MCP tools `inspect_lens`, `plot_layout`, `analyze_spots`, `compute_psf`, `compute_mtf`, if connected |
+| Quick look: properties, layout, spot, PSF, MTF, distortion and lateral colour of an existing file | MCP tools `inspect_lens`, `plot_layout`, `analyze_spots`, `compute_psf`, `compute_mtf`, `compute_distortion`, if connected |
 | Design a lens to a spec (targets and limits) | The design loop, section 5 |
 | One optimization run: refine a lens, or one round of the loop | Python, recipe A, on a GPU |
 | Analysis report: spot diagrams, spot size by region, MTF, PSF | Python, recipe B |
@@ -64,9 +64,11 @@ copy after `lens.refocus(foc_dist=...)` and measure both. On axis,
 compute MTF at each of the three RGB wavelengths: if one is much sharper, the
 blur is mainly axial colour, not spherical aberration or defocus, which soften
 all wavelengths alike. At 0.7 and 1.0 relative field, compare tangential and
-sagittal MTF: a split means astigmatism or field curvature. MCP PSFs are
-recentered, so they cannot show lateral colour. Say the type is inferred from
-these measurements. Count elements with `inspect_lens` (`element_count`), not
+sagittal MTF: a split means astigmatism or field curvature. Measure
+distortion and lateral colour with MCP `compute_distortion` (or
+`lens.calc_distortion_radial()` and `lens.calc_lateral_color()`): recentered
+PSFs cannot show lateral colour, and spot radii mix it into the blur. Say the
+type is inferred from these measurements. Count elements with `inspect_lens` (`element_count`), not
 from the layout image, and recompute the diffraction cutoff and Airy radius
 for any other F-number you discuss; both scale with it.
 
@@ -355,6 +357,7 @@ surface `"use_ai2": false`, or its first `ai` value is read as the
 | `lens.psf(points=[x, y, depth], wvln=0.587, ks=64)` | PSF array summing to 1; `model="coherent"` for wave optics |
 | `lens.rms_map(num_grid, depth, wvln)` | Single-wavelength RMS map [mm] and centroids |
 | `lens.calc_distortion_radial()` | Radial distortion values |
+| `lens.calc_lateral_color()` | Chief-ray height at each RGB wavelength minus the primary's [mm], per field |
 | `lens.refocus(foc_dist=-1000.0)` | Moves the sensor to focus at that depth |
 | `lens.set_fnum(2.0)` | Resizes the stop to reach the F-number |
 | `lens.write_lens_json / write_lens_zmx / write_lens_seq(path)` | Save |

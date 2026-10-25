@@ -54,6 +54,10 @@ Functions:
         distortion_center: Normalized chief-ray image positions for arbitrary
             object points (used for warp/unwarp).
 
+    Lateral Colour:
+        calc_lateral_color: Chief-ray image height at each wavelength minus
+            the primary wavelength's, at evenly-spaced field angles.
+
     MTF (Modulation Transfer Function):
         relative_field_to_sensor_y: Normalized sensor y of the PSF point for a
             relative field (fraction of the half-diagonal FoV; 1 = corner).
@@ -1132,6 +1136,83 @@ class GeoLensEval:
                 save_name = f"./distortion_{depth_str}.png"
             plt.savefig(save_name, bbox_inches="tight", format="png", dpi=300)
         plt.close(fig)
+
+    # ================================================================
+    # Lateral colour
+    # ================================================================
+    @torch.no_grad()
+    def calc_lateral_color(
+        self,
+        num_points=GEO_GRID,
+        wvln=None,
+        plane="meridional",
+        num_rays=SPP_PSF,
+        seed=0,
+    ):
+        """Compute chief-ray lateral colour at evenly-spaced field angles.
+
+        Lateral colour (transverse chromatic aberration) at a field angle is
+        the chief-ray image height at each wavelength minus the chief-ray
+        image height at ``self.primary_wvln``, for an object at infinity, as in
+        Zemax's lateral color plot. A positive value means that wavelength
+        images farther from the axis. The difference between the shortest
+        and longest wavelengths' rows is the usual short-minus-long value.
+
+        Field angles match ``calc_distortion_radial``: ``num_points`` samples
+        from 0 to ``self.rfov``. Spot centroids and recentered PSFs cannot
+        show this shift, because each wavelength is referenced to its own
+        centre.
+
+        Every wavelength traces the same pupil samples, drawn from ``seed``
+        without changing the caller's random state, so the selected
+        near-chief rays share a pupil position and their sampling residuals
+        cancel in the difference (scatter under 0.1 µm at 8192 rays on
+        ``cellphone68deg``, where independent samples scatter about twice as
+        much).
+
+        Args:
+            num_points (int): Number of evenly-spaced field-angle samples from
+                on-axis (0°) to full-field (``self.rfov``).
+                Defaults to ``GEO_GRID``.
+            wvln (list[float] | None): Wavelengths in µm. When ``None``
+                (default), uses ``self.wvln_rgb``.
+            plane (str): ``'meridional'`` (y-axis) or ``'sagittal'`` (x-axis).
+                Defaults to ``'meridional'``.
+            num_rays (int): Pupil samples per field angle for chief-ray
+                selection. Defaults to ``SPP_PSF``.
+            seed (int): Seed for the shared pupil samples. Defaults to 0.
+
+        Returns:
+            rfov_samples (np.ndarray): Field angles in degrees, shape
+                ``[num_points]``.
+            lateral (np.ndarray): Chief-ray height at each wavelength minus
+                that at the primary wavelength, in mm, shape
+                ``[len(wvln), num_points]``. NaN where a chief ray is clipped.
+        """
+        wvln = self.wvln_rgb if wvln is None else list(wvln)
+        if plane == "sagittal":
+            axis = 0
+        elif plane == "meridional":
+            axis = 1
+        else:
+            raise ValueError(f"Invalid plane: {plane}")
+        rfov_samples = torch.linspace(0, float(self.rfov) * 180 / math.pi, num_points)
+
+        devices = (
+            list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+        )
+        heights = []
+        with torch.random.fork_rng(devices=devices):
+            for wv in [self.primary_wvln, *wvln]:
+                torch.manual_seed(seed)
+                chief_ray = self.calc_chief_ray(
+                    fov=rfov_samples, plane=plane, wvln=wv, num_rays=num_rays
+                )
+                height = chief_ray.o[..., 0, axis].abs().cpu().numpy()
+                valid = chief_ray.is_valid[..., 0].cpu().numpy() > 0
+                heights.append(np.where(valid, height, np.nan))
+        lateral = np.stack(heights[1:]) - heights[0]
+        return rfov_samples.numpy(), lateral
 
     # ================================================================
     # MTF

@@ -86,8 +86,9 @@ RayAiming = Annotated[
     Field(
         strict=True,
         description="Aim collimated bundles at the real stop: fixes the field of view "
-        "of wide-angle lenses with a small stop, and applies to analyze_spots at "
-        "infinity (object_distance_mm=1e9). PSF/MTF point sources are not aimed.",
+        "of wide-angle lenses with a small stop, and applies to compute_distortion and "
+        "to analyze_spots at infinity (object_distance_mm=1e9). PSF/MTF point "
+        "sources are not aimed.",
     ),
 ]
 FieldAngle = Annotated[
@@ -291,8 +292,10 @@ def create_server(
             "Measure before naming dominant aberrations: compute_mtf on axis at each "
             "RGB wavelength (one much sharper means axial colour, not spherical "
             "aberration or defocus) and tangential vs sagittal MTF at relative field "
-            "0.7 and 1.0 (a split means astigmatism or field curvature); PSFs are "
-            "recentered and cannot show lateral colour. Say the type is inferred. "
+            "0.7 and 1.0 (a split means astigmatism or field curvature), and "
+            "compute_distortion for distortion and lateral colour, which recentered "
+            "PSFs cannot show and spot radii do not separate. Say the type is "
+            "inferred. "
             "Count elements with inspect_lens, not the layout image, and recompute "
             "diffraction cutoff and Airy radius for any other F-number. "
             "MTF relative_field is a fraction of the half-diagonal field of view: 1 "
@@ -587,6 +590,127 @@ def create_server(
                         "compute_psf's field_xy are normalized sensor coordinates."
                     )
                     summary = "Polychromatic spot radii relative to the combined RGB centroid."
+                elif operation == "compute_distortion":
+                    # Both come from chief rays of collimated bundles, so they
+                    # describe an object at infinity whatever the file says.
+                    num_fields, num_rays = settings["num_fields"], settings["num_rays"]
+                    angles, distortion = lens.calc_distortion_radial(
+                        num_points=num_fields, num_rays=num_rays
+                    )
+                    _, lateral = lens.calc_lateral_color(
+                        num_points=num_fields, num_rays=num_rays, seed=seed
+                    )
+                    metadata["object_distance_mm"] = "infinity"
+                    metadata["field_convention"] = (
+                        "Meridional angles from zero to the real half-diagonal FoV; "
+                        "relative_field is the fraction of it, as in compute_mtf "
+                        "(1 = sensor corner)."
+                    )
+                    wavelengths = [w * 1000 for w in lens.wvln_rgb]
+                    short = int(np.argmin(wavelengths))
+                    long = int(np.argmax(wavelengths))
+                    rfov_deg = math.degrees(float(lens.rfov))
+                    lateral_um = lateral * 1000
+                    fields = []
+                    for i, angle in enumerate(angles.tolist()):
+                        valid = bool(np.isfinite(lateral_um[:, i]).all())
+                        if not valid:
+                            warnings.append(
+                                f"{angle:.4g} deg: a chief ray is clipped; its "
+                                "distortion and lateral colour are unavailable."
+                            )
+                        fields.append(
+                            {
+                                "relative_field": angle / rfov_deg,
+                                "object_angle_deg": angle,
+                                "valid": valid,
+                                "distortion_percent": float(distortion[i]) * 100
+                                if valid
+                                else None,
+                                "lateral_color_um": {
+                                    f"{w:g}": float(lateral_um[j, i]) if valid else None
+                                    for j, w in enumerate(wavelengths)
+                                },
+                                "lateral_color_short_minus_long_um": float(
+                                    lateral_um[short, i] - lateral_um[long, i]
+                                )
+                                if valid
+                                else None,
+                            }
+                        )
+                    measured = [field for field in fields if field["valid"]]
+                    if not measured:
+                        raise ToolError("No chief ray reached the sensor at any field.")
+                    worst_distortion = max(
+                        measured, key=lambda field: abs(field["distortion_percent"])
+                    )
+                    worst_color = max(
+                        measured,
+                        key=lambda field: abs(
+                            field["lateral_color_short_minus_long_um"]
+                        ),
+                    )
+                    limit = diffraction_limit(
+                        lens.primary_wvln * 1000, float(lens.fnum)
+                    )
+                    color_um = worst_color["lateral_color_short_minus_long_um"]
+                    data = {
+                        "fields": fields,
+                        "max_abs_distortion_percent": abs(
+                            worst_distortion["distortion_percent"]
+                        ),
+                        "max_distortion_at_angle_deg": worst_distortion[
+                            "object_angle_deg"
+                        ],
+                        "max_abs_lateral_color_um": abs(color_um),
+                        "max_lateral_color_at_angle_deg": worst_color[
+                            "object_angle_deg"
+                        ],
+                        "max_lateral_color_pixels": abs(color_um)
+                        / (lens.pixel_size * 1000),
+                        "airy_radius_um": limit["airy_radius_um"],
+                        "short_minus_long_nm": [wavelengths[short], wavelengths[long]],
+                    }
+                    fig, (left, right) = plt.subplots(
+                        1, 2, figsize=(9, 4), layout="constrained"
+                    )
+                    left.plot([field["distortion_percent"] for field in fields], angles)
+                    left.axvline(0, color="gray", linewidth=0.8)
+                    left.set(
+                        xlabel="Distortion (%)",
+                        ylabel="Field angle (deg)",
+                        title="Distortion vs f tan(theta)",
+                    )
+                    for j, w in enumerate(wavelengths):
+                        color = {short: "tab:blue", long: "tab:red"}.get(j, "tab:green")
+                        right.plot(
+                            angles, lateral_um[j], color=color, label=f"{w:g} nm"
+                        )
+                    for sign in (1, -1):
+                        right.axhline(
+                            sign * limit["airy_radius_um"],
+                            color="gray",
+                            linestyle="--",
+                            linewidth=0.8,
+                        )
+                    right.set(
+                        xlabel="Field angle (deg)",
+                        ylabel="Chief-ray height minus primary (um)",
+                        title="Lateral colour (dashed: Airy radius)",
+                    )
+                    right.legend()
+                    preview = run_dir / "compute_distortion.png"
+                    fig.savefig(preview, dpi=110)
+                    plt.close(fig)
+                    artifacts["preview_png"] = str(preview)
+                    summary = (
+                        "Chief-ray distortion against the rectilinear f tan(theta) "
+                        "height (positive = pincushion; fisheye and f-theta lenses "
+                        "read large negative values by design) and lateral colour "
+                        "(each wavelength's chief-ray image height minus the "
+                        "primary's; positive = farther from the axis), from the axis "
+                        "to the sensor corner for an object at infinity."
+                    )
                 else:
                     wavelength_nm = settings["wavelength_nm"]
                     if wavelength_nm is None:
@@ -845,6 +969,27 @@ def create_server(
             object_distance_mm,
             ray_aiming,
             num_fields=num_fields,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
+    )
+    def compute_distortion(
+        lens_path: LensPath | None = None,
+        num_fields: Annotated[int, Field(ge=2, le=41, strict=True), Num] = 11,
+        num_rays: RayCount = 8192,
+        seed: Seed = 0,
+        ray_aiming: RayAiming = False,
+    ) -> ToolResult:
+        """Compute chief-ray distortion and lateral colour (lateral color, transverse chromatic aberration) per field from axis to the sensor corner, for an object at infinity."""
+        return run(
+            "compute_distortion",
+            lens_path,
+            seed,
+            None,
+            ray_aiming,
+            num_fields=num_fields,
+            num_rays=num_rays,
         )
 
     @mcp.tool(

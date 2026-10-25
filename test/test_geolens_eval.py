@@ -581,3 +581,42 @@ def test_relative_field_one_is_the_full_field_at_the_corner():
         torch.tensor([[0.0, -y * scale * half_h, depth]], dtype=torch.float64)
     )
     assert float(center.norm()) == pytest.approx(lens.r_sensor, rel=0.01)
+
+
+def test_lateral_color_is_the_chief_ray_shift_from_the_primary(tmp_path):
+    """Lateral colour matches dense chief rays and vanishes without dispersion."""
+    import json
+
+    from deeplens import GeoLens
+
+    source = "datasets/lenses/cellphone/cellphone68deg.json"
+    lens = GeoLens(source, dtype=torch.float64)
+    torch.manual_seed(7)
+    state = torch.get_rng_state()
+    angles, lateral = lens.calc_lateral_color(num_points=5)
+    assert torch.equal(torch.get_rng_state(), state)  # caller's samples untouched
+    assert lateral.shape == (3, 5)
+    assert angles[-1] == pytest.approx(np.degrees(float(lens.rfov)), rel=1e-6)
+    primary = lens.wvln_rgb.index(lens.primary_wvln)
+    assert np.all(lateral[primary] == 0) and np.abs(lateral[:, 0]).max() < 1e-4
+
+    # Independent dense sampling gives the same shift; blue images nearer the
+    # axis than green at the corner (about -4.6 um on this lens).
+    fov = torch.tensor(angles, dtype=torch.float64)
+    dense = [
+        lens.calc_chief_ray(fov=fov, wvln=wvln, num_rays=65536).o[..., 0, 1].abs()
+        for wvln in (lens.primary_wvln, 0.486)
+    ]
+    np.testing.assert_allclose(lateral[2], (dense[1] - dense[0]).numpy(), atol=2e-4)
+    assert lateral[2, -1] < -0.004
+
+    # Without dispersion every wavelength traces the same shared pupil samples.
+    prescription = json.loads(open(source).read())
+    for surface in prescription["surfaces"]:
+        if surface.get("mat2", "air") != "air":
+            surface["mat2"] = "1.55/1e9"
+    flat_path = tmp_path / "flat.json"
+    flat_path.write_text(json.dumps(prescription))
+    flat = GeoLens(str(flat_path), dtype=torch.float64)
+    _, flat_lateral = flat.calc_lateral_color(num_points=5)
+    assert np.abs(flat_lateral).max() < 1e-6
