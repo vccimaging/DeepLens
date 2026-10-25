@@ -30,7 +30,7 @@ types inferred from spots and MTF are fine if you say they are inferred.
 
 | Task | Use |
 | --- | --- |
-| Quick look: properties, layout, spot, PSF, MTF, distortion and lateral colour of an existing file | MCP tools `inspect_lens`, `plot_layout`, `analyze_spots`, `compute_psf`, `compute_mtf`, `compute_distortion`, if connected |
+| Quick look: properties, layout, spot, PSF, MTF, distortion and lateral colour of an existing file | MCP tools `inspect_lens`, `plot_layout`, `analyze_spots`, `compute_psf`, `compute_mtf`, `compute_mtf_fields`, `compute_distortion`, if connected |
 | Design a lens to a spec (targets and limits) | The design loop, section 5 |
 | One optimization run: refine a lens, or one round of the loop | Python, recipe A, on a GPU |
 | Analysis report: spot diagrams, spot size by region, MTF, PSF | Python, recipe B |
@@ -60,21 +60,24 @@ focus: `inspect_lens` `focus` gives the sensor's offset from best focus at the
 analysis object distance (the criterion `refocus()` uses) and the depth of
 focus. Beyond it, results include defocus, but refocusing can sharpen some
 fields and blur others: say so, and before attributing blur to either, save a
-copy after `lens.refocus(foc_dist=...)` and measure both. On axis,
-compute MTF at each of the three RGB wavelengths: if one is much sharper, the
-blur is mainly axial colour, not spherical aberration or defocus, which soften
-all wavelengths alike. At 0.7 and 1.0 relative field, compare tangential and
-sagittal MTF: a split means astigmatism or field curvature. Measure
+copy after `lens.refocus(foc_dist=...)` and measure both. MCP
+`compute_mtf_fields` gives MTF at several fields and every RGB wavelength in
+one call. On axis, if one wavelength is much sharper, the blur is mainly axial
+colour, not spherical aberration or defocus, which soften all wavelengths
+alike. At 0.7 and 1.0 relative field, compare tangential and sagittal MTF: a
+split means astigmatism or field curvature. Measure
 distortion and lateral colour with MCP `compute_distortion` (or
 `lens.calc_distortion_radial()` and `lens.calc_lateral_color()`): recentered
 PSFs cannot show lateral colour, and spot radii mix it into the blur. Say the
 type is inferred from these measurements. Label every number with the lens
 state it came from (the file as saved, or a refocused or edited copy) and its
 wavelength and field; keep the two states in separate tables and never present
-a copy's numbers as the saved lens's. Distortion against f tan(theta) moves
-with the sensor too. Before stating a bound across fields, wavelengths or
-frequencies ("every field is under X"), check it against every row the tools
-returned; if any row breaks it, quote the range instead. Count elements with `inspect_lens` (`element_count`), not
+a copy's numbers as the saved lens's (each MCP summary names the file it
+measured). Distortion against f tan(theta) moves with the sensor too. For a
+statement across fields, wavelengths or frequencies ("every field is under
+X"), quote `compute_mtf_fields` `bounds` or `compute_distortion` ranges, which
+give the extremes and where they occur, rather than scanning rows. Count
+elements with `inspect_lens` (`element_count`), not
 from the layout image, and recompute the diffraction cutoff and Airy radius
 for any other F-number you discuss; both scale with it.
 

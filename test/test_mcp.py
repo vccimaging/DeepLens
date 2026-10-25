@@ -73,6 +73,7 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         "analyze_spots",
                         "compute_psf",
                         "compute_mtf",
+                        "compute_mtf_fields",
                         "compute_distortion",
                         "generate_camera_rays",
                     }
@@ -94,6 +95,11 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         },
                         "compute_psf": {**settings, "field_xy": [0.0, -0.3]},
                         "compute_mtf": {**settings, "relative_field": 0.3},
+                        "compute_mtf_fields": {
+                            **settings,
+                            "relative_fields": [0.0, 1.0],
+                            "wavelengths_nm": [550.0],
+                        },
                         "compute_distortion": {
                             "lens_path": "lens.json",
                             "num_fields": 3,
@@ -108,10 +114,14 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         assert payload is not None
                         json.dumps(payload, allow_nan=False)
                         assert payload["metadata"]["precision"] == "float64"
+                        assert payload["summary"].startswith(
+                            "Lens file lens.json, as saved: "
+                        )
                         if name in {
                             "compute_psf",
                             "compute_mtf",
                             "analyze_spots",
+                            "compute_mtf_fields",
                             "compute_distortion",
                         }:
                             assert payload["metadata"]["field_convention"]
@@ -487,6 +497,58 @@ def test_distortion_and_lateral_colour(tmp_path):
     assert data["max_abs_distortion_percent"] == pytest.approx(
         max(abs(f["distortion_percent"]) for f in fields)
     )
+    # Ranges carry the extremes across fields: wavy distortion, +0.9% near
+    # 17 deg and -6.5% at the corner.
+    low, high = (data["distortion_range_percent"][end] for end in ("min", "max"))
+    assert low["value"] == min(f["distortion_percent"] for f in fields) < -5
+    assert high["value"] == max(f["distortion_percent"] for f in fields) > 0.5
+    assert low["relative_field"] == 1.0 and high["relative_field"] == 0.5
+    blue = data["lateral_color_range_um"]["486"]
+    assert blue["min"]["value"] == min(f["lateral_color_um"]["486"] for f in fields)
+    assert blue["min"]["object_angle_deg"] == fields[-1]["object_angle_deg"]
+
+
+def test_mtf_fields_reports_bounds_across_fields_and_wavelengths(tmp_path):
+    """One call covers fields x RGB; bounds give the extremes and where they occur."""
+    source = "datasets/lenses/cellphone/cellphone68deg.json"
+    (tmp_path / "lens.json").write_bytes(Path(source).read_bytes())
+    server = create_server(tmp_path)
+    result = asyncio.run(server.call_tool("compute_mtf_fields", {})).structured_content
+    data = result["data"]
+    rows = data["rows"]
+    assert [(r["relative_field"], r["wavelength_nm"]) for r in rows] == [
+        (field, wavelength)
+        for field in (0.0, 0.5, 0.7, 1.0)
+        for wavelength in (656.0, 587.0, 486.0)
+    ]
+    assert rows[-1]["object_angle_deg"] == pytest.approx(data["full_field_deg"])
+    # The first PSF draws the same samples as a single compute_mtf call.
+    single = asyncio.run(
+        server.call_tool("compute_mtf", {"wavelength_nm": 656.0})
+    ).structured_content["data"]["at_frequencies"]
+    assert rows[0]["at_frequencies"] == pytest.approx(single, rel=1e-12)
+    nyquist = data["sensor_nyquist_cycles_per_mm"]
+    for k, entry in enumerate(data["bounds"]):
+        for label, suffix in (
+            ("geometric", ""),
+            ("with_diffraction", "_with_diffraction"),
+        ):
+            values = [
+                (row["at_frequencies"][k][name + suffix], row, name)
+                for row in rows
+                for name in ("tangential", "sagittal")
+            ]
+            for end, pick in (("min", min), ("max", max)):
+                value, row, name = pick(values, key=lambda item: item[0])
+                found = entry[label][end]
+                assert found["value"] == value and found["orientation"] == name
+                assert found["relative_field"] == row["relative_field"]
+                assert found["wavelength_nm"] == row["wavelength_nm"]
+    at_nyquist = data["bounds"][-1]
+    assert at_nyquist["frequency_cycles_per_mm"] == pytest.approx(nyquist)
+    # Not "about zero everywhere": the 0.7-field tangential lobe stays above 0.1.
+    assert at_nyquist["geometric"]["max"]["value"] > 0.1
+    assert at_nyquist["geometric"]["max"]["relative_field"] == 0.7
 
 
 def test_numbers_sent_as_text_and_element_counts(tmp_path):

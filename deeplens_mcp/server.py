@@ -206,6 +206,39 @@ def diffraction_mtf(frequency: float, cutoff: float) -> float:
     return 2 / math.pi * (phi - math.cos(phi) * math.sin(phi))
 
 
+def mtf_at_frequencies(frequency, tangential, sagittal, requested, cutoff):
+    """Interpolate an MTF curve, which starts at 1 at DC, at the requested frequencies.
+
+    Each row also gives the diffraction-limited MTF and its product with the
+    geometric values; frequencies past the curve's end (the sensor Nyquist)
+    have no geometric value. Returns the rows and those frequencies.
+    """
+    import numpy as np
+
+    grid = np.concatenate(([0.0], frequency))
+    rows, beyond = [], []
+    for value in requested:
+        inside = value <= grid[-1] * (1 + 1e-9)
+        if not inside:
+            beyond.append(value)
+        row = {"frequency_cycles_per_mm": value}
+        for name, curve in (("tangential", tangential), ("sagittal", sagittal)):
+            row[name] = (
+                float(np.interp(value, grid, np.concatenate(([1.0], curve))))
+                if inside
+                else None
+            )
+        row["diffraction_limited"] = diffraction_mtf(value, cutoff)
+        # Geometric MTF ignores diffraction; their product estimates the real
+        # MTF for spec checks.
+        for name in ("tangential", "sagittal"):
+            row[f"{name}_with_diffraction"] = (
+                row[name] * row["diffraction_limited"] if inside else None
+            )
+        rows.append(row)
+    return rows, beyond
+
+
 def create_server(
     workspace: Path,
     device: str = "cpu",
@@ -289,18 +322,20 @@ def create_server(
             "defocus, which refocusing may reduce in some fields and increase in "
             "others; report the offset, and measure a refocused copy before "
             "attributing blur to either defocus or aberrations. "
-            "Measure before naming dominant aberrations: compute_mtf on axis at each "
-            "RGB wavelength (one much sharper means axial colour, not spherical "
-            "aberration or defocus) and tangential vs sagittal MTF at relative field "
-            "0.7 and 1.0 (a split means astigmatism or field curvature), and "
-            "compute_distortion for distortion and lateral colour, which recentered "
+            "Measure before naming dominant aberrations: compute_mtf_fields gives "
+            "MTF at several fields and every RGB wavelength in one call (on axis, "
+            "one wavelength much sharper means axial colour, not spherical "
+            "aberration or defocus; a tangential vs sagittal split at relative field "
+            "0.7 and 1.0 means astigmatism or field curvature), and "
+            "compute_distortion gives distortion and lateral colour, which recentered "
             "PSFs cannot show and spot radii do not separate. Say the type is "
-            "inferred. Label every number with the lens state it came from (the "
-            "file as saved, or a refocused or edited copy) and its wavelength and "
-            "field, and never present a copy's numbers as the saved lens's. Before "
-            "stating a bound across fields, wavelengths or frequencies ('every "
-            "field is under X'), check it against every row the tools returned; "
-            "if any row breaks it, quote the range instead. "
+            "inferred. Every summary names the lens file measured: label every "
+            "number with that lens state (the file as saved, or a refocused or "
+            "edited copy) and its wavelength and field, and never present a copy's "
+            "numbers as the saved lens's. For any statement across fields, "
+            "wavelengths or frequencies ('every field is under X'), quote "
+            "compute_mtf_fields bounds or compute_distortion ranges, which give the "
+            "extremes and where they occur, instead of scanning rows. "
             "Count elements with inspect_lens, not the layout image, and recompute "
             "diffraction cutoff and Airy radius for any other F-number. "
             "MTF relative_field is a fraction of the half-diagonal field of view: 1 "
@@ -614,7 +649,6 @@ def create_server(
                     wavelengths = [w * 1000 for w in lens.wvln_rgb]
                     short = int(np.argmin(wavelengths))
                     long = int(np.argmax(wavelengths))
-                    rfov_deg = math.degrees(float(lens.rfov))
                     lateral_um = lateral * 1000
                     fields = []
                     for i, angle in enumerate(angles.tolist()):
@@ -626,7 +660,8 @@ def create_server(
                             )
                         fields.append(
                             {
-                                "relative_field": angle / rfov_deg,
+                                # Samples are evenly spaced from the axis to the corner.
+                                "relative_field": i / (num_fields - 1),
                                 "object_angle_deg": angle,
                                 "valid": valid,
                                 "distortion_percent": float(distortion[i]) * 100
@@ -659,7 +694,34 @@ def create_server(
                         lens.primary_wvln * 1000, float(lens.fnum)
                     )
                     color_um = worst_color["lateral_color_short_minus_long_um"]
+
+                    # Ranges over every measured field, so statements across
+                    # fields can quote them instead of scanning the rows.
+                    def extremes(value):
+                        return {
+                            name: {
+                                "value": value(chosen),
+                                "object_angle_deg": chosen["object_angle_deg"],
+                                "relative_field": chosen["relative_field"],
+                            }
+                            for name, chosen in (
+                                ("min", min(measured, key=value)),
+                                ("max", max(measured, key=value)),
+                            )
+                        }
+
                     data = {
+                        "distortion_range_percent": extremes(
+                            lambda field: field["distortion_percent"]
+                        ),
+                        "lateral_color_range_um": {
+                            f"{w:g}": extremes(
+                                lambda field, key=f"{w:g}": field["lateral_color_um"][
+                                    key
+                                ]
+                            )
+                            for w in wavelengths
+                        },
                         "fields": fields,
                         "max_abs_distortion_percent": abs(
                             worst_distortion["distortion_percent"]
@@ -714,7 +776,167 @@ def create_server(
                         "read large negative values by design) and lateral colour "
                         "(each wavelength's chief-ray image height minus the "
                         "primary's; positive = farther from the axis), from the axis "
-                        "to the sensor corner for an object at infinity."
+                        "to the sensor corner for an object at infinity. "
+                        "distortion_range_percent and lateral_color_range_um give "
+                        "the minimum and maximum over all fields and where they "
+                        "occur."
+                    )
+                elif operation == "compute_mtf_fields":
+                    rfov_deg = math.degrees(float(lens.rfov))
+                    relatives = settings["relative_fields"] or [0.0, 0.5, 0.7, 1.0]
+                    wavelengths = settings["wavelengths_nm"] or [
+                        w * 1000 for w in lens.wvln_rgb
+                    ]
+                    nyquist = 0.5 / lens.pixel_size
+                    requested = settings["frequencies_cycles_per_mm"] or [
+                        nyquist / 4,
+                        nyquist / 2,
+                        nyquist,
+                    ]
+                    metadata.update(
+                        relative_fields=relatives,
+                        wavelengths_nm=wavelengths,
+                        frequencies_cycles_per_mm=requested,
+                        field_convention=(
+                            "relative_field is the object angle over the "
+                            "half-diagonal FoV (1 = sensor corner), as in compute_mtf; "
+                            "each field's MTF is along sensor y."
+                        ),
+                    )
+                    fig, axes = plt.subplots(
+                        1,
+                        len(wavelengths),
+                        figsize=(4 * len(wavelengths), 3.6),
+                        layout="constrained",
+                        squeeze=False,
+                    )
+                    rows, beyond = [], set()
+                    for f_index, relative in enumerate(relatives):
+                        sensor_y = lens.relative_field_to_sensor_y(relative)
+                        for w_index, wavelength_nm in enumerate(wavelengths):
+                            psf = lens.psf(
+                                [0.0, -sensor_y, lens.obj_depth],
+                                wvln=wavelength_nm / 1000,
+                                ks=settings["kernel_size"],
+                                spp=settings["num_rays"],
+                                model="geometric",
+                                recenter=True,
+                            )
+                            row = {
+                                "relative_field": relative,
+                                "object_angle_deg": relative * rfov_deg,
+                                "wavelength_nm": wavelength_nm,
+                            }
+                            if not torch.isfinite(psf).all() or float(psf.sum()) <= 0:
+                                warnings.append(
+                                    f"{relative:g} field at {wavelength_nm:g} nm: no "
+                                    "finite PSF energy reached the image window; its "
+                                    "MTF is unavailable."
+                                )
+                                rows.append({**row, "valid": False})
+                                continue
+                            frequency, tangential, sagittal = lens.psf2mtf(
+                                psf.detach().cpu().numpy(), lens.pixel_size
+                            )
+                            cutoff = diffraction_limit(wavelength_nm, float(lens.fnum))[
+                                "cutoff_cycles_per_mm"
+                            ]
+                            values, outside = mtf_at_frequencies(
+                                frequency, tangential, sagittal, requested, cutoff
+                            )
+                            beyond.update(outside)
+                            rows.append(
+                                {**row, "valid": True, "at_frequencies": values}
+                            )
+                            color = f"C{f_index}"
+                            ax = axes[0][w_index]
+                            ax.plot(
+                                frequency,
+                                tangential,
+                                color=color,
+                                label=f"{relative:g} T",
+                            )
+                            ax.plot(
+                                frequency,
+                                sagittal,
+                                color=color,
+                                linestyle="--",
+                                label=f"{relative:g} S",
+                            )
+                    for w_index, wavelength_nm in enumerate(wavelengths):
+                        axes[0][w_index].set(
+                            xlabel="Spatial frequency (cycles/mm)",
+                            ylabel="MTF",
+                            title=f"Geometric MTF at {wavelength_nm:g} nm",
+                        )
+                    axes[0][0].legend(title="Relative field", fontsize="small")
+                    for value in sorted(beyond):
+                        warnings.append(
+                            f"{value:g} cycles/mm is beyond the computed range (set by "
+                            "the pixel pitch); its geometric MTF is unavailable."
+                        )
+                    measured = [row for row in rows if row["valid"]]
+                    if not measured:
+                        raise ToolError(
+                            "No finite PSF energy reached the image window at any field."
+                        )
+                    # Minimum and maximum over every field, wavelength and
+                    # orientation, with where each occurs.
+                    bounds = []
+                    for k, value in enumerate(requested):
+                        entry = {"frequency_cycles_per_mm": value}
+                        for label, suffix in (
+                            ("geometric", ""),
+                            ("with_diffraction", "_with_diffraction"),
+                        ):
+                            candidates = [
+                                (
+                                    row["at_frequencies"][k][name + suffix],
+                                    row,
+                                    name,
+                                )
+                                for row in measured
+                                for name in ("tangential", "sagittal")
+                                if row["at_frequencies"][k][name + suffix] is not None
+                            ]
+                            if not candidates:
+                                entry[label] = None
+                                continue
+                            entry[label] = {
+                                end: {
+                                    "value": found[0],
+                                    "relative_field": found[1]["relative_field"],
+                                    "object_angle_deg": found[1]["object_angle_deg"],
+                                    "wavelength_nm": found[1]["wavelength_nm"],
+                                    "orientation": found[2],
+                                }
+                                for end, found in (
+                                    ("min", min(candidates, key=lambda c: c[0])),
+                                    ("max", max(candidates, key=lambda c: c[0])),
+                                )
+                            }
+                        bounds.append(entry)
+                    data = {
+                        "bounds": bounds,
+                        "rows": rows,
+                        "full_field_deg": rfov_deg,
+                        "sensor_nyquist_cycles_per_mm": nyquist,
+                    }
+                    warnings.append(
+                        "Geometric optics only. Finite ray sampling and PSF cropping "
+                        "affect accuracy."
+                    )
+                    preview = run_dir / "compute_mtf_fields.png"
+                    fig.savefig(preview, dpi=110)
+                    plt.close(fig)
+                    artifacts["preview_png"] = str(preview)
+                    summary = (
+                        "Geometric tangential and sagittal MTF at each relative field "
+                        "and wavelength (rows), and its values with diffraction. "
+                        "bounds gives, at each frequency, the minimum and maximum "
+                        "over every field, wavelength and orientation and where each "
+                        "occurs: quote them for any statement across fields or "
+                        "wavelengths."
                     )
                 else:
                     wavelength_nm = settings["wavelength_nm"]
@@ -821,44 +1043,19 @@ def create_server(
                             nyquist,
                         ]
                         metadata["frequencies_cycles_per_mm"] = requested
-                        grid = np.concatenate(([0.0], frequency))
-                        at_frequencies = []
-                        for value in requested:
-                            inside = value <= grid[-1] * (1 + 1e-9)
-                            if not inside:
-                                warnings.append(
-                                    f"{value:g} cycles/mm is beyond the computed range "
-                                    f"(up to {grid[-1]:.4g}, set by the pixel pitch); "
-                                    "its geometric MTF is unavailable."
-                                )
-                            row = {"frequency_cycles_per_mm": value}
-                            for name, curve in (
-                                ("tangential", tangential),
-                                ("sagittal", sagittal),
-                            ):
-                                row[name] = (
-                                    float(
-                                        np.interp(
-                                            value,
-                                            grid,
-                                            np.concatenate(([1.0], curve)),
-                                        )
-                                    )
-                                    if inside
-                                    else None
-                                )
-                            row["diffraction_limited"] = diffraction_mtf(
-                                value, limit["cutoff_cycles_per_mm"]
+                        at_frequencies, beyond = mtf_at_frequencies(
+                            frequency,
+                            tangential,
+                            sagittal,
+                            requested,
+                            limit["cutoff_cycles_per_mm"],
+                        )
+                        for value in beyond:
+                            warnings.append(
+                                f"{value:g} cycles/mm is beyond the computed range "
+                                f"(up to {frequency[-1]:.4g}, set by the pixel pitch); "
+                                "its geometric MTF is unavailable."
                             )
-                            # Geometric MTF ignores diffraction; their product
-                            # estimates the real MTF for spec checks.
-                            for name in ("tangential", "sagittal"):
-                                row[f"{name}_with_diffraction"] = (
-                                    row[name] * row["diffraction_limited"]
-                                    if inside
-                                    else None
-                                )
-                            at_frequencies.append(row)
                         data = {
                             "field": field,
                             "at_frequencies": at_frequencies,
@@ -898,7 +1095,9 @@ def create_server(
                     )
                 artifacts["result_json"] = str(run_dir / "result.json")
                 result = AnalysisResult(
-                    summary=summary,
+                    # Name the measured file, so a copy's results are not
+                    # mistaken for the original lens's.
+                    summary=f"Lens file {lens_path}, as saved: {summary}",
                     metadata=metadata,
                     data=data,
                     artifacts=artifacts,
@@ -974,6 +1173,60 @@ def create_server(
             object_distance_mm,
             ray_aiming,
             num_fields=num_fields,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
+    )
+    def compute_mtf_fields(
+        lens_path: LensPath | None = None,
+        relative_fields: Annotated[
+            list[RelativeField],
+            Field(
+                min_length=1,
+                max_length=6,
+                description="Relative fields (fraction of the half-diagonal FoV, "
+                "1 = sensor corner); omitted uses 0, 0.5, 0.7 and 1.",
+            ),
+        ]
+        | None = None,
+        wavelengths_nm: Annotated[
+            list[Wavelength],
+            Field(
+                min_length=1,
+                max_length=4,
+                description="Wavelengths in nm; omitted uses the lens's RGB wavelengths.",
+            ),
+        ]
+        | None = None,
+        frequencies_cycles_per_mm: Annotated[
+            list[Frequency],
+            Field(
+                min_length=1,
+                max_length=16,
+                description="Frequencies (cycles/mm = lp/mm) to report MTF values at; "
+                "omitted reports the sensor Nyquist/4, /2 and /1.",
+            ),
+        ]
+        | None = None,
+        kernel_size: KernelSize = 64,
+        num_rays: RayCount = 8192,
+        object_distance_mm: Distance | None = None,
+        seed: Seed = 0,
+        ray_aiming: RayAiming = False,
+    ) -> ToolResult:
+        """Compute tangential/sagittal MTF at several fields and every RGB wavelength in one call, with the minimum and maximum over fields, wavelengths and orientations at each frequency and where each occurs."""
+        return run(
+            "compute_mtf_fields",
+            lens_path,
+            seed,
+            object_distance_mm,
+            ray_aiming,
+            relative_fields=relative_fields,
+            wavelengths_nm=wavelengths_nm,
+            frequencies_cycles_per_mm=frequencies_cycles_per_mm,
+            kernel_size=kernel_size,
+            num_rays=num_rays,
         )
 
     @mcp.tool(
