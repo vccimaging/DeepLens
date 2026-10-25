@@ -77,6 +77,7 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         "generate_camera_rays",
                     }
                     assert "compute_distortion" in initialization.instructions
+                    assert "lens state" in initialization.instructions
                     psf_schema = tools["compute_psf"].input_schema
                     assert "lens_path" not in psf_schema.get("required", [])
                     assert psf_schema["properties"]["lens_path"]["anyOf"]

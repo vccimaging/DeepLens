@@ -68,7 +68,13 @@ sagittal MTF: a split means astigmatism or field curvature. Measure
 distortion and lateral colour with MCP `compute_distortion` (or
 `lens.calc_distortion_radial()` and `lens.calc_lateral_color()`): recentered
 PSFs cannot show lateral colour, and spot radii mix it into the blur. Say the
-type is inferred from these measurements. Count elements with `inspect_lens` (`element_count`), not
+type is inferred from these measurements. Label every number with the lens
+state it came from (the file as saved, or a refocused or edited copy) and its
+wavelength and field; keep the two states in separate tables and never present
+a copy's numbers as the saved lens's. Distortion against f tan(theta) moves
+with the sensor too. Before stating a bound across fields, wavelengths or
+frequencies ("every field is under X"), check it against every row the tools
+returned; if any row breaks it, quote the range instead. Count elements with `inspect_lens` (`element_count`), not
 from the layout image, and recompute the diffraction cutoff and Airy radius
 for any other F-number you discuss; both scale with it.
 
