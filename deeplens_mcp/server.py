@@ -200,6 +200,34 @@ def diffraction_limit(wavelength_nm: float, f_number: float) -> dict[str, float]
     }
 
 
+def element_counts(lens) -> dict[str, int]:
+    """Surface, element and group counts from the prescription.
+
+    An element is one non-air medium between two surfaces; a group is a run of
+    elements cemented together. The last surface's medium fills the space to the
+    sensor (immersion), so it is not an element.
+    """
+    glass = [surf.mat2.get_name().lower() != "air" for surf in lens.surfaces[:-1]]
+    return {
+        "surface_count": len(lens.surfaces),
+        "element_count": sum(glass),
+        "group_count": sum(
+            g and (i == 0 or not glass[i - 1]) for i, g in enumerate(glass)
+        ),
+    }
+
+
+def shrink_png(path: Path, max_side: int = 2000) -> None:
+    """Downscale a library plot saved at 300 dpi so it stays small enough to inline."""
+    from PIL import Image
+
+    with Image.open(path) as image:
+        if max(image.size) <= max_side:
+            return
+        image.thumbnail((max_side, max_side))
+        image.save(path)
+
+
 def diffraction_mtf(frequency: float, cutoff: float) -> float:
     """Aberration-free MTF of a circular pupil at one frequency."""
     phi = math.acos(min(frequency / cutoff, 1.0))
@@ -296,8 +324,11 @@ def create_server(
             "Analyze refractive lens files (.json, .zmx, .seq) with geometric optics. "
             "DeepLens models centered sequential refractive lenses: afocal, off-axis, "
             "freeform, and illumination systems are out of scope, so say so instead of "
-            "building workarounds. Read lens properties with inspect_lens, not from the "
-            "file text, whose header fields may be stale. "
+            "building workarounds. To write or change a prescription, design or "
+            "optimize, load the deeplens skill if your client has it (file format, "
+            "scripts, limits) instead of reading DeepLens source. Read lens "
+            "properties with inspect_lens, not from the file text, whose header "
+            "fields may be stale. "
             "lens_path is relative to the workspace, or an absolute path inside it"
             + (
                 " or a temporary directory, such as an agent's scratch copy"
@@ -319,9 +350,11 @@ def create_server(
             "chosen frequencies next to the diffraction-limited MTF, and their "
             "product (*_with_diffraction), the estimate to check MTF specs against. "
             "Check inspect_lens focus first: past the depth of focus, results include "
-            "defocus, which refocusing may reduce in some fields and increase in "
-            "others; report the offset, and measure a refocused copy before "
-            "attributing blur to either defocus or aberrations. "
+            "defocus. Before attributing blur to defocus or aberrations, or "
+            "recommending a refocus, call compare_refocus: it lists every spot and "
+            "MTF value refocusing makes worse, to report with the gains, and saves "
+            "the refocused copy to measure further, so never edit a lens file to "
+            "refocus it. "
             "Measure before naming dominant aberrations: compute_mtf_fields gives "
             "MTF at several fields and every RGB wavelength in one call (on axis, "
             "one wavelength much sharper means axial colour, not spherical "
@@ -332,17 +365,16 @@ def create_server(
             "and refocused for infinity in one call. Say the type is "
             "inferred. Every result's data.lens_state, repeated at the start of its "
             "summary, gives the file measured and its sensor offset from best "
-            "focus (near 0 for a refocused copy): label every number with that "
-            "lens state and its wavelength and field, never present a copy's "
-            "numbers as the saved lens's, and measure each state you report "
-            "(distortion and lateral colour change when the sensor moves: quote "
-            "compute_distortion's as_saved or refocused_for_infinity block to "
-            "match). For any "
+            "focus (near 0 for a refocused copy): label every number with its "
+            "lens state, wavelength and field. compute_distortion and "
+            "compare_refocus measure both states and name them in their "
+            "summaries: quote each number under the state it is given for. For any "
             "statement across fields, wavelengths or frequencies ('every field is "
             "under X', 'peaks at 0.5 field'), quote compute_mtf_fields bounds, "
             "analyze_spots bounds or compute_distortion ranges, which give the "
             "extremes and where they occur, instead of scanning rows. "
-            "Count elements with inspect_lens, not the layout image, and recompute "
+            "Count elements from inspect_lens or plot_layout's counts, not the "
+            "image, and recompute "
             "diffraction cutoff and Airy radius for any other F-number. "
             "MTF relative_field is a fraction of the half-diagonal field of view: 1 "
             "is the full field at the sensor corner. Name fields by "
@@ -411,11 +443,22 @@ def create_server(
                 }
                 bad = {k: float(v) for k, v in derived.items() if not float(v) > 0}
                 if bad or not all(math.isfinite(float(v)) for v in derived.values()):
-                    raise ToolError(
+                    message = (
                         f"Lens has invalid derived optical properties {bad or derived}. "
                         "These tools analyze focusing systems with a positive focal "
                         "length; afocal and diverging systems are not supported."
                     )
+                    if float(lens.foclen) < 0:
+                        message += (
+                            " If this lens is meant to focus, a radius sign or the "
+                            "surface order is likely flipped: roc is positive when "
+                            "the centre of curvature lies behind the surface (a "
+                            "biconvex element reads roc > 0, then roc < 0). Fix the "
+                            "file and measure it here again rather than writing a "
+                            "separate tracer; a system meant to diverge is out of "
+                            "scope, so say so."
+                        )
+                    raise ToolError(message)
                 metadata = {
                     "lens_path": lens_path,
                     "deeplens_version": package_version,
@@ -467,15 +510,15 @@ def create_server(
                         "(Nyquist, MTF frequency range, PSF pixels) depend on it."
                     )
                 bundle_arrays = None
+                rng_devices = (
+                    [torch_device.index or 0] if torch_device.type == "cuda" else []
+                )
 
                 def measure_focus(depth):
                     """Sensor offset from best focus, by the criterion GeoLens.refocus uses."""
                     # Own seeded samples: every tool reports the same offset for the
                     # same lens, and the caller's random stream is left as it was.
-                    devices = (
-                        [torch_device.index or 0] if torch_device.type == "cuda" else []
-                    )
-                    with torch.random.fork_rng(devices=devices):
+                    with torch.random.fork_rng(devices=rng_devices):
                         torch.manual_seed(seed)
                         best = float(lens.calc_sensor_plane(depth=depth))
                     offset_um = (float(lens.d_sensor) - best) * 1000
@@ -492,6 +535,21 @@ def create_server(
                         * lens.primary_wvln
                         * float(lens.fnum) ** 2,
                     }
+
+                def field_mtf(target, relative, wavelength_nm):
+                    """Geometric MTF curves at a relative field; None without PSF energy."""
+                    sensor_y = target.relative_field_to_sensor_y(relative)
+                    psf = target.psf(
+                        [0.0, -sensor_y, target.obj_depth],
+                        wvln=wavelength_nm / 1000,
+                        ks=settings["kernel_size"],
+                        spp=settings["num_rays"],
+                        model="geometric",
+                        recenter=True,
+                    )
+                    if not torch.isfinite(psf).all() or float(psf.sum()) <= 0:
+                        return None
+                    return target.psf2mtf(psf.detach().cpu().numpy(), target.pixel_size)
 
                 if operation == "generate_camera_rays":
                     try:
@@ -530,11 +588,6 @@ def create_server(
                     lens.write_lens_json(str(run_dir / "lens.json"))
                     artifacts["lens_json"] = str(run_dir / "lens.json")
                     exported = json.loads((run_dir / "lens.json").read_text())
-                    # An element is one glass between two surfaces; a group is a
-                    # run of elements cemented together.
-                    glass = [
-                        surf.mat2.get_name().lower() != "air" for surf in lens.surfaces
-                    ]
                     # Focus check at the analysis object distance, by the criterion
                     # GeoLens.refocus uses; depth of focus is the quarter-wave
                     # tolerance +/- 2 lambda N^2.
@@ -560,7 +613,6 @@ def create_server(
                             else f"{distance:g} mm away"
                         )
                         side = "behind" if offset_um > 0 else "in front of"
-                        target = 'float("inf")' if distance >= 1e9 else f"{-distance:g}"
                         warnings.append(
                             f"The sensor is {abs(offset_um):.3g} um {side} best focus "
                             f"for an object {where} "
@@ -568,8 +620,9 @@ def create_server(
                             f"+/-{depth_of_focus_um:.2g} um depth of focus). Spot, PSF "
                             "and MTF results include this defocus, but refocusing can "
                             "sharpen some fields and blur others: before attributing "
-                            "blur to defocus or to aberrations, save a copy after "
-                            f"GeoLens.refocus(foc_dist={target}) and measure both."
+                            "blur to defocus or to aberrations, or recommending a "
+                            "refocus, call compare_refocus, which measures both "
+                            "states and saves the refocused copy."
                         )
                     data = {
                         "focal_length_mm": float(lens.foclen),
@@ -586,12 +639,7 @@ def create_server(
                             lens.primary_wvln * 1000, float(lens.fnum)
                         ),
                         "focus": focus,
-                        "surface_count": len(lens.surfaces),
-                        "element_count": sum(glass),
-                        "group_count": sum(
-                            g and (i == 0 or not glass[i - 1])
-                            for i, g in enumerate(glass)
-                        ),
+                        **element_counts(lens),
                         "stop_surface_index": int(lens.aper_idx),
                         "surface_types": dict(
                             Counter(type(surf).__name__ for surf in lens.surfaces)
@@ -616,8 +664,11 @@ def create_server(
                         lens_title=f"Lens layout — object distance {-lens.obj_depth:g} mm",
                     )
                     artifacts["preview_png"] = str(preview)
-                    data = {"surface_count": len(lens.surfaces)}
+                    data = element_counts(lens)
                     summary = (
+                        f"{data['element_count']} elements in {data['group_count']} "
+                        f"groups, {data['surface_count']} surfaces (counted from the "
+                        "prescription; quote these, not a count from the image). "
                         "Lens layout with sampled geometric rays. Colours mark fields "
                         "(red on-axis, green mid, blue edge; half-angles in the "
                         "legend), not wavelengths; each field is traced at all three "
@@ -692,6 +743,19 @@ def create_server(
                         "centroid. bounds gives the minimum and maximum over the "
                         "fields and where each occurs."
                     )
+                    if settings["spot_diagram"]:
+                        preview = run_dir / "spot_diagram.png"
+                        lens.draw_spot_radial(
+                            save_name=str(preview),
+                            num_fov=settings["num_fields"],
+                            depth=lens.obj_depth,
+                        )
+                        shrink_png(preview)
+                        artifacts["preview_png"] = str(preview)
+                        summary += (
+                            " The image is the spot diagram at the same fields, "
+                            "each wavelength in its colour."
+                        )
                 elif operation == "compute_distortion":
                     # Both come from chief rays of collimated bundles, so they
                     # describe an object at infinity whatever the file says.
@@ -811,10 +875,7 @@ def create_server(
                     # measure an in-memory copy refocused for infinity, by the
                     # seeded criterion lens_state uses; the file is unchanged.
                     refocused = lens.clone()
-                    devices = (
-                        [torch_device.index or 0] if torch_device.type == "cuda" else []
-                    )
-                    with torch.random.fork_rng(devices=devices):
+                    with torch.random.fork_rng(devices=rng_devices):
                         torch.manual_seed(seed)
                         refocused.refocus(foc_dist=float("inf"))
                     moved, _, moved_lateral = measure_distortion(
@@ -825,6 +886,30 @@ def create_server(
                     ) * 1000
                     limit = diffraction_limit(
                         lens.primary_wvln * 1000, float(lens.fnum)
+                    )
+
+                    def describe(block):
+                        """One state's worst distortion and lateral colour, in words."""
+                        block["max_lateral_color_airy_radii"] = (
+                            block["max_abs_lateral_color_um"] / limit["airy_radius_um"]
+                        )
+                        ends = block["distortion_range_percent"]
+                        worst = max(ends.values(), key=lambda end: abs(end["value"]))
+                        return (
+                            f"distortion {worst['value']:+.3g}% at relative field "
+                            f"{worst['relative_field']:.2g} "
+                            f"({worst['object_angle_deg']:.3g} deg); lateral colour "
+                            f"{wavelengths[short]:g}-{wavelengths[long]:g} nm up to "
+                            f"{block['max_abs_lateral_color_um']:.3g} um at "
+                            f"{block['max_lateral_color_at_angle_deg']:.3g} deg "
+                            f"({block['max_lateral_color_airy_radii']:.2g} Airy radii, "
+                            f"{block['max_lateral_color_pixels']:.2g} pixels)"
+                        )
+
+                    states_text = (
+                        f"As saved: {describe(saved)}. Refocused for infinity "
+                        f"(sensor moved {moved['sensor_shift_um']:+.3g} um in a copy; "
+                        f"the file is unchanged): {describe(moved)}."
                     )
                     data = {
                         "as_saved": saved,
@@ -886,18 +971,15 @@ def create_server(
                     plt.close(fig)
                     artifacts["preview_png"] = str(preview)
                     summary = (
-                        "Chief-ray distortion against the rectilinear f tan(theta) "
-                        "height (positive = pincushion; fisheye and f-theta lenses "
-                        "read large negative values by design) and lateral colour "
-                        "(each wavelength's chief-ray image height minus the "
-                        "primary's; positive = farther from the axis), from the axis "
-                        "to the sensor corner for an object at infinity, for two "
-                        "lens states: as_saved (the file's sensor) and "
-                        "refocused_for_infinity (the sensor moved by sensor_shift_um "
-                        "to best focus; the file is unchanged). Quote each state's "
-                        "numbers for that state. Each state's *_range_* fields give "
-                        "the minimum and maximum over all fields and where they "
-                        "occur."
+                        f"{states_text} Chief-ray distortion is against the "
+                        "rectilinear f tan(theta) height (positive = pincushion; "
+                        "fisheye and f-theta lenses read large negative values by "
+                        "design); lateral colour is each wavelength's chief-ray "
+                        "image height minus the primary's (positive = farther from "
+                        "the axis), for an object at infinity. Quote each number "
+                        "with its state, as_saved or refocused_for_infinity; each "
+                        "state's *_range_* fields give the minimum and maximum over "
+                        "all fields and where they occur."
                     )
                 elif operation == "compute_mtf_fields":
                     rfov_deg = math.degrees(float(lens.rfov))
@@ -930,22 +1012,14 @@ def create_server(
                     )
                     rows, beyond = [], set()
                     for f_index, relative in enumerate(relatives):
-                        sensor_y = lens.relative_field_to_sensor_y(relative)
                         for w_index, wavelength_nm in enumerate(wavelengths):
-                            psf = lens.psf(
-                                [0.0, -sensor_y, lens.obj_depth],
-                                wvln=wavelength_nm / 1000,
-                                ks=settings["kernel_size"],
-                                spp=settings["num_rays"],
-                                model="geometric",
-                                recenter=True,
-                            )
+                            curves = field_mtf(lens, relative, wavelength_nm)
                             row = {
                                 "relative_field": relative,
                                 "object_angle_deg": relative * rfov_deg,
                                 "wavelength_nm": wavelength_nm,
                             }
-                            if not torch.isfinite(psf).all() or float(psf.sum()) <= 0:
+                            if curves is None:
                                 warnings.append(
                                     f"{relative:g} field at {wavelength_nm:g} nm: no "
                                     "finite PSF energy reached the image window; its "
@@ -953,9 +1027,7 @@ def create_server(
                                 )
                                 rows.append({**row, "valid": False})
                                 continue
-                            frequency, tangential, sagittal = lens.psf2mtf(
-                                psf.detach().cpu().numpy(), lens.pixel_size
-                            )
+                            frequency, tangential, sagittal = curves
                             cutoff = diffraction_limit(wavelength_nm, float(lens.fnum))[
                                 "cutoff_cycles_per_mm"
                             ]
@@ -1055,6 +1127,267 @@ def create_server(
                         "over every field, wavelength and orientation and where each "
                         "occurs: quote them for any statement across fields or "
                         "wavelengths."
+                    )
+                elif operation == "compare_refocus":
+                    # The file as saved and an in-memory copy refocused for the
+                    # analysis distance, measured at the same fields with the same
+                    # seeded samples, so each change is the sensor move.
+                    num_fields = settings["num_fields"]
+                    relatives = [i / (num_fields - 1) for i in range(num_fields)]
+                    rfov_deg = math.degrees(float(lens.rfov))
+                    wavelengths = settings["wavelengths_nm"] or [
+                        w * 1000 for w in lens.wvln_rgb
+                    ]
+                    nyquist = 0.5 / lens.pixel_size
+                    requested = settings["frequencies_cycles_per_mm"] or [
+                        nyquist / 4,
+                        nyquist / 2,
+                        nyquist,
+                    ]
+                    infinite = -lens.obj_depth >= 1e9
+                    depth = float("inf") if infinite else lens.obj_depth
+                    where = "infinity" if infinite else f"{-lens.obj_depth:g} mm"
+                    # Smaller changes are sampling noise, reported as unchanged.
+                    spot_tolerance, mtf_tolerance = 0.01, 0.01
+                    metadata.update(
+                        relative_fields=relatives,
+                        wavelengths_nm=wavelengths,
+                        frequencies_cycles_per_mm=requested,
+                        unchanged_within="1% of the spot radius, 0.01 MTF",
+                        field_convention=(
+                            "Evenly spaced relative fields from the axis to the "
+                            "sensor corner (1 = full field), the same for spots "
+                            "and MTF, as in analyze_spots and compute_mtf_fields."
+                        ),
+                    )
+                    refocused = lens.clone()
+                    with torch.random.fork_rng(devices=rng_devices):
+                        torch.manual_seed(seed)
+                        try:
+                            refocused.refocus(foc_dist=depth)
+                        except AssertionError:
+                            raise ToolError(
+                                f"Best focus for an object at {where} lies at or "
+                                "before the last surface; this lens cannot be "
+                                "refocused there."
+                            ) from None
+
+                    # Both states replay the random stream as it stood after loading,
+                    # where analyze_spots and compute_mtf_fields start: the saved
+                    # state's numbers equal theirs, and both states share samples.
+                    cpu_stream = torch.get_rng_state()
+                    cuda_stream = (
+                        torch.cuda.get_rng_state(torch_device)
+                        if torch_device.type == "cuda"
+                        else None
+                    )
+
+                    def replay():
+                        torch.set_rng_state(cpu_stream)
+                        if cuda_stream is not None:
+                            torch.cuda.set_rng_state(cuda_stream, torch_device)
+
+                    def measure_state(target):
+                        """Polychromatic spot RMS and MTF curves for one sensor position."""
+                        replay()
+                        spots = target.analysis_spot(num_field=num_fields, depth=depth)
+                        rms = [
+                            value["rms"] if value["throughput"] > 0 else None
+                            for value in spots.values()
+                        ]
+                        replay()
+                        curves = {
+                            (relative, wavelength_nm): field_mtf(
+                                target, relative, wavelength_nm
+                            )
+                            for relative in relatives
+                            for wavelength_nm in wavelengths
+                        }
+                        return rms, curves
+
+                    def verdict(change, tolerance, higher_is_better):
+                        if abs(change) <= tolerance:
+                            return "unchanged"
+                        return "better" if (change > 0) == higher_is_better else "worse"
+
+                    saved_rms, saved_curves = measure_state(lens)
+                    moved_rms, moved_curves = measure_state(refocused)
+                    # Rounded well below the noise tolerance: 90 MTF rows stay short.
+                    spot_rows = []
+                    for relative, before, after in zip(relatives, saved_rms, moved_rms):
+                        row = {
+                            "relative_field": relative,
+                            "object_angle_deg": round(relative * rfov_deg, 3),
+                            "as_saved_um": before,
+                            "refocused_um": after,
+                        }
+                        if before is None or after is None:
+                            warnings.append(
+                                f"Relative field {relative:.2g}: no surviving rays in "
+                                "a state; its spot radius is not compared."
+                            )
+                            continue
+                        row["change_um"] = round(after - before, 4)
+                        row["verdict"] = verdict(
+                            after - before, spot_tolerance * before, False
+                        )
+                        spot_rows.append(row)
+                    mtf_rows, beyond = [], set()
+                    for relative in relatives:
+                        for wavelength_nm in wavelengths:
+                            pair = (
+                                saved_curves[relative, wavelength_nm],
+                                moved_curves[relative, wavelength_nm],
+                            )
+                            if None in pair:
+                                warnings.append(
+                                    f"Relative field {relative:.2g} at "
+                                    f"{wavelength_nm:g} nm: no finite PSF energy in a "
+                                    "state; its MTF is not compared."
+                                )
+                                continue
+                            cutoff = diffraction_limit(wavelength_nm, float(lens.fnum))[
+                                "cutoff_cycles_per_mm"
+                            ]
+                            before, outside = mtf_at_frequencies(
+                                *pair[0], requested, cutoff
+                            )
+                            after, _ = mtf_at_frequencies(*pair[1], requested, cutoff)
+                            beyond.update(outside)
+                            for b, a in zip(before, after):
+                                for orientation in ("tangential", "sagittal"):
+                                    key = f"{orientation}_with_diffraction"
+                                    if b[key] is None or a[key] is None:
+                                        continue
+                                    mtf_rows.append(
+                                        {
+                                            "relative_field": relative,
+                                            "object_angle_deg": round(
+                                                relative * rfov_deg, 3
+                                            ),
+                                            "wavelength_nm": wavelength_nm,
+                                            "orientation": orientation,
+                                            "frequency_cycles_per_mm": round(
+                                                b["frequency_cycles_per_mm"], 3
+                                            ),
+                                            "as_saved": round(b[key], 4),
+                                            "refocused": round(a[key], 4),
+                                            "change": round(a[key] - b[key], 4),
+                                            "verdict": verdict(
+                                                a[key] - b[key], mtf_tolerance, True
+                                            ),
+                                        }
+                                    )
+                    for value in sorted(beyond):
+                        warnings.append(
+                            f"{value:g} cycles/mm is beyond the computed range (set by "
+                            "the pixel pitch); its MTF is not compared."
+                        )
+                    if not spot_rows and not mtf_rows:
+                        raise ToolError("No field could be measured in both states.")
+                    worse_spots = sorted(
+                        (row for row in spot_rows if row["verdict"] == "worse"),
+                        key=lambda row: -row["change_um"],
+                    )
+                    worse_mtf = sorted(
+                        (row for row in mtf_rows if row["verdict"] == "worse"),
+                        key=lambda row: row["change"],
+                    )
+
+                    def tally(rows):
+                        return {
+                            name: sum(row["verdict"] == name for row in rows)
+                            for name in ("better", "worse", "unchanged")
+                        }
+
+                    def field_name(row):
+                        return (
+                            f"relative field {row['relative_field']:.2g} "
+                            f"({row['object_angle_deg']:.3g} deg)"
+                        )
+
+                    shift_um = (float(refocused.d_sensor) - float(lens.d_sensor)) * 1000
+                    copy = run_dir / "refocused.json"
+                    refocused.write_lens_json(str(copy))
+                    copy_path = copy.relative_to(workspace).as_posix()
+                    artifacts["refocused_lens_json"] = str(copy)
+                    spot_count, mtf_count = tally(spot_rows), tally(mtf_rows)
+                    data = {
+                        "object_distance_mm": "infinity"
+                        if infinite
+                        else -lens.obj_depth,
+                        "sensor_shift_um": shift_um,
+                        "refocused_lens_path": copy_path,
+                        "counts": {
+                            "spot_rms": spot_count,
+                            "mtf_with_diffraction": mtf_count,
+                        },
+                        "worse": {
+                            "spot_rms": worse_spots,
+                            "mtf_with_diffraction": worse_mtf,
+                        },
+                        "spot_rms": spot_rows,
+                        "mtf_with_diffraction": mtf_rows,
+                        "full_field_deg": rfov_deg,
+                    }
+                    spot_text = (
+                        f"RMS spot radius is better at {spot_count['better']} of "
+                        f"{len(spot_rows)} fields and worse at {spot_count['worse']}"
+                    )
+                    if worse_spots:
+                        spot_text += ": " + "; ".join(
+                            f"{field_name(row)} {row['as_saved_um']:.3g} -> "
+                            f"{row['refocused_um']:.3g} um"
+                            for row in worse_spots[:3]
+                        )
+                    mtf_text = (
+                        f"MTF with diffraction is better in {mtf_count['better']} of "
+                        f"{len(mtf_rows)} values and worse in {mtf_count['worse']}"
+                    )
+                    if worse_mtf:
+                        mtf_text += "; largest losses: " + "; ".join(
+                            f"{field_name(row)} {row['orientation']} "
+                            f"{row['wavelength_nm']:g} nm at "
+                            f"{row['frequency_cycles_per_mm']:.4g} cycles/mm "
+                            f"{row['as_saved']:.2f} -> {row['refocused']:.2f}"
+                            for row in worse_mtf[:3]
+                        )
+                    summary = (
+                        f"Refocusing for an object at {where} moves the sensor "
+                        f"{shift_um:+.3g} um. {spot_text}. {mtf_text}. "
+                        + (
+                            "Refocusing is a trade-off here: report these losses "
+                            "with the gains. "
+                            if worse_spots or worse_mtf
+                            else ""
+                        )
+                        + "Label each number as saved or refocused. The refocused "
+                        f"copy is saved as {copy_path}; pass it as lens_path to "
+                        "measure it further, instead of editing a lens file."
+                    )
+                elif operation == "plot_psf_map":
+                    preview = run_dir / "psf_map.png"
+                    grid = settings["grid"]
+                    lens.draw_psf_map(
+                        grid=(grid, grid),
+                        ks=settings["kernel_size"],
+                        depth=lens.obj_depth,
+                        log_scale=settings["log_scale"],
+                        save_name=str(preview),
+                    )
+                    shrink_png(preview)
+                    artifacts["preview_png"] = str(preview)
+                    data = {
+                        "grid": [grid, grid],
+                        "kernel_size_px": settings["kernel_size"],
+                        "pixel_size_um": lens.pixel_size * 1000,
+                    }
+                    summary = (
+                        f"RGB geometric PSF map on a {grid} x {grid} grid of sensor "
+                        "positions, corner to corner (centre = on axis); each tile "
+                        f"is {settings['kernel_size']} pixels wide and the scale bar "
+                        "gives micrometres. For numbers, use analyze_spots, "
+                        "compute_psf or compute_mtf_fields."
                     )
                 else:
                     wavelength_nm = settings["wavelength_nm"]
@@ -1316,8 +1649,15 @@ def create_server(
         object_distance_mm: Distance | None = None,
         seed: Seed = 0,
         ray_aiming: RayAiming = False,
+        spot_diagram: Annotated[
+            bool,
+            Field(
+                strict=True,
+                description="Also return the spot diagram image at the same fields.",
+            ),
+        ] = False,
     ) -> ToolResult:
-        """Compute RGB spot radii in micrometres from axis to full meridional field, with ray throughput."""
+        """Compute RGB spot radii in micrometres from axis to full meridional field, with ray throughput; spot_diagram=true adds the spot diagram image."""
         return run(
             "analyze_spots",
             lens_path,
@@ -1325,6 +1665,98 @@ def create_server(
             object_distance_mm,
             ray_aiming,
             num_fields=num_fields,
+            spot_diagram=spot_diagram,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
+    )
+    def compare_refocus(
+        lens_path: LensPath | None = None,
+        num_fields: Annotated[
+            int,
+            Field(
+                ge=2,
+                le=9,
+                strict=True,
+                description="Fields evenly spaced from the axis to the sensor "
+                "corner, for spots and MTF alike.",
+            ),
+            Num,
+        ] = 5,
+        wavelengths_nm: Annotated[
+            list[Wavelength],
+            Field(
+                min_length=1,
+                max_length=4,
+                description="Wavelengths in nm; omitted uses the lens's RGB wavelengths.",
+            ),
+        ]
+        | None = None,
+        frequencies_cycles_per_mm: Annotated[
+            list[Frequency],
+            Field(
+                min_length=1,
+                max_length=8,
+                description="Frequencies (cycles/mm = lp/mm) to compare MTF at; "
+                "omitted uses the sensor Nyquist/4, /2 and /1.",
+            ),
+        ]
+        | None = None,
+        kernel_size: KernelSize = 64,
+        num_rays: RayCount = 8192,
+        object_distance_mm: Distance | None = None,
+        seed: Seed = 0,
+        ray_aiming: RayAiming = False,
+    ) -> ToolResult:
+        """Measure the file as saved and a copy refocused for the object distance at the same fields: spot RMS and MTF with diffraction per field, wavelength and orientation, every value that gets worse, and the saved copy's path."""
+        return run(
+            "compare_refocus",
+            lens_path,
+            seed,
+            object_distance_mm,
+            ray_aiming,
+            num_fields=num_fields,
+            wavelengths_nm=wavelengths_nm,
+            frequencies_cycles_per_mm=frequencies_cycles_per_mm,
+            kernel_size=kernel_size,
+            num_rays=num_rays,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(destructive_hint=False, open_world_hint=False)
+    )
+    def plot_psf_map(
+        lens_path: LensPath | None = None,
+        grid: Annotated[
+            int,
+            Field(
+                ge=3,
+                le=9,
+                strict=True,
+                description="PSFs per side of the square grid over the sensor.",
+            ),
+            Num,
+        ] = 5,
+        kernel_size: KernelSize = 64,
+        log_scale: Annotated[
+            bool,
+            Field(strict=True, description="Show each PSF in log scale."),
+        ] = False,
+        object_distance_mm: Distance | None = None,
+        seed: Seed = 0,
+        ray_aiming: RayAiming = False,
+    ) -> ToolResult:
+        """Plot the RGB geometric PSF map: a grid of PSFs across the whole sensor in one image."""
+        return run(
+            "plot_psf_map",
+            lens_path,
+            seed,
+            object_distance_mm,
+            ray_aiming,
+            grid=grid,
+            kernel_size=kernel_size,
+            log_scale=log_scale,
         )
 
     @mcp.tool(

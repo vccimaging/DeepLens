@@ -33,7 +33,7 @@ types inferred from spots and MTF are fine if you say they are inferred.
 
 | Task | Use |
 | --- | --- |
-| Quick look: properties, layout, spot, PSF, MTF, distortion and lateral colour of an existing file | MCP tools `inspect_lens`, `plot_layout`, `analyze_spots`, `compute_psf`, `compute_mtf`, `compute_mtf_fields`, `compute_distortion`, if connected |
+| Quick look: properties, layout, spot (and spot diagram), PSF and PSF map, MTF, distortion and lateral colour, refocus trade-off of an existing file | MCP tools `inspect_lens`, `plot_layout`, `analyze_spots`, `compute_psf`, `plot_psf_map`, `compute_mtf`, `compute_mtf_fields`, `compute_distortion`, `compare_refocus`, if connected |
 | Design a lens to a spec (targets and limits) | The design loop, section 5 |
 | Start from a prescription you write or transcribe (infrared, immersion, windows, prisms, a paper's lens) | Python, recipe E |
 | One optimization run: refine a lens, or one round of the loop | Python, recipe A, on a GPU |
@@ -63,8 +63,11 @@ To say which aberrations dominate, measure before naming them. First check
 focus: `inspect_lens` `focus` gives the sensor's offset from best focus at the
 analysis object distance (the criterion `refocus()` uses) and the depth of
 focus. Beyond it, results include defocus, but refocusing can sharpen some
-fields and blur others: say so, and before attributing blur to either, save a
-copy after `lens.refocus(foc_dist=...)` and measure both. MCP
+fields and blur others. Before attributing blur to either, or recommending a
+refocus, call MCP `compare_refocus` (in Python, measure a copy after
+`lens.refocus(foc_dist=...)` the same way): it lists every spot and MTF value
+that gets worse, which you report with the gains, and saves the refocused
+copy for the other tools. Never refocus by editing a file's header. MCP
 `compute_mtf_fields` gives MTF at several fields and every RGB wavelength in
 one call. On axis, if one wavelength is much sharper, the blur is mainly axial
 colour, not spherical aberration or defocus, which soften all wavelengths
@@ -79,14 +82,14 @@ wavelength and field; keep the two states in separate tables and never present
 a copy's numbers as the saved lens's. Each MCP result's `lens_state` gives
 the file it measured and the sensor's offset from best focus (near 0 for a
 refocused copy). Distortion against f tan(theta) and lateral colour move with
-the sensor too: `compute_distortion` reports both the file as saved
-(`as_saved`) and refocused for infinity (`refocused_for_infinity`), so quote
-the block that matches the state you describe. For a statement across
+the sensor too: `compute_distortion` states both the file as saved and the
+lens refocused for infinity in its summary, so quote each number under its
+state. For a statement across
 fields, wavelengths or frequencies ("every field is under X", "peaks at 0.5
 field"), quote `compute_mtf_fields` or `analyze_spots` `bounds`, or the
 `compute_distortion` ranges, which give the extremes and where they occur,
 rather than scanning rows. Count
-elements with `inspect_lens` (`element_count`), not
+elements with `inspect_lens` or `plot_layout` (`element_count`), not
 from the layout image, and recompute the diffraction cutoff and Airy radius
 for any other F-number you discuss; both scale with it.
 
@@ -118,8 +121,11 @@ prescription you write by hand (recipe E: the JSON format, surface types,
 materials and an infrared example are there) prepared with
 `start_from_example.py --start`. This skill documents everything a start
 needs, so do not read the DeepLens source for a design brief, and do not
-write your own tracer, solver, or optimizer. `optimize_lens.py` refuses CPU
-runs longer than 20 iterations; a smoke test does not improve a design. If
+write your own tracer, solver, or optimizer. The file you deliver must be
+the one recipe D last checked: after any hand edit, run `--start` and the
+check again, and quote the numbers from that check. `optimize_lens.py`
+refuses CPU runs longer than 20 iterations; a smoke test does not improve a
+design. If
 about 15 tool calls pass without a deliverable, deliver what you have and
 say what is missing.
 

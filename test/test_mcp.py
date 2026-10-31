@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import io
 import json
 import math
 import os
@@ -75,9 +76,12 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                         "compute_mtf",
                         "compute_mtf_fields",
                         "compute_distortion",
+                        "compare_refocus",
+                        "plot_psf_map",
                         "generate_camera_rays",
                     }
                     assert "compute_distortion" in initialization.instructions
+                    assert "compare_refocus" in initialization.instructions
                     assert "lens state" in initialization.instructions
                     psf_schema = tools["compute_psf"].input_schema
                     assert "lens_path" not in psf_schema.get("required", [])
@@ -106,6 +110,20 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                             "num_rays": 1024,
                             "seed": 23,
                         },
+                        "compare_refocus": {
+                            "lens_path": "lens.json",
+                            "num_fields": 2,
+                            "wavelengths_nm": [550.0],
+                            "kernel_size": 16,
+                            "num_rays": 1024,
+                            "seed": 23,
+                        },
+                        "plot_psf_map": {
+                            "lens_path": "lens.json",
+                            "grid": 3,
+                            "kernel_size": 16,
+                            "seed": 23,
+                        },
                     }
                     for name, arguments in requests.items():
                         result = await client.call_tool(name, arguments)
@@ -124,6 +142,7 @@ def test_stdio_tools_artifacts_and_numerical_parity(tmp_path):
                             "analyze_spots",
                             "compute_mtf_fields",
                             "compute_distortion",
+                            "compare_refocus",
                         }:
                             assert payload["metadata"]["field_convention"]
                         text = next(
@@ -407,7 +426,7 @@ def test_focus_offset_is_reported(tmp_path):
     assert focus["criterion"]
     assert any(
         "behind best focus for an object at infinity" in w
-        and 'refocus(foc_dist=float("inf"))' in w
+        and "call compare_refocus" in w
         and "sharpen some fields and blur others" in w
         for w in shipped["warnings"]
     )
@@ -582,6 +601,84 @@ def test_distortion_and_lateral_colour(tmp_path):
     assert moved["distortion_range_percent"]["min"]["value"] < low["value"] - 0.3
     assert moved["max_abs_lateral_color_um"] > data["max_abs_lateral_color_um"]
     assert Path(tmp_path / "lens.json").read_bytes() == Path(source).read_bytes()
+    # The summary states both, as saved first, with lateral colour against the
+    # Airy radius (6.6 um is about 3.3 Airy radii, not 2).
+    airy = result["data"]["airy_radius_um"]
+    for block in (data, moved):
+        assert block["max_lateral_color_airy_radii"] == pytest.approx(
+            block["max_abs_lateral_color_um"] / airy
+        )
+    summary = result["summary"]
+    saved_text = f"As saved: distortion {low['value']:+.3g}% at relative field 1"
+    assert saved_text in summary
+    assert summary.index(saved_text) < summary.index("Refocused for infinity")
+    assert f"({data['max_lateral_color_airy_radii']:.2g} Airy radii" in summary
+    assert 3.2 < data["max_lateral_color_airy_radii"] < 3.4
+
+
+def test_compare_refocus_lists_what_gets_worse(tmp_path):
+    """One call measures the file and a refocused copy at the same fields and names the losses."""
+    source = "datasets/lenses/cellphone/cellphone68deg.json"
+    (tmp_path / "lens.json").write_bytes(Path(source).read_bytes())
+    server = create_server(tmp_path)
+
+    def call(name, **arguments):
+        return asyncio.run(
+            server.call_tool(name, {"object_distance_mm": 1e9, **arguments})
+        ).structured_content
+
+    result = call("compare_refocus")
+    data = result["data"]
+    assert data["object_distance_mm"] == "infinity"
+    assert data["sensor_shift_um"] == pytest.approx(
+        -data["lens_state"]["sensor_offset_um"]
+    )  # about -24 um
+    spots = data["spot_rms"]
+    assert [row["relative_field"] for row in spots] == [0.0, 0.25, 0.5, 0.75, 1.0]
+    # The as-saved column is analyze_spots's measurement at the same fields.
+    fields = call("analyze_spots", num_fields=5)["data"]["fields"]
+    assert [row["as_saved_um"] for row in spots] == [
+        field["rms_radius_um"] for field in fields.values()
+    ]
+    # Refocusing sharpens the axis but blurs the 0.5 field, 6.6 -> 7.7 um.
+    middle = spots[2]
+    assert spots[0]["verdict"] == "better"
+    assert middle["verdict"] == "worse"
+    assert middle["refocused_um"] > middle["as_saved_um"] + 0.5
+    assert data["worse"]["spot_rms"] == [middle]
+    assert (
+        f"relative field 0.5 ({middle['object_angle_deg']:.3g} deg) "
+        f"{middle['as_saved_um']:.3g} -> {middle['refocused_um']:.3g} um"
+    ) in result["summary"]
+    assert "trade-off" in result["summary"]
+
+    rows = data["mtf_with_diffraction"]
+    assert len(rows) == 5 * 3 * 2 * 3  # fields x RGB x orientations x frequencies
+    counts = data["counts"]["mtf_with_diffraction"]
+    assert sum(counts.values()) == len(rows)
+    assert counts["worse"] > 0 and counts["better"] > 0
+    worse = data["worse"]["mtf_with_diffraction"]
+    assert len(worse) == counts["worse"]
+    assert all(row["change"] < -0.01 for row in worse)
+    assert [row["change"] for row in worse] == sorted(row["change"] for row in worse)
+    # The as-saved column is also compute_mtf_fields's measurement (rounded).
+    reference = call("compute_mtf_fields", relative_fields=[0.0, 0.25, 0.5, 0.75, 1.0])
+    expected = [
+        round(value[f"{orientation}_with_diffraction"], 4)
+        for row in reference["data"]["rows"]
+        for value in row["at_frequencies"]
+        for orientation in ("tangential", "sagittal")
+    ]
+    assert [row["as_saved"] for row in rows] == expected
+
+    # The copy is saved for the other tools and reads as in focus; the file is
+    # unchanged.
+    copy = data["refocused_lens_path"]
+    assert copy.startswith(".deeplens-mcp/") and copy.endswith("refocused.json")
+    focus = call("inspect_lens", lens_path=copy)["data"]["focus"]
+    assert abs(focus["sensor_offset_um"]) < focus["depth_of_focus_um"] / 4
+    assert copy in result["summary"]
+    assert (tmp_path / "lens.json").read_bytes() == Path(source).read_bytes()
 
 
 def test_mtf_fields_reports_bounds_across_fields_and_wavelengths(tmp_path):
@@ -651,6 +748,64 @@ def test_numbers_sent_as_text_and_element_counts(tmp_path):
     assert (data["element_count"], data["group_count"]) == (6, 6)
     assert data["stop_surface_index"] == 0
     assert data["surface_types"] == {"Aperture": 1, "Aspheric": 12}
+    # The layout states the same counts, so nobody counts them off the image.
+    layout = asyncio.run(
+        server.call_tool("plot_layout", {"lens_path": "lens.json"})
+    ).structured_content
+    counts = ("surface_count", "element_count", "group_count")
+    assert {key: layout["data"][key] for key in counts} == {
+        key: data[key] for key in counts
+    }
+    assert ": 6 elements in 6 groups, 13 surfaces" in layout["summary"]
+
+
+WATER_SINGLET = {
+    "primary_wvln": 0.587,
+    "wvln_rgb": [0.656, 0.587, 0.486],
+    "obj_depth": -1e8,
+    "r_sensor": 2.0,
+    "sensor_res": [500, 500],
+    "surfaces": [
+        {"type": "Aperture", "r": 5.0, "d_next": 1.0},
+        {"type": "Spheric", "r": 6.0, "roc": 51.68, "d_next": 4.0, "mat2": "n-bk7"},
+        {"type": "Spheric", "r": 6.0, "roc": -51.68, "d_next": 97.0, "mat2": "h2o"},
+    ],
+}
+
+
+def test_immersion_medium_and_flipped_radii(tmp_path):
+    """Water before the sensor is no element; a singlet with flipped radii gets a usable refusal."""
+    (tmp_path / "water.json").write_text(json.dumps(WATER_SINGLET))
+    flipped = json.loads(json.dumps(WATER_SINGLET))
+    flipped["surfaces"][1]["roc"], flipped["surfaces"][2]["roc"] = -51.68, 51.68
+    flipped["surfaces"][2]["mat2"] = "air"
+    (tmp_path / "flipped.json").write_text(json.dumps(flipped))
+    server = create_server(tmp_path)
+    data = asyncio.run(
+        server.call_tool("inspect_lens", {"lens_path": "water.json"})
+    ).structured_content["data"]
+    assert (data["element_count"], data["group_count"]) == (1, 1)
+    with pytest.raises(ToolError, match="radius sign or the surface order"):
+        asyncio.run(server.call_tool("inspect_lens", {"lens_path": "flipped.json"}))
+
+
+def test_spot_diagram_and_psf_map_images(tmp_path):
+    """Spot diagrams and PSF maps come back inline, downscaled from 300 dpi."""
+    from PIL import Image
+
+    source = Path("datasets/lenses/cellphone/cellphone68deg.json")
+    (tmp_path / "lens.json").write_bytes(source.read_bytes())
+    server = create_server(tmp_path)
+    plain = asyncio.run(server.call_tool("analyze_spots", {"num_fields": 9}))
+    assert not any(item.type == "image" for item in plain.content)
+    for name, arguments in (
+        ("analyze_spots", {"num_fields": 9, "spot_diagram": True}),
+        ("plot_psf_map", {"grid": 3, "kernel_size": 32}),
+    ):
+        result = asyncio.run(server.call_tool(name, arguments))
+        image = next(item for item in result.content if item.type == "image")
+        with Image.open(io.BytesIO(base64.b64decode(image.data))) as png:
+            assert max(png.size) == 2000  # saved wider at 300 dpi
 
 
 def test_invalid_optical_results_are_not_reported_as_perfect(tmp_path, monkeypatch):
