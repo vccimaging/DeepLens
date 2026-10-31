@@ -602,7 +602,7 @@ def test_mtf_fields_reports_bounds_across_fields_and_wavelengths(tmp_path):
     single = asyncio.run(
         server.call_tool("compute_mtf", {"wavelength_nm": 656.0})
     ).structured_content["data"]["at_frequencies"]
-    assert rows[0]["at_frequencies"] == pytest.approx(single, rel=1e-12)
+    assert rows[0]["at_frequencies"] == single
     nyquist = data["sensor_nyquist_cycles_per_mm"]
     for k, entry in enumerate(data["bounds"]):
         for label, suffix in (
