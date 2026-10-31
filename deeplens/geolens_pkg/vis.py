@@ -357,8 +357,9 @@ class GeoLensVis:
         for i, s in enumerate(self.surfaces):
             s.draw_widget(ax, d=self.surf_d(i).item())
 
-        # Connect two surfaces
-        for i in range(len(self.surfaces)):
+        # Connect two surfaces. The last surface's mat2 is the medium before
+        # the sensor (non-air for immersion), with no next surface to join.
+        for i in range(len(self.surfaces) - 1):
             if self.surfaces[i].mat2.n > 1.1:
                 s_prev = self.surfaces[i]
                 s = self.surfaces[i + 1]

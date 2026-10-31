@@ -114,3 +114,38 @@ def test_create_barrier_runs(sample_cellphone_lens, tmp_path):
     out = str(tmp_path / "barrier.png")
     sample_cellphone_lens.create_barrier(filename=out)
     assert os.path.exists(out)
+
+
+def test_immersion_lens_draws_analyzes_and_optimizes(tmp_path):
+    """With a non-air medium before the sensor (last surface mat2 = h2o),
+    draw_lens_2d joined the last surface to surfaces[i + 1] -> IndexError, so
+    draw_layout, analysis() and optimize() all crashed at their first plot."""
+    import json
+
+    import matplotlib
+
+    from deeplens import GeoLens
+
+    matplotlib.use("Agg")
+    prescription = {
+        "primary_wvln": 0.587,
+        "wvln_rgb": [0.656, 0.587, 0.486],
+        "obj_depth": -1e8,
+        "r_sensor": 2.0,
+        "sensor_res": [500, 500],
+        "surfaces": [
+            {"type": "Aperture", "r": 5.0, "d_next": 1.0},
+            {"type": "Spheric", "r": 6.0, "roc": 51.68, "d_next": 4.0, "mat2": "n-bk7"},
+            {"type": "Spheric", "r": 6.0, "roc": -51.68, "d_next": 97.0, "mat2": "h2o"},
+        ],
+    }
+    path = tmp_path / "immersion.json"
+    path.write_text(json.dumps(prescription))
+    lens = GeoLens(filename=str(path))
+    assert lens.surfaces[-1].mat2.get_name() == "h2o"
+
+    lens.draw_layout(str(tmp_path / "layout.png"))
+    lens.analysis(save_name=str(tmp_path / "lens"))
+    lens.optimize(iterations=2, test_per_iter=1, result_dir=str(tmp_path / "opt"))
+    assert (tmp_path / "layout.png").exists()
+    assert (tmp_path / "opt" / "iter2.json").exists()
