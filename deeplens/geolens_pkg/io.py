@@ -119,7 +119,8 @@ class GeoLensIO:
 
         Parses STANDARD and EVENASPH surface types, glass materials, field
         definitions (YFLN, in degrees), and entrance pupil settings
-        (ENPD/FLOA). Populates `self.surfaces`, `self.d_sensor` [mm],
+        (ENPD/FLOA; any other aperture type, e.g. FNUM, floats the pupil on
+        the stop). Populates `self.surfaces`, `self.d_sensor` [mm],
         `self.r_sensor` [mm], `self.enpd`, `self.float_enpd`, and
         `self.rfov_eff` [rad].
 
@@ -151,6 +152,10 @@ class GeoLensIO:
                         f"Unsupported Zemax length unit {declared!r}; only MM is supported."
                     )
                 break
+
+        # Without ENPD (e.g. an FNUM aperture), the stop sets the pupil.
+        self.enpd = None
+        self.float_enpd = True
 
         # Iterate through the lines and extract SURF dict
         surfs_dict = {}
@@ -436,9 +441,11 @@ SURF 0
         `ai = [a4, ..., a20]`), entrance pupil diameter (EPD), field angles
         (YAN, in degrees), aperture stop (STO, on an air gap or a refractive
         surface), and the image surface (SI). Lines ending in `&` continue on
-        the next line. Populates `self.surfaces`,
-        `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`, `self.hfov`
-        [deg], and `self.rfov_eff` [rad]. Progress is printed to stdout.
+        the next line. A file without EPD (e.g. one that gives FNO) floats
+        the pupil on the stop. Populates `self.surfaces`,
+        `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
+        `self.float_enpd`, `self.hfov` [deg], and `self.rfov_eff` [rad].
+        Progress is printed to stdout.
 
         Args:
             filename (str, optional): Path to the .seq file. Both UTF-8 and
@@ -472,6 +479,9 @@ SURF 0
         current_surface = {}
         surface_index = 0
         global_diameter = None
+        # Without EPD (e.g. an FNO aperture), the stop sets the pupil.
+        self.enpd = None
+        self.float_enpd = True
 
         print("Beginning to parse surface data...\n")
 

@@ -433,3 +433,48 @@ class TestCrossFormat:
         lens2 = GeoLens()
         lens2.read_lens_zmx(zmx_path)
         assert len(lens2.surfaces) > 0
+
+    @pytest.mark.parametrize(
+        "suffix, text",
+        [
+            (
+                ".seq",
+                "RDM\nFNO 4\nYAN 0 10\nSO 0.0 1e10\n"
+                "S 50.0 4.0 N-BK7\n  CIR 6\nS 0.0 95.0\n  STO\n  CIR 4\n"
+                "SI 0.0 0.0\n  CIR 5\nGO\n",
+            ),
+            (
+                ".zmx",
+                "VERS 190513 80 123457 L123457\nMODE SEQ\nNAME fnum\n"
+                "UNIT MM X W X CM MR CPMM\nFNUM 4 0\nYFLN 0 7 9.9\n"
+                "SURF 0\n  TYPE STANDARD\n  CURV 0.0\n  DISZ INFINITY\n"
+                "SURF 1\n  TYPE STANDARD\n  CURV 0.02\n  DISZ 4\n"
+                '  GLAS N-BK7 0 0 1.5 40\n  DIAM 6 1 0 0 1 ""\n'
+                "SURF 2\n  STOP\n  TYPE STANDARD\n  CURV 0.0\n  DISZ 95\n"
+                '  DIAM 4 1 0 0 1 ""\n'
+                'SURF 3\n  TYPE STANDARD\n  CURV 0.0\n  DISZ 0\n  DIAM 5 1 0 0 1 ""\n',
+            ),
+        ],
+    )
+    def test_lens_without_pupil_diameter_floats_and_writes(
+        self, suffix, text, test_output_dir
+    ):
+        """A Code V FNO or Zemax FNUM lens floats its pupil and can be saved.
+
+        Regression: the readers set ``float_enpd`` only from EPD (Code V) or
+        ENPD/FLOA (Zemax), so every writer raised AttributeError on such a lens.
+        """
+        from deeplens import GeoLens
+
+        path = Path(test_output_dir) / f"no_pupil_diameter{suffix}"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+        assert lens.float_enpd
+        assert lens.enpd is None
+
+        for out_suffix in (".json", ".zmx", ".seq"):
+            out = path.with_name(f"{path.stem}_{suffix[1:]}_out{out_suffix}")
+            getattr(lens, f"write_lens_{out_suffix[1:]}")(str(out))
+            assert float(GeoLens(filename=str(out)).foclen) == pytest.approx(
+                float(lens.foclen), rel=1e-4
+            )
