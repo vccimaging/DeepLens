@@ -383,7 +383,7 @@ ENVD 2.0E+1 1 0
 GFAC 0 0
 GCAT {" ".join(sorted(gcat))}
 XFLN 0. 0. 0.
-YFLN 0.0 {0.707 * self.rfov_eff * 57.3} {0.99 * self.rfov_eff * 57.3}
+YFLN 0.0 {0.707 * math.degrees(self.rfov_eff)} {0.99 * math.degrees(self.rfov_eff)}
 WAVL {self.wvln_rgb[2]:.7f} {self.wvln_rgb[1]:.7f} {self.wvln_rgb[0]:.7f}
 RAIM 0 0 1 1 0 0 0 0 0
 PUSH 0 0 0 0 0 0
@@ -842,7 +842,7 @@ SURF 0
     WTW   1 2 1
     INI   '   '
     XAN   0.0 0.0 0.0
-    YAN   0.0  {0.707 * self.rfov_eff * 57.3} {0.99 * self.rfov_eff * 57.3}
+    YAN   0.0  {0.707 * math.degrees(self.rfov_eff)} {0.99 * math.degrees(self.rfov_eff)}
     WTF   1.0 1.0 1.0
     VUY   0.0 0.0 0.0
     VLY   0.0 0.0 0.0
@@ -851,19 +851,16 @@ SURF 0
     """
 
         lens_seq_str = head_str
-        previous_material = "air"
 
-        for i, surf in enumerate(self.surfaces):
+        for surf in self.surfaces:
             d_next = float(surf.d_next)
 
             current_material = getattr(surf, "mat2", "air")
 
             if current_material is None or current_material == "air":
                 material_str = ""
-                material_name = "air"
             elif isinstance(current_material, str):
                 material_str = f" {current_material.upper()}"
-                material_name = current_material
             else:
                 material_name = getattr(current_material, "name", str(current_material))
                 material_str = f" {material_name.upper()}"
@@ -876,7 +873,6 @@ SURF 0
                 surf_str += "  STO\n"
                 surf_str += f"  CIR {surf.r}\n"
                 lens_seq_str += surf_str
-                previous_material = "air"
                 continue
 
             # Writing any other type as its base sphere would drop its shape.
@@ -925,7 +921,6 @@ SURF 0
                 surf_str += f"  CIR {surf.r}\n"
 
             lens_seq_str += surf_str
-            previous_material = material_name
 
         sensor_str = f"SI    0.0 0.0\n"
         sensor_str += f"  CIR {self.r_sensor}\n"
