@@ -258,6 +258,37 @@ class TestSEQIO:
         with pytest.raises(ValueError, match=r"image surface.*\bSI\b"):
             GeoLens(filename=str(output))
 
+    def test_surface_that_cannot_be_built_raises(self, test_output_dir):
+        """A surface the reader cannot build raises instead of being dropped.
+
+        Regression: an unknown glass printed a traceback and dropped the
+        surface, so the doublet below loaded as a single lens, and a surface
+        with neither CIR nor EPD failed on formatting ``None``.
+        """
+        from deeplens import GeoLens
+
+        head = "RDM\nEPD 8.0\nYAN 0 10\nSO 0.0 1e10\n"
+        tail = "SI 0.0 0.0\n  CIR 5\nGO\n"
+        unknown_glass = (
+            head + "S 50.0 4.0 N-BK7\n  CIR 6\nS -50.0 10.0\n  CIR 6\n"
+            "S 40.0 4.0 NOT-A-GLASS\n  CIR 6\nS -40.0 30.0\n  CIR 6\n" + tail
+        )
+        no_semi_aperture = (
+            head.replace("EPD 8.0", "FNO 4")
+            + "S 50.0 4.0 N-BK7\nS -50.0 45.0\n  CIR 6\n"
+            + tail
+        )
+
+        path = Path(test_output_dir) / "seq_unknown_glass.seq"
+        path.write_text(unknown_glass, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match="not-a-glass"):
+            GeoLens(filename=str(path))
+
+        path = Path(test_output_dir) / "seq_no_semi_aperture.seq"
+        path.write_text(no_semi_aperture, encoding="utf-8")
+        with pytest.raises(ValueError, match=r"surface 1 has no CIR"):
+            GeoLens(filename=str(path))
+
     def test_inline_comment_and_separator_are_not_glasses(self, test_output_dir):
         """``!`` comments and ``;`` command separators are not glass names.
 

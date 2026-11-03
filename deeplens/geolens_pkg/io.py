@@ -446,6 +446,11 @@ SURF 0
 
         Returns:
             self (GeoLens): The updated lens (for chaining).
+
+        Raises:
+            ValueError: If the file has no image surface (SI), or a surface has
+                no CIR semi-aperture and the file no EPD to default it to.
+            NotImplementedError: If a glass is not in the material catalogs.
         """
         print(f"\n{'=' * 60}")
         print(f"Start reading CODE V file: {filename}")
@@ -457,13 +462,9 @@ SURF 0
                 lines = file.readlines()
             print(f"File read successfully (UTF-8)")
         except UnicodeDecodeError:
-            try:
-                with open(filename, "r", encoding="latin-1") as file:
-                    lines = file.readlines()
-                print(f"File read successfully (Latin-1)")
-            except Exception as e:
-                print(f"Failed to read file: {e}")
-                return self
+            with open(filename, "r", encoding="latin-1") as file:
+                lines = file.readlines()
+            print(f"File read successfully (Latin-1)")
         print(f"Total lines: {len(lines)}\n")
 
         # ============ Step 1: Parse file structure ============
@@ -709,66 +710,63 @@ SURF 0
                 current_material = current_material.lower()
 
             c = surf.get("curvature", 0.0)
-            r = surf.get("diameter", 10.0)
+            r = surf.get("diameter")
             d_next = surf.get("thickness", 0.0)
             is_stop = surf.get("is_stop", False)
+            if r is None:
+                raise ValueError(
+                    f"Code V surface {surf_idx} has no CIR semi-aperture, and the "
+                    "file has no EPD to default it to."
+                )
 
             print(f"   C={c:.6f}, R_aperture={r:.4f}, T={d_next:.4f}")
             print(f"   Material: {previous_material} → {current_material}")
             print(f"   is_stop={is_stop}")
 
-            # Create surface object
+            # Create surface object. A surface that cannot be built (e.g. an
+            # unknown glass) raises, rather than leaving a lens without it.
             created = None
-            try:
-                # Case 1: pure aperture (air on both sides + STO flag)
-                if is_stop and current_material == "air" and previous_material == "air":
-                    created = Aperture(r=r, d_next=d_next)
-                    print(f"   Created pure aperture: Aperture(r={r:.4f}, d={d:.4f})")
+            # Case 1: pure aperture (air on both sides + STO flag)
+            if is_stop and current_material == "air" and previous_material == "air":
+                created = Aperture(r=r, d_next=d_next)
+                print(f"   Created pure aperture: Aperture(r={r:.4f}, d={d:.4f})")
 
-                # Case 2: refractive surface (material change)
-                elif current_material != previous_material:
-                    if surf_type == "STANDARD":
-                        created = Spheric(
-                            c=c, r=r, d_next=d_next, mat2=current_material
-                        )
-                        status = " (stop surface)" if is_stop else ""
+            # Case 2: refractive surface (material change)
+            elif current_material != previous_material:
+                if surf_type == "STANDARD":
+                    created = Spheric(c=c, r=r, d_next=d_next, mat2=current_material)
+                    status = " (stop surface)" if is_stop else ""
+                    print(
+                        f"   Created spherical surface{status}: Spheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, mat2='{current_material}')"
+                    )
+
+                elif surf_type == "ASPHERIC":
+                    k = surf.get("conic", 0.0)
+                    asph_coeffs = surf.get("asph_coeffs", {})
+
+                    # Code V's A-H, J are the ρ⁴ to ρ²⁰ terms, the same
+                    # orders as Aspheric's ai = [a4, a6, ..., a20].
+                    ai = [asph_coeffs.get(key, 0.0) for key in "ABCDEFGHJ"]
+
+                    created = Aspheric(
+                        c=c,
+                        r=r,
+                        d_next=d_next,
+                        ai=ai,
+                        k=k,
+                        mat2=current_material,
+                    )
+                    status = " (stop surface)" if is_stop else ""
+                    print(
+                        f"   Created aspheric surface{status}: Aspheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, k={k}, mat2='{current_material}')"
+                    )
+                    if any(ai):
                         print(
-                            f"   Created spherical surface{status}: Spheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, mat2='{current_material}')"
+                            f"      Aspheric coefficients: A={ai[0]:.2e}, B={ai[1]:.2e}, C={ai[2]:.2e}, D={ai[3]:.2e}"
                         )
 
-                    elif surf_type == "ASPHERIC":
-                        k = surf.get("conic", 0.0)
-                        asph_coeffs = surf.get("asph_coeffs", {})
-
-                        # Code V's A-H, J are the ρ⁴ to ρ²⁰ terms, the same
-                        # orders as Aspheric's ai = [a4, a6, ..., a20].
-                        ai = [asph_coeffs.get(key, 0.0) for key in "ABCDEFGHJ"]
-
-                        created = Aspheric(
-                            c=c,
-                            r=r,
-                            d_next=d_next,
-                            ai=ai,
-                            k=k,
-                            mat2=current_material,
-                        )
-                        status = " (stop surface)" if is_stop else ""
-                        print(
-                            f"   Created aspheric surface{status}: Aspheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, k={k}, mat2='{current_material}')"
-                        )
-                        if any(ai):
-                            print(
-                                f"      Aspheric coefficients: A={ai[0]:.2e}, B={ai[1]:.2e}, C={ai[2]:.2e}, D={ai[3]:.2e}"
-                            )
-
-                else:
-                    print(f"   Skipped (same material on both sides and no stop flag)")
-
-            except Exception as e:
-                print(f"   Failed to create surface: {e}")
-                import traceback
-
-                traceback.print_exc()
+            else:
+                print(f"   Skipped (same material on both sides and no stop flag)")
 
             if created is not None:
                 if pending_gap != 0.0 and self.surfaces:
