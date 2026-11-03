@@ -807,18 +807,23 @@ SURF 0
     def write_lens_seq(self, filename="./test.seq"):
         """Write the lens to a Code V .seq sequential file.
 
-        Exports refractive surfaces (spheric, and aspheric with conic K and
-        the 4th- to 20th-order coefficients A-H, J), pure apertures as `STO`
-        air surfaces, the `STO` flag of a refractive stop, materials, field
-        angles (YAN at 0, 0.707, and 0.99 of the effective half-FoV, in
-        degrees), entrance pupil diameter (for a floating pupil, the paraxial
-        one the stop gives), and the image surface in Code V format.
+        Exports refractive surfaces (spheric, flat `Plane`, and aspheric with
+        conic K and the 4th- to 20th-order coefficients A-H, J), pure
+        apertures as `STO` air surfaces, the `STO` flag of a refractive stop,
+        materials, field angles (YAN at 0, 0.707, and 0.99 of the effective
+        half-FoV, in degrees), entrance pupil diameter (for a floating pupil,
+        the paraxial one the stop gives), and the image surface in Code V
+        format.
 
         Args:
             filename (str, optional): Output file path. Defaults to './test.seq'.
 
         Returns:
             self (GeoLens): The updated lens (for chaining).
+
+        Raises:
+            NotImplementedError: If the lens has a surface type the writer
+                cannot express, e.g. `QTypeFreeform`, `Cubic` or `ThinLens`.
         """
 
         import datetime
@@ -874,7 +879,13 @@ SURF 0
                 previous_material = "air"
                 continue
 
-            is_aspheric = surf.__class__.__name__ == "Aspheric"
+            # Writing any other type as its base sphere would drop its shape.
+            surf_type = surf.__class__.__name__
+            if surf_type not in ("Spheric", "Aspheric", "Plane"):
+                raise NotImplementedError(
+                    f"Code V export does not support {surf_type} surfaces."
+                )
+            is_aspheric = surf_type == "Aspheric"
             is_stop_surface = getattr(surf, "is_aperture", False)
 
             if is_aspheric:
@@ -899,7 +910,8 @@ SURF 0
                     surf_str += f"  {key}   {coeff:.16e}\n"
 
             else:
-                if abs(surf.c) > 1e-10:
+                # A Plane has no curvature attribute.
+                if surf_type == "Spheric" and abs(surf.c) > 1e-10:
                     radius = 1.0 / surf.c
                 else:
                     radius = 0.0

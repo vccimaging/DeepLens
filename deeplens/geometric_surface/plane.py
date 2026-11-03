@@ -244,3 +244,32 @@ class Plane(Surface):
         }
 
         return surf_dict
+
+    def zmx_str(self, surf_idx, d_next):
+        """Format the plane as a Zemax STANDARD surface block with zero curvature.
+
+        Args:
+            surf_idx (int): Surface index in the Zemax file.
+            d_next (torch.Tensor): Axial distance to the next surface [mm],
+                scalar tensor.
+
+        Returns:
+            zmx_str (str): Multi-line Zemax surface description.
+
+        Raises:
+            NotImplementedError: For a subclass that is not a flat refracting
+                surface (e.g. `Mirror` or `ThinLens`); `Aperture` overrides it.
+        """
+        if type(self) is not Plane:
+            return super().zmx_str(surf_idx, d_next)
+
+        glas_str = ""
+        if self.mat2.get_name() != "air":
+            glas_str = f"    GLAS {self.mat2.zmx_glass()}\n"
+        zmx_str = f"""SURF {surf_idx}
+    TYPE STANDARD
+    CURV 0.0
+    DISZ {d_next.item()}
+{glas_str}    DIAM {self.r} 1 0 0 1 ""
+"""
+        return zmx_str

@@ -117,6 +117,14 @@ class TestZMXIO:
         assert len(diam_lines) == 1, f"Expected one DIAM line, got: {surf_str!r}"
         assert "2.5" in diam_lines[0]
 
+    def test_plane_subclasses_do_not_export_as_flat_surfaces(self):
+        """``Mirror`` and ``ThinLens`` do not inherit the flat ``Plane`` export."""
+        from deeplens.geometric_surface import Mirror, ThinLens
+
+        for surf in (Mirror(r=2.0, d_next=1.0), ThinLens(r=2.0, d_next=1.0)):
+            with pytest.raises(NotImplementedError, match=type(surf).__name__):
+                surf.zmx_str(surf_idx=1, d_next=torch.tensor(5.0))
+
     def test_zmx_aperture_size_roundtrip(self, sample_cellphone_lens, test_output_dir):
         """Aperture semi-diameter must survive a .zmx write/read round-trip."""
         from deeplens import GeoLens
@@ -418,9 +426,59 @@ class TestSEQIO:
         )
         assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
 
+    @pytest.mark.parametrize("surf_type", ["QTypeFreeform", "ThinLens"])
+    def test_unsupported_surface_type_is_rejected(
+        self, surf_type, lenses_dir, test_output_dir
+    ):
+        """A surface Code V export cannot express raises instead of becoming a sphere.
+
+        Regression: every type but ``Aperture`` and ``Aspheric`` was written as
+        the sphere of its ``c``, so a Q-type freeform silently lost its
+        departure, and a ``ThinLens`` (no ``c``) raised AttributeError.
+        """
+        from deeplens import GeoLens
+        from deeplens.geometric_surface import QTypeFreeform, ThinLens
+
+        lens = GeoLens(filename=os.path.join(lenses_dir, "camera/rf50mm_f1.8.json"))
+        last = lens.surfaces[-1]
+        if surf_type == "QTypeFreeform":
+            surf = QTypeFreeform(
+                r=last.r,
+                d_next=float(last.d_next),
+                c=float(last.c),
+                k=0.0,
+                qm=[1e-3],
+                mat2="air",
+            )
+        else:
+            surf = ThinLens(r=last.r, d_next=float(last.d_next), f=50.0)
+        lens.surfaces[-1] = surf
+
+        path = Path(test_output_dir) / f"seq_unsupported_{surf_type}.seq"
+        with pytest.raises(NotImplementedError, match=surf_type):
+            lens.write_lens_seq(str(path))
+
 
 class TestCrossFormat:
     """Tests for cross-format conversion."""
+
+    @pytest.mark.parametrize("suffix", [".zmx", ".seq"])
+    def test_plane_surface_exports(self, suffix, lenses_dir, test_output_dir):
+        """A lens with a flat ``Plane`` surface writes and reads back.
+
+        Regression: ``Plane`` had no ``zmx_str`` and ``write_lens_seq`` read its
+        missing ``c``, so no bundled pancake lens could be saved as either.
+        """
+        from deeplens import GeoLens
+
+        lens = GeoLens(filename=os.path.join(lenses_dir, "pancake/pancake.json"))
+        assert "Plane" in [type(s).__name__ for s in lens.surfaces]
+        path = Path(test_output_dir) / f"pancake_plane{suffix}"
+        getattr(lens, f"write_lens_{suffix[1:]}")(str(path))
+
+        lens2 = GeoLens(filename=str(path))
+        assert len(lens2.surfaces) == len(lens.surfaces)
+        assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
 
     def test_json_to_zmx(self, sample_singlet_lens, test_output_dir):
         """Read JSON → write ZMX → read ZMX: foclen should be similar."""
