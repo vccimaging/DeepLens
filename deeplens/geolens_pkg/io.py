@@ -823,7 +823,9 @@ SURF 0
 
         Raises:
             NotImplementedError: If the lens has a surface type the writer
-                cannot express, e.g. `QTypeFreeform`, `Cubic` or `ThinLens`.
+                cannot express, e.g. `QTypeFreeform`, `Cubic` or `ThinLens`,
+                or an aspheric surface whose legacy ρ² term `a2` (Code V's ASP
+                has none) adds more than 1e-6 mm of sag at its semi-aperture.
         """
 
         import datetime
@@ -852,7 +854,7 @@ SURF 0
 
         lens_seq_str = head_str
 
-        for surf in self.surfaces:
+        for idx, surf in enumerate(self.surfaces):
             d_next = float(surf.d_next)
 
             current_material = getattr(surf, "mat2", "air")
@@ -885,6 +887,19 @@ SURF 0
             is_stop_surface = getattr(surf, "is_aperture", False)
 
             if is_aspheric:
+                # Code V's ASP has no ρ² term. Refuse a legacy a2 rather than
+                # drop it, unless its sag is round-off (e.g. pancake's 2e-14).
+                if surf.ai2 is not None:
+                    a2 = surf.ai2.item()
+                    a2_sag = abs(a2) * surf.r**2
+                    if a2_sag > 1e-6:
+                        raise NotImplementedError(
+                            f"Code V export cannot write the legacy rho^2 term "
+                            f"a2 = {a2:.6g} of surface {idx}: it adds "
+                            f"{a2_sag:.3g} mm of sag at r = {surf.r} mm, above "
+                            "the 1e-6 mm that may be dropped."
+                        )
+
                 if abs(surf.c) > 1e-10:
                     radius = 1.0 / surf.c
                 else:

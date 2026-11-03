@@ -458,6 +458,20 @@ class TestSEQIO:
         with pytest.raises(NotImplementedError, match=surf_type):
             lens.write_lens_seq(str(path))
 
+    def test_legacy_a2_term_is_refused(self, sample_cellphone_lens, test_output_dir):
+        """An asphere with a real legacy a2 term raises, as Code V has no ρ² term.
+
+        Regression: the writer dropped a2, so ``cellphone68deg`` exported with
+        f = 63.6 mm instead of 5.62 mm. Round-off a2 (``pancake.json``'s 2e-14)
+        still exports; see ``test_plane_surface_exports``.
+        """
+        lens = sample_cellphone_lens
+        path = Path(test_output_dir) / "seq_legacy_a2.seq"
+        with pytest.raises(
+            NotImplementedError, match=r"rho\^2 term a2 = .* of surface 1"
+        ):
+            lens.write_lens_seq(str(path))
+
 
 class TestCrossFormat:
     """Tests for cross-format conversion."""
