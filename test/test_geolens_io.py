@@ -117,6 +117,14 @@ class TestZMXIO:
         assert len(diam_lines) == 1, f"Expected one DIAM line, got: {surf_str!r}"
         assert "2.5" in diam_lines[0]
 
+    def test_plane_subclasses_do_not_export_as_flat_surfaces(self):
+        """``Mirror`` and ``ThinLens`` do not inherit the flat ``Plane`` export."""
+        from deeplens.geometric_surface import Mirror, ThinLens
+
+        for surf in (Mirror(r=2.0, d_next=1.0), ThinLens(r=2.0, d_next=1.0)):
+            with pytest.raises(NotImplementedError, match=type(surf).__name__):
+                surf.zmx_str(surf_idx=1, d_next=torch.tensor(5.0))
+
     def test_zmx_aperture_size_roundtrip(self, sample_cellphone_lens, test_output_dir):
         """Aperture semi-diameter must survive a .zmx write/read round-trip."""
         from deeplens import GeoLens
@@ -258,6 +266,37 @@ class TestSEQIO:
         with pytest.raises(ValueError, match=r"image surface.*\bSI\b"):
             GeoLens(filename=str(output))
 
+    def test_surface_that_cannot_be_built_raises(self, test_output_dir):
+        """A surface the reader cannot build raises instead of being dropped.
+
+        Regression: an unknown glass printed a traceback and dropped the
+        surface, so the doublet below loaded as a single lens, and a surface
+        with neither CIR nor EPD failed on formatting ``None``.
+        """
+        from deeplens import GeoLens
+
+        head = "RDM\nEPD 8.0\nYAN 0 10\nSO 0.0 1e10\n"
+        tail = "SI 0.0 0.0\n  CIR 5\nGO\n"
+        unknown_glass = (
+            head + "S 50.0 4.0 N-BK7\n  CIR 6\nS -50.0 10.0\n  CIR 6\n"
+            "S 40.0 4.0 NOT-A-GLASS\n  CIR 6\nS -40.0 30.0\n  CIR 6\n" + tail
+        )
+        no_semi_aperture = (
+            head.replace("EPD 8.0", "FNO 4")
+            + "S 50.0 4.0 N-BK7\nS -50.0 45.0\n  CIR 6\n"
+            + tail
+        )
+
+        path = Path(test_output_dir) / "seq_unknown_glass.seq"
+        path.write_text(unknown_glass, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match="not-a-glass"):
+            GeoLens(filename=str(path))
+
+        path = Path(test_output_dir) / "seq_no_semi_aperture.seq"
+        path.write_text(no_semi_aperture, encoding="utf-8")
+        with pytest.raises(ValueError, match=r"surface 1 has no CIR"):
+            GeoLens(filename=str(path))
+
     def test_inline_comment_and_separator_are_not_glasses(self, test_output_dir):
         """``!`` comments and ``;`` command separators are not glass names.
 
@@ -387,9 +426,73 @@ class TestSEQIO:
         )
         assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
 
+    @pytest.mark.parametrize("surf_type", ["QTypeFreeform", "ThinLens"])
+    def test_unsupported_surface_type_is_rejected(
+        self, surf_type, lenses_dir, test_output_dir
+    ):
+        """A surface Code V export cannot express raises instead of becoming a sphere.
+
+        Regression: every type but ``Aperture`` and ``Aspheric`` was written as
+        the sphere of its ``c``, so a Q-type freeform silently lost its
+        departure, and a ``ThinLens`` (no ``c``) raised AttributeError.
+        """
+        from deeplens import GeoLens
+        from deeplens.geometric_surface import QTypeFreeform, ThinLens
+
+        lens = GeoLens(filename=os.path.join(lenses_dir, "camera/rf50mm_f1.8.json"))
+        last = lens.surfaces[-1]
+        if surf_type == "QTypeFreeform":
+            surf = QTypeFreeform(
+                r=last.r,
+                d_next=float(last.d_next),
+                c=float(last.c),
+                k=0.0,
+                qm=[1e-3],
+                mat2="air",
+            )
+        else:
+            surf = ThinLens(r=last.r, d_next=float(last.d_next), f=50.0)
+        lens.surfaces[-1] = surf
+
+        path = Path(test_output_dir) / f"seq_unsupported_{surf_type}.seq"
+        with pytest.raises(NotImplementedError, match=surf_type):
+            lens.write_lens_seq(str(path))
+
+    def test_legacy_a2_term_is_refused(self, sample_cellphone_lens, test_output_dir):
+        """An asphere with a real legacy a2 term raises, as Code V has no ρ² term.
+
+        Regression: the writer dropped a2, so ``cellphone68deg`` exported with
+        f = 63.6 mm instead of 5.62 mm. Round-off a2 (``pancake.json``'s 2e-14)
+        still exports; see ``test_plane_surface_exports``.
+        """
+        lens = sample_cellphone_lens
+        path = Path(test_output_dir) / "seq_legacy_a2.seq"
+        with pytest.raises(
+            NotImplementedError, match=r"rho\^2 term a2 = .* of surface 1"
+        ):
+            lens.write_lens_seq(str(path))
+
 
 class TestCrossFormat:
     """Tests for cross-format conversion."""
+
+    @pytest.mark.parametrize("suffix", [".zmx", ".seq"])
+    def test_plane_surface_exports(self, suffix, lenses_dir, test_output_dir):
+        """A lens with a flat ``Plane`` surface writes and reads back.
+
+        Regression: ``Plane`` had no ``zmx_str`` and ``write_lens_seq`` read its
+        missing ``c``, so no bundled pancake lens could be saved as either.
+        """
+        from deeplens import GeoLens
+
+        lens = GeoLens(filename=os.path.join(lenses_dir, "pancake/pancake.json"))
+        assert "Plane" in [type(s).__name__ for s in lens.surfaces]
+        path = Path(test_output_dir) / f"pancake_plane{suffix}"
+        getattr(lens, f"write_lens_{suffix[1:]}")(str(path))
+
+        lens2 = GeoLens(filename=str(path))
+        assert len(lens2.surfaces) == len(lens.surfaces)
+        assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
 
     def test_json_to_zmx(self, sample_singlet_lens, test_output_dir):
         """Read JSON → write ZMX → read ZMX: foclen should be similar."""
@@ -402,3 +505,48 @@ class TestCrossFormat:
         lens2 = GeoLens()
         lens2.read_lens_zmx(zmx_path)
         assert len(lens2.surfaces) > 0
+
+    @pytest.mark.parametrize(
+        "suffix, text",
+        [
+            (
+                ".seq",
+                "RDM\nFNO 4\nYAN 0 10\nSO 0.0 1e10\n"
+                "S 50.0 4.0 N-BK7\n  CIR 6\nS 0.0 95.0\n  STO\n  CIR 4\n"
+                "SI 0.0 0.0\n  CIR 5\nGO\n",
+            ),
+            (
+                ".zmx",
+                "VERS 190513 80 123457 L123457\nMODE SEQ\nNAME fnum\n"
+                "UNIT MM X W X CM MR CPMM\nFNUM 4 0\nYFLN 0 7 9.9\n"
+                "SURF 0\n  TYPE STANDARD\n  CURV 0.0\n  DISZ INFINITY\n"
+                "SURF 1\n  TYPE STANDARD\n  CURV 0.02\n  DISZ 4\n"
+                '  GLAS N-BK7 0 0 1.5 40\n  DIAM 6 1 0 0 1 ""\n'
+                "SURF 2\n  STOP\n  TYPE STANDARD\n  CURV 0.0\n  DISZ 95\n"
+                '  DIAM 4 1 0 0 1 ""\n'
+                'SURF 3\n  TYPE STANDARD\n  CURV 0.0\n  DISZ 0\n  DIAM 5 1 0 0 1 ""\n',
+            ),
+        ],
+    )
+    def test_lens_without_pupil_diameter_floats_and_writes(
+        self, suffix, text, test_output_dir
+    ):
+        """A Code V FNO or Zemax FNUM lens floats its pupil and can be saved.
+
+        Regression: the readers set ``float_enpd`` only from EPD (Code V) or
+        ENPD/FLOA (Zemax), so every writer raised AttributeError on such a lens.
+        """
+        from deeplens import GeoLens
+
+        path = Path(test_output_dir) / f"no_pupil_diameter{suffix}"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+        assert lens.float_enpd
+        assert lens.enpd is None
+
+        for out_suffix in (".json", ".zmx", ".seq"):
+            out = path.with_name(f"{path.stem}_{suffix[1:]}_out{out_suffix}")
+            getattr(lens, f"write_lens_{out_suffix[1:]}")(str(out))
+            assert float(GeoLens(filename=str(out)).foclen) == pytest.approx(
+                float(lens.foclen), rel=1e-4
+            )

@@ -119,7 +119,8 @@ class GeoLensIO:
 
         Parses STANDARD and EVENASPH surface types, glass materials, field
         definitions (YFLN, in degrees), and entrance pupil settings
-        (ENPD/FLOA). Populates `self.surfaces`, `self.d_sensor` [mm],
+        (ENPD/FLOA; any other aperture type, e.g. FNUM, floats the pupil on
+        the stop). Populates `self.surfaces`, `self.d_sensor` [mm],
         `self.r_sensor` [mm], `self.enpd`, `self.float_enpd`, and
         `self.rfov_eff` [rad].
 
@@ -151,6 +152,10 @@ class GeoLensIO:
                         f"Unsupported Zemax length unit {declared!r}; only MM is supported."
                     )
                 break
+
+        # Without ENPD (e.g. an FNUM aperture), the stop sets the pupil.
+        self.enpd = None
+        self.float_enpd = True
 
         # Iterate through the lines and extract SURF dict
         surfs_dict = {}
@@ -378,7 +383,7 @@ ENVD 2.0E+1 1 0
 GFAC 0 0
 GCAT {" ".join(sorted(gcat))}
 XFLN 0. 0. 0.
-YFLN 0.0 {0.707 * self.rfov_eff * 57.3} {0.99 * self.rfov_eff * 57.3}
+YFLN 0.0 {0.707 * math.degrees(self.rfov_eff)} {0.99 * math.degrees(self.rfov_eff)}
 WAVL {self.wvln_rgb[2]:.7f} {self.wvln_rgb[1]:.7f} {self.wvln_rgb[0]:.7f}
 RAIM 0 0 1 1 0 0 0 0 0
 PUSH 0 0 0 0 0 0
@@ -436,9 +441,11 @@ SURF 0
         `ai = [a4, ..., a20]`), entrance pupil diameter (EPD), field angles
         (YAN, in degrees), aperture stop (STO, on an air gap or a refractive
         surface), and the image surface (SI). Lines ending in `&` continue on
-        the next line. Populates `self.surfaces`,
-        `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`, `self.hfov`
-        [deg], and `self.rfov_eff` [rad]. Progress is printed to stdout.
+        the next line. A file without EPD (e.g. one that gives FNO) floats
+        the pupil on the stop. Populates `self.surfaces`,
+        `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
+        `self.float_enpd`, `self.hfov` [deg], and `self.rfov_eff` [rad].
+        Progress is printed to stdout.
 
         Args:
             filename (str, optional): Path to the .seq file. Both UTF-8 and
@@ -446,6 +453,11 @@ SURF 0
 
         Returns:
             self (GeoLens): The updated lens (for chaining).
+
+        Raises:
+            ValueError: If the file has no image surface (SI), or a surface has
+                no CIR semi-aperture and the file no EPD to default it to.
+            NotImplementedError: If a glass is not in the material catalogs.
         """
         print(f"\n{'=' * 60}")
         print(f"Start reading CODE V file: {filename}")
@@ -457,13 +469,9 @@ SURF 0
                 lines = file.readlines()
             print(f"File read successfully (UTF-8)")
         except UnicodeDecodeError:
-            try:
-                with open(filename, "r", encoding="latin-1") as file:
-                    lines = file.readlines()
-                print(f"File read successfully (Latin-1)")
-            except Exception as e:
-                print(f"Failed to read file: {e}")
-                return self
+            with open(filename, "r", encoding="latin-1") as file:
+                lines = file.readlines()
+            print(f"File read successfully (Latin-1)")
         print(f"Total lines: {len(lines)}\n")
 
         # ============ Step 1: Parse file structure ============
@@ -471,6 +479,9 @@ SURF 0
         current_surface = {}
         surface_index = 0
         global_diameter = None
+        # Without EPD (e.g. an FNO aperture), the stop sets the pupil.
+        self.enpd = None
+        self.float_enpd = True
 
         print("Beginning to parse surface data...\n")
 
@@ -709,66 +720,63 @@ SURF 0
                 current_material = current_material.lower()
 
             c = surf.get("curvature", 0.0)
-            r = surf.get("diameter", 10.0)
+            r = surf.get("diameter")
             d_next = surf.get("thickness", 0.0)
             is_stop = surf.get("is_stop", False)
+            if r is None:
+                raise ValueError(
+                    f"Code V surface {surf_idx} has no CIR semi-aperture, and the "
+                    "file has no EPD to default it to."
+                )
 
             print(f"   C={c:.6f}, R_aperture={r:.4f}, T={d_next:.4f}")
             print(f"   Material: {previous_material} → {current_material}")
             print(f"   is_stop={is_stop}")
 
-            # Create surface object
+            # Create surface object. A surface that cannot be built (e.g. an
+            # unknown glass) raises, rather than leaving a lens without it.
             created = None
-            try:
-                # Case 1: pure aperture (air on both sides + STO flag)
-                if is_stop and current_material == "air" and previous_material == "air":
-                    created = Aperture(r=r, d_next=d_next)
-                    print(f"   Created pure aperture: Aperture(r={r:.4f}, d={d:.4f})")
+            # Case 1: pure aperture (air on both sides + STO flag)
+            if is_stop and current_material == "air" and previous_material == "air":
+                created = Aperture(r=r, d_next=d_next)
+                print(f"   Created pure aperture: Aperture(r={r:.4f}, d={d:.4f})")
 
-                # Case 2: refractive surface (material change)
-                elif current_material != previous_material:
-                    if surf_type == "STANDARD":
-                        created = Spheric(
-                            c=c, r=r, d_next=d_next, mat2=current_material
-                        )
-                        status = " (stop surface)" if is_stop else ""
+            # Case 2: refractive surface (material change)
+            elif current_material != previous_material:
+                if surf_type == "STANDARD":
+                    created = Spheric(c=c, r=r, d_next=d_next, mat2=current_material)
+                    status = " (stop surface)" if is_stop else ""
+                    print(
+                        f"   Created spherical surface{status}: Spheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, mat2='{current_material}')"
+                    )
+
+                elif surf_type == "ASPHERIC":
+                    k = surf.get("conic", 0.0)
+                    asph_coeffs = surf.get("asph_coeffs", {})
+
+                    # Code V's A-H, J are the ρ⁴ to ρ²⁰ terms, the same
+                    # orders as Aspheric's ai = [a4, a6, ..., a20].
+                    ai = [asph_coeffs.get(key, 0.0) for key in "ABCDEFGHJ"]
+
+                    created = Aspheric(
+                        c=c,
+                        r=r,
+                        d_next=d_next,
+                        ai=ai,
+                        k=k,
+                        mat2=current_material,
+                    )
+                    status = " (stop surface)" if is_stop else ""
+                    print(
+                        f"   Created aspheric surface{status}: Aspheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, k={k}, mat2='{current_material}')"
+                    )
+                    if any(ai):
                         print(
-                            f"   Created spherical surface{status}: Spheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, mat2='{current_material}')"
+                            f"      Aspheric coefficients: A={ai[0]:.2e}, B={ai[1]:.2e}, C={ai[2]:.2e}, D={ai[3]:.2e}"
                         )
 
-                    elif surf_type == "ASPHERIC":
-                        k = surf.get("conic", 0.0)
-                        asph_coeffs = surf.get("asph_coeffs", {})
-
-                        # Code V's A-H, J are the ρ⁴ to ρ²⁰ terms, the same
-                        # orders as Aspheric's ai = [a4, a6, ..., a20].
-                        ai = [asph_coeffs.get(key, 0.0) for key in "ABCDEFGHJ"]
-
-                        created = Aspheric(
-                            c=c,
-                            r=r,
-                            d_next=d_next,
-                            ai=ai,
-                            k=k,
-                            mat2=current_material,
-                        )
-                        status = " (stop surface)" if is_stop else ""
-                        print(
-                            f"   Created aspheric surface{status}: Aspheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, k={k}, mat2='{current_material}')"
-                        )
-                        if any(ai):
-                            print(
-                                f"      Aspheric coefficients: A={ai[0]:.2e}, B={ai[1]:.2e}, C={ai[2]:.2e}, D={ai[3]:.2e}"
-                            )
-
-                else:
-                    print(f"   Skipped (same material on both sides and no stop flag)")
-
-            except Exception as e:
-                print(f"   Failed to create surface: {e}")
-                import traceback
-
-                traceback.print_exc()
+            else:
+                print(f"   Skipped (same material on both sides and no stop flag)")
 
             if created is not None:
                 if pending_gap != 0.0 and self.surfaces:
@@ -799,18 +807,25 @@ SURF 0
     def write_lens_seq(self, filename="./test.seq"):
         """Write the lens to a Code V .seq sequential file.
 
-        Exports refractive surfaces (spheric, and aspheric with conic K and
-        the 4th- to 20th-order coefficients A-H, J), pure apertures as `STO`
-        air surfaces, the `STO` flag of a refractive stop, materials, field
-        angles (YAN at 0, 0.707, and 0.99 of the effective half-FoV, in
-        degrees), entrance pupil diameter (for a floating pupil, the paraxial
-        one the stop gives), and the image surface in Code V format.
+        Exports refractive surfaces (spheric, flat `Plane`, and aspheric with
+        conic K and the 4th- to 20th-order coefficients A-H, J), pure
+        apertures as `STO` air surfaces, the `STO` flag of a refractive stop,
+        materials, field angles (YAN at 0, 0.707, and 0.99 of the effective
+        half-FoV, in degrees), entrance pupil diameter (for a floating pupil,
+        the paraxial one the stop gives), and the image surface in Code V
+        format.
 
         Args:
             filename (str, optional): Output file path. Defaults to './test.seq'.
 
         Returns:
             self (GeoLens): The updated lens (for chaining).
+
+        Raises:
+            NotImplementedError: If the lens has a surface type the writer
+                cannot express, e.g. `QTypeFreeform`, `Cubic` or `ThinLens`,
+                or an aspheric surface whose legacy ρ² term `a2` (Code V's ASP
+                has none) adds more than 1e-6 mm of sag at its semi-aperture.
         """
 
         import datetime
@@ -829,7 +844,7 @@ SURF 0
     WTW   1 2 1
     INI   '   '
     XAN   0.0 0.0 0.0
-    YAN   0.0  {0.707 * self.rfov_eff * 57.3} {0.99 * self.rfov_eff * 57.3}
+    YAN   0.0  {0.707 * math.degrees(self.rfov_eff)} {0.99 * math.degrees(self.rfov_eff)}
     WTF   1.0 1.0 1.0
     VUY   0.0 0.0 0.0
     VLY   0.0 0.0 0.0
@@ -838,19 +853,16 @@ SURF 0
     """
 
         lens_seq_str = head_str
-        previous_material = "air"
 
-        for i, surf in enumerate(self.surfaces):
+        for idx, surf in enumerate(self.surfaces):
             d_next = float(surf.d_next)
 
             current_material = getattr(surf, "mat2", "air")
 
             if current_material is None or current_material == "air":
                 material_str = ""
-                material_name = "air"
             elif isinstance(current_material, str):
                 material_str = f" {current_material.upper()}"
-                material_name = current_material
             else:
                 material_name = getattr(current_material, "name", str(current_material))
                 material_str = f" {material_name.upper()}"
@@ -863,13 +875,31 @@ SURF 0
                 surf_str += "  STO\n"
                 surf_str += f"  CIR {surf.r}\n"
                 lens_seq_str += surf_str
-                previous_material = "air"
                 continue
 
-            is_aspheric = surf.__class__.__name__ == "Aspheric"
+            # Writing any other type as its base sphere would drop its shape.
+            surf_type = surf.__class__.__name__
+            if surf_type not in ("Spheric", "Aspheric", "Plane"):
+                raise NotImplementedError(
+                    f"Code V export does not support {surf_type} surfaces."
+                )
+            is_aspheric = surf_type == "Aspheric"
             is_stop_surface = getattr(surf, "is_aperture", False)
 
             if is_aspheric:
+                # Code V's ASP has no ρ² term. Refuse a legacy a2 rather than
+                # drop it, unless its sag is round-off (e.g. pancake's 2e-14).
+                if surf.ai2 is not None:
+                    a2 = surf.ai2.item()
+                    a2_sag = abs(a2) * surf.r**2
+                    if a2_sag > 1e-6:
+                        raise NotImplementedError(
+                            f"Code V export cannot write the legacy rho^2 term "
+                            f"a2 = {a2:.6g} of surface {idx}: it adds "
+                            f"{a2_sag:.3g} mm of sag at r = {surf.r} mm, above "
+                            "the 1e-6 mm that may be dropped."
+                        )
+
                 if abs(surf.c) > 1e-10:
                     radius = 1.0 / surf.c
                 else:
@@ -891,7 +921,8 @@ SURF 0
                     surf_str += f"  {key}   {coeff:.16e}\n"
 
             else:
-                if abs(surf.c) > 1e-10:
+                # A Plane has no curvature attribute.
+                if surf_type == "Spheric" and abs(surf.c) > 1e-10:
                     radius = 1.0 / surf.c
                 else:
                     radius = 0.0
@@ -905,7 +936,6 @@ SURF 0
                 surf_str += f"  CIR {surf.r}\n"
 
             lens_seq_str += surf_str
-            previous_material = material_name
 
         sensor_str = f"SI    0.0 0.0\n"
         sensor_str += f"  CIR {self.r_sensor}\n"
