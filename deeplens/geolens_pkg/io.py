@@ -360,6 +360,12 @@ class GeoLensIO:
 
         Args:
             filename (str, optional): Output file path. Defaults to './test.zmx'.
+
+        Raises:
+            NotImplementedError: If a surface type has no Zemax form, or an
+                aspheric term above a16 (EVENASPH stops at PARM 8), e.g. the
+                a18 of every AutoLens asphere, adds more than 1e-6 mm of sag
+                at its semi-aperture.
         """
         lens_zmx_str = ""
         if self.float_enpd:
@@ -436,15 +442,16 @@ SURF 0
     def read_lens_seq(self, filename="./test.seq"):
         """Load the lens from a Code V .seq sequential file.
 
-        Parses standard and aspheric surfaces (conic K and the 4th- to
-        20th-order coefficients A-H, J, mapped to `Aspheric`'s
-        `ai = [a4, ..., a20]`), entrance pupil diameter (EPD), field angles
+        Parses spherical, conic (CON, or any surface with K) and aspheric
+        surfaces (conic K and the 4th- to 20th-order coefficients A-H, J,
+        mapped to `Aspheric`'s `ai = [a4, ..., a20]`), entrance pupil
+        diameter (EPD), field angles
         (YAN, in degrees), aperture stop (STO, on an air gap or a refractive
         surface), and the image surface (SI). Lines ending in `&` continue on
         the next line. A file without EPD (e.g. one that gives FNO) floats
         the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
-        `self.float_enpd`, `self.hfov` [deg], and `self.rfov_eff` [rad].
+        `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
         Progress is printed to stdout.
 
         Args:
@@ -532,10 +539,10 @@ SURF 0
             if line.startswith("YAN"):
                 angles = [abs(float(x)) for x in line.split()[1:] if float(x) != 0.0]
                 if angles:
-                    self.hfov = max(angles)
-                    # Also set rfov in radians for consistency with write functions
-                    self.rfov_eff = self.hfov * math.pi / 180.0
-                    print(f"[Line {line_num}] Max field of view={self.hfov} deg")
+                    # Only rfov_eff [rad]: calc_fov later sets every FoV, and
+                    # self.hfov there is the full horizontal FoV in radians.
+                    self.rfov_eff = math.radians(max(angles))
+                    print(f"[Line {line_num}] Max field of view={max(angles)} deg")
                 continue
             # Object surface
             if line.startswith("SO"):
@@ -680,6 +687,7 @@ SURF 0
         d = 0.0  # Cumulative distance from the first optical surface to the current surface
         previous_material = "air"
         pending_gap = 0.0
+        finite_object = False
 
         for surf in surfaces:
             surf_idx = surf["index"]
@@ -692,6 +700,7 @@ SURF 0
             if surf_type == "OBJECT":
                 obj_thickness = surf["thickness"]
                 if obj_thickness < 1e9:  # Finite object distance
+                    finite_object = True
                     self.obj_depth = -float(obj_thickness)
                     print(
                         f"   Object surface thickness={obj_thickness} → obj_depth={self.obj_depth:.4f}"
@@ -743,20 +752,23 @@ SURF 0
 
             # Case 2: refractive surface (material change)
             elif current_material != previous_material:
-                if surf_type == "STANDARD":
+                k = surf.get("conic", 0.0)
+                if surf_type == "STANDARD" and k == 0.0:
                     created = Spheric(c=c, r=r, d_next=d_next, mat2=current_material)
                     status = " (stop surface)" if is_stop else ""
                     print(
                         f"   Created spherical surface{status}: Spheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, mat2='{current_material}')"
                     )
 
-                elif surf_type == "ASPHERIC":
-                    k = surf.get("conic", 0.0)
+                else:
+                    # An ASP surface, or a conic (CON) one: K without ASP.
                     asph_coeffs = surf.get("asph_coeffs", {})
 
                     # Code V's A-H, J are the ρ⁴ to ρ²⁰ terms, the same
                     # orders as Aspheric's ai = [a4, a6, ..., a20].
-                    ai = [asph_coeffs.get(key, 0.0) for key in "ABCDEFGHJ"]
+                    ai = []
+                    if surf_type == "ASPHERIC":
+                        ai = [asph_coeffs.get(key, 0.0) for key in "ABCDEFGHJ"]
 
                     created = Aspheric(
                         c=c,
@@ -781,6 +793,9 @@ SURF 0
             if created is not None:
                 if pending_gap != 0.0 and self.surfaces:
                     self.surfaces[-1].d_next += pending_gap
+                elif pending_gap != 0.0 and finite_object:
+                    # Air ahead of the first surface is object distance.
+                    self.obj_depth -= pending_gap
                 pending_gap = 0.0
                 created.is_aperture = is_stop
                 self.surfaces.append(created)
@@ -799,7 +814,6 @@ SURF 0
         print(f"   Done! Created {len(self.surfaces)} objects")
         print(f"   d_sensor={self.d_sensor:.4f}")
         print(f"   r_sensor={self.r_sensor:.4f}")
-        print(f"   hfov={self.hfov:.4f}°")
         print(f"{'=' * 60}\n")
 
         return self
@@ -824,8 +838,9 @@ SURF 0
         Raises:
             NotImplementedError: If the lens has a surface type the writer
                 cannot express, e.g. `QTypeFreeform`, `Cubic` or `ThinLens`,
-                or an aspheric surface whose legacy ρ² term `a2` (Code V's ASP
-                has none) adds more than 1e-6 mm of sag at its semi-aperture.
+                or an aspheric term Code V's ASP has no coefficient for (the
+                legacy ρ² `a2`, or a22 and up) that adds more than 1e-6 mm of
+                sag at its semi-aperture.
         """
 
         import datetime
@@ -857,15 +872,10 @@ SURF 0
         for idx, surf in enumerate(self.surfaces):
             d_next = float(surf.d_next)
 
-            current_material = getattr(surf, "mat2", "air")
-
-            if current_material is None or current_material == "air":
-                material_str = ""
-            elif isinstance(current_material, str):
-                material_str = f" {current_material.upper()}"
-            else:
-                material_name = getattr(current_material, "name", str(current_material))
-                material_str = f" {material_name.upper()}"
+            # get_name() gives an optimised glass as its current "n/V", as the
+            # JSON writer does; `name` would still be the starting glass.
+            material_name = surf.mat2.get_name()
+            material_str = "" if material_name == "air" else f" {material_name.upper()}"
 
             is_aperture = surf.__class__.__name__ == "Aperture"
 
@@ -887,18 +897,10 @@ SURF 0
             is_stop_surface = getattr(surf, "is_aperture", False)
 
             if is_aspheric:
-                # Code V's ASP has no ρ² term. Refuse a legacy a2 rather than
-                # drop it, unless its sag is round-off (e.g. pancake's 2e-14).
-                if surf.ai2 is not None:
-                    a2 = surf.ai2.item()
-                    a2_sag = abs(a2) * surf.r**2
-                    if a2_sag > 1e-6:
-                        raise NotImplementedError(
-                            f"Code V export cannot write the legacy rho^2 term "
-                            f"a2 = {a2:.6g} of surface {idx}: it adds "
-                            f"{a2_sag:.3g} mm of sag at r = {surf.r} mm, above "
-                            "the 1e-6 mm that may be dropped."
-                        )
+                # Code V's ASP has A-J (a4 to a20) but no ρ² term. Refuse a
+                # legacy a2 or a22+ rather than drop it, unless its sag is
+                # round-off (e.g. pancake's 2e-14 a2).
+                surf._check_export_orders(range(4, 22, 2), "Code V", f"surface {idx}")
 
                 if abs(surf.c) > 1e-10:
                     radius = 1.0 / surf.c

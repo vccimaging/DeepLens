@@ -125,6 +125,40 @@ class TestZMXIO:
             with pytest.raises(NotImplementedError, match=type(surf).__name__):
                 surf.zmx_str(surf_idx=1, d_next=torch.tensor(5.0))
 
+    def test_flat_base_asphere_round_trips(self, test_output_dir):
+        """An EVENASPH with zero base curvature writes and reads back.
+
+        Regression: ``Aspheric.zmx_str`` asserted ``c != 0``, so a lens read
+        from a valid Zemax file with a flat-base asphere (e.g. a Schmidt
+        plate) raised AssertionError on export.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "VERS 190513 80 123457 L123457\nMODE SEQ\nUNIT MM X W X CM MR CPMM\n"
+            "ENPD 10.0\nYFLN 0.0 5.0 10.0\n"
+            "SURF 0\n  TYPE STANDARD\n  CURV 0.0\n  DISZ INFINITY\n"
+            "SURF 1\n  TYPE EVENASPH\n  CURV 0.0\n  DISZ 3.0\n"
+            '  GLAS N-BK7 0 0 1.5168 64.17\n  DIAM 6.0 1 0 0 1 ""\n'
+            "  PARM 1 0.0\n  PARM 2 1e-4\n  STOP\n"
+            "SURF 2\n  TYPE STANDARD\n  CURV -0.02\n  DISZ 95.0\n"
+            '  DIAM 6.0 1 0 0 1 ""\n'
+            "SURF 3\n  TYPE STANDARD\n  CURV 0.0\n  DISZ 0.0\n  DIAM 5.0\n"
+        )
+        path = Path(test_output_dir) / "zmx_flat_asphere.zmx"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+        out = Path(test_output_dir) / "zmx_flat_asphere_out.zmx"
+        lens.write_lens_zmx(str(out))
+        lens2 = GeoLens(filename=str(out))
+
+        surf, surf2 = lens.surfaces[0], lens2.surfaces[0]
+        rho = torch.linspace(0.0, surf.r, 5).to(surf.c)
+        assert torch.allclose(
+            surf2.sag(rho, torch.zeros_like(rho)), surf.sag(rho, torch.zeros_like(rho))
+        )
+        assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
+
     def test_zmx_aperture_size_roundtrip(self, sample_cellphone_lens, test_output_dir):
         """Aperture semi-diameter must survive a .zmx write/read round-trip."""
         from deeplens import GeoLens
@@ -297,6 +331,30 @@ class TestSEQIO:
         with pytest.raises(ValueError, match=r"surface 1 has no CIR"):
             GeoLens(filename=str(path))
 
+    @pytest.mark.parametrize("field", ["YIM 0.0 3.0 5.0", "YAN 0.0", ""])
+    def test_file_without_off_axis_yan_loads(self, field, test_output_dir):
+        """A file whose field is not an off-axis YAN loads like one with YAN.
+
+        Regression: the reader's closing summary printed ``self.hfov``, which
+        only an off-axis YAN set, so a fresh lens raised AttributeError.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "RDM\nEPD 10.0\n{}\nSO 0.0 1e14\n"
+            "S 50.0 5.0 N-BK7\n  CIR 6.0\n  STO\nS -50.0 45.0\n  CIR 6.0\n"
+            "SI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        reference = Path(test_output_dir) / "seq_field_yan.seq"
+        reference.write_text(text.format("YAN 0.0 5.0 10.0"), encoding="utf-8")
+        path = Path(test_output_dir) / "seq_field_other.seq"
+        path.write_text(text.format(field), encoding="utf-8")
+
+        lens = GeoLens(filename=str(path))
+        expected = GeoLens(filename=str(reference))
+        assert float(lens.foclen) == pytest.approx(float(expected.foclen))
+        assert lens.hfov == pytest.approx(expected.hfov)
+
     def test_inline_comment_and_separator_are_not_glasses(self, test_output_dir):
         """``!`` comments and ``;`` command separators are not glass names.
 
@@ -397,6 +455,52 @@ class TestSEQIO:
             surf.sag(rho, torch.zeros_like(rho)).double().cpu(), sag, rtol=1e-5
         )
 
+    def test_conic_surface_keeps_its_conic(self, test_output_dir):
+        """A Code V conic surface (CON with K, no ASP) keeps its conic.
+
+        Regression: the reader parsed K but built every surface without ASP
+        as a ``Spheric``, so a paraboloid loaded as its base sphere.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "RDM\nEPD 10.0\nYAN 0 10\nSO 0.0 1e10\n"
+            "S 50.0 5.0 N-BK7\n  CON\n  K -1.0\n  CIR 6.0\n  STO\n"
+            "S -50.0 45.0\n  CIR 6.0\nSI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        path = Path(test_output_dir) / "seq_conic.seq"
+        path.write_text(text, encoding="utf-8")
+        surf = GeoLens(filename=str(path)).surfaces[0]
+
+        rho = torch.tensor([1.0, 3.0, 6.0], dtype=torch.float64)
+        c, k = 1 / 50.0, -1.0
+        sag = c * rho**2 / (1 + torch.sqrt(1 - (1 + k) * c**2 * rho**2))
+        rho = rho.to(surf.c)
+        assert torch.allclose(
+            surf.sag(rho, torch.zeros_like(rho)).double().cpu(), sag, rtol=1e-5
+        )
+
+    def test_leading_air_gap_is_object_distance(self, test_output_dir):
+        """A skipped air surface ahead of the lens moves a finite object away.
+
+        Regression: the reader added a skipped surface's thickness to the
+        surface before it, and with no surface yet it dropped the gap, so the
+        object below sat 200 mm from the lens instead of 220 mm.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "RDM\nEPD 10.0\nYAN 0 10\nSO 0.0 200.0\nS 0.0 20.0\n  CIR 6.0\n"
+            "S 50.0 5.0 N-BK7\n  CIR 6.0\n  STO\nS -50.0 60.0\n  CIR 6.0\n"
+            "SI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        path = Path(test_output_dir) / "seq_leading_gap.seq"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+
+        assert len(lens.surfaces) == 2
+        assert lens.obj_depth == pytest.approx(-220.0)
+
     def test_aspheric_lens_round_trips(self, lenses_dir, test_output_dir):
         """Write then read keeps every aspheric coefficient at its order.
 
@@ -425,6 +529,30 @@ class TestSEQIO:
             atol=1e-7,
         )
         assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
+
+    def test_optimized_glass_is_written(self, sample_singlet_lens, test_output_dir):
+        """A glass under optimisation exports its current n/V, as JSON does.
+
+        Regression: the writer took ``Material.name``, which stays the
+        starting glass, so the optimised index and Abbe number were reverted.
+        Air surfaces were also written as an explicit `` AIR``, because a
+        ``Material`` never equals the string ``"air"``.
+        """
+        from deeplens import GeoLens
+
+        lens = sample_singlet_lens
+        idx = next(i for i, s in enumerate(lens.surfaces) if s.mat2.name != "air")
+        mat = lens.surfaces[idx].mat2
+        mat.get_optimizer_params()
+        with torch.no_grad():
+            mat.n += 0.05
+
+        path = Path(test_output_dir) / "seq_optimized_glass.seq"
+        lens.write_lens_seq(str(path))
+        assert " AIR" not in path.read_text(encoding="utf-8")
+        mat2 = GeoLens(filename=str(path)).surfaces[idx].mat2
+        assert float(mat2.n) == pytest.approx(mat.n.item(), abs=1e-4)
+        assert float(mat2.V) == pytest.approx(mat.V.item(), abs=1e-2)
 
     @pytest.mark.parametrize("surf_type", ["QTypeFreeform", "ThinLens"])
     def test_unsupported_surface_type_is_rejected(
@@ -493,6 +621,60 @@ class TestCrossFormat:
         lens2 = GeoLens(filename=str(path))
         assert len(lens2.surfaces) == len(lens.surfaces)
         assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
+
+    @pytest.mark.parametrize(
+        "suffix, order, edge_sag, writable",
+        [
+            (".zmx", 18, 1e-2, False),
+            (".zmx", 18, 1e-9, True),
+            (".seq", 18, 1e-2, True),
+            (".seq", 22, 1e-2, False),
+        ],
+    )
+    def test_high_order_term_is_written_or_refused(
+        self, suffix, order, edge_sag, writable, lenses_dir, test_output_dir
+    ):
+        """A term a format cannot hold raises unless it is round-off.
+
+        Regression: Zemax EVENASPH stops at a16, and the writer dropped the
+        a18 of every AutoLens asphere without a word, up to millimetres of
+        sag on the 2026-10-06 AutoLens designs. The Code V writer dropped a22
+        and up the same way. Focal length cannot show such a drop, so the
+        round trip compares sag.
+        """
+        from deeplens import GeoLens
+        from deeplens.geometric_surface import Aspheric
+
+        lens = GeoLens(filename=os.path.join(lenses_dir, "cooke.json"))
+        first = lens.surfaces[0]
+        ai = [0.0] * (order // 2 - 1)  # a4 ... a{order}
+        ai[-1] = edge_sag / first.r**order
+        surf = Aspheric(
+            r=first.r,
+            d_next=float(first.d_next),
+            c=float(first.c),
+            k=0.0,
+            ai=ai,
+            mat2=first.mat2.get_name(),
+            device=first.c.device,
+        )
+        lens.surfaces[0] = surf
+        path = Path(test_output_dir) / f"high_order_a{order}_{edge_sag}{suffix}"
+        write = getattr(lens, f"write_lens_{suffix[1:]}")
+
+        if not writable:
+            with pytest.raises(NotImplementedError, match=rf"rho\^{order} term"):
+                write(str(path))
+            return
+        write(str(path))
+        surf2 = GeoLens(filename=str(path)).surfaces[0]
+        rho = torch.linspace(0.0, surf.r, 5).to(surf.c)
+        assert torch.allclose(
+            surf2.sag(rho, torch.zeros_like(rho)),
+            surf.sag(rho, torch.zeros_like(rho)),
+            rtol=1e-5,
+            atol=1e-7,
+        )
 
     def test_json_to_zmx(self, sample_singlet_lens, test_output_dir):
         """Read JSON → write ZMX → read ZMX: foclen should be similar."""
