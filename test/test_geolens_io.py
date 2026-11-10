@@ -297,6 +297,30 @@ class TestSEQIO:
         with pytest.raises(ValueError, match=r"surface 1 has no CIR"):
             GeoLens(filename=str(path))
 
+    @pytest.mark.parametrize("field", ["YIM 0.0 3.0 5.0", "YAN 0.0", ""])
+    def test_file_without_off_axis_yan_loads(self, field, test_output_dir):
+        """A file whose field is not an off-axis YAN loads like one with YAN.
+
+        Regression: the reader's closing summary printed ``self.hfov``, which
+        only an off-axis YAN set, so a fresh lens raised AttributeError.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "RDM\nEPD 10.0\n{}\nSO 0.0 1e14\n"
+            "S 50.0 5.0 N-BK7\n  CIR 6.0\n  STO\nS -50.0 45.0\n  CIR 6.0\n"
+            "SI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        reference = Path(test_output_dir) / "seq_field_yan.seq"
+        reference.write_text(text.format("YAN 0.0 5.0 10.0"), encoding="utf-8")
+        path = Path(test_output_dir) / "seq_field_other.seq"
+        path.write_text(text.format(field), encoding="utf-8")
+
+        lens = GeoLens(filename=str(path))
+        expected = GeoLens(filename=str(reference))
+        assert float(lens.foclen) == pytest.approx(float(expected.foclen))
+        assert lens.hfov == pytest.approx(expected.hfov)
+
     def test_inline_comment_and_separator_are_not_glasses(self, test_output_dir):
         """``!`` comments and ``;`` command separators are not glass names.
 

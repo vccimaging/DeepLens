@@ -444,7 +444,7 @@ SURF 0
         the next line. A file without EPD (e.g. one that gives FNO) floats
         the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
-        `self.float_enpd`, `self.hfov` [deg], and `self.rfov_eff` [rad].
+        `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
         Progress is printed to stdout.
 
         Args:
@@ -532,10 +532,10 @@ SURF 0
             if line.startswith("YAN"):
                 angles = [abs(float(x)) for x in line.split()[1:] if float(x) != 0.0]
                 if angles:
-                    self.hfov = max(angles)
-                    # Also set rfov in radians for consistency with write functions
-                    self.rfov_eff = self.hfov * math.pi / 180.0
-                    print(f"[Line {line_num}] Max field of view={self.hfov} deg")
+                    # Only rfov_eff [rad]: calc_fov later sets every FoV, and
+                    # self.hfov there is the full horizontal FoV in radians.
+                    self.rfov_eff = math.radians(max(angles))
+                    print(f"[Line {line_num}] Max field of view={max(angles)} deg")
                 continue
             # Object surface
             if line.startswith("SO"):
@@ -799,7 +799,6 @@ SURF 0
         print(f"   Done! Created {len(self.surfaces)} objects")
         print(f"   d_sensor={self.d_sensor:.4f}")
         print(f"   r_sensor={self.r_sensor:.4f}")
-        print(f"   hfov={self.hfov:.4f}°")
         print(f"{'=' * 60}\n")
 
         return self
