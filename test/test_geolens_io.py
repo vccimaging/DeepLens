@@ -421,6 +421,31 @@ class TestSEQIO:
             surf.sag(rho, torch.zeros_like(rho)).double().cpu(), sag, rtol=1e-5
         )
 
+    def test_conic_surface_keeps_its_conic(self, test_output_dir):
+        """A Code V conic surface (CON with K, no ASP) keeps its conic.
+
+        Regression: the reader parsed K but built every surface without ASP
+        as a ``Spheric``, so a paraboloid loaded as its base sphere.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "RDM\nEPD 10.0\nYAN 0 10\nSO 0.0 1e10\n"
+            "S 50.0 5.0 N-BK7\n  CON\n  K -1.0\n  CIR 6.0\n  STO\n"
+            "S -50.0 45.0\n  CIR 6.0\nSI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        path = Path(test_output_dir) / "seq_conic.seq"
+        path.write_text(text, encoding="utf-8")
+        surf = GeoLens(filename=str(path)).surfaces[0]
+
+        rho = torch.tensor([1.0, 3.0, 6.0], dtype=torch.float64)
+        c, k = 1 / 50.0, -1.0
+        sag = c * rho**2 / (1 + torch.sqrt(1 - (1 + k) * c**2 * rho**2))
+        rho = rho.to(surf.c)
+        assert torch.allclose(
+            surf.sag(rho, torch.zeros_like(rho)).double().cpu(), sag, rtol=1e-5
+        )
+
     def test_aspheric_lens_round_trips(self, lenses_dir, test_output_dir):
         """Write then read keeps every aspheric coefficient at its order.
 

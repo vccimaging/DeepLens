@@ -436,9 +436,10 @@ SURF 0
     def read_lens_seq(self, filename="./test.seq"):
         """Load the lens from a Code V .seq sequential file.
 
-        Parses standard and aspheric surfaces (conic K and the 4th- to
-        20th-order coefficients A-H, J, mapped to `Aspheric`'s
-        `ai = [a4, ..., a20]`), entrance pupil diameter (EPD), field angles
+        Parses spherical, conic (CON, or any surface with K) and aspheric
+        surfaces (conic K and the 4th- to 20th-order coefficients A-H, J,
+        mapped to `Aspheric`'s `ai = [a4, ..., a20]`), entrance pupil
+        diameter (EPD), field angles
         (YAN, in degrees), aperture stop (STO, on an air gap or a refractive
         surface), and the image surface (SI). Lines ending in `&` continue on
         the next line. A file without EPD (e.g. one that gives FNO) floats
@@ -743,20 +744,23 @@ SURF 0
 
             # Case 2: refractive surface (material change)
             elif current_material != previous_material:
-                if surf_type == "STANDARD":
+                k = surf.get("conic", 0.0)
+                if surf_type == "STANDARD" and k == 0.0:
                     created = Spheric(c=c, r=r, d_next=d_next, mat2=current_material)
                     status = " (stop surface)" if is_stop else ""
                     print(
                         f"   Created spherical surface{status}: Spheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, mat2='{current_material}')"
                     )
 
-                elif surf_type == "ASPHERIC":
-                    k = surf.get("conic", 0.0)
+                else:
+                    # An ASP surface, or a conic (CON) one: K without ASP.
                     asph_coeffs = surf.get("asph_coeffs", {})
 
                     # Code V's A-H, J are the ρ⁴ to ρ²⁰ terms, the same
                     # orders as Aspheric's ai = [a4, a6, ..., a20].
-                    ai = [asph_coeffs.get(key, 0.0) for key in "ABCDEFGHJ"]
+                    ai = []
+                    if surf_type == "ASPHERIC":
+                        ai = [asph_coeffs.get(key, 0.0) for key in "ABCDEFGHJ"]
 
                     created = Aspheric(
                         c=c,
