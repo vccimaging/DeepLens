@@ -494,12 +494,43 @@ class Aspheric(Surface):
 
         return surf_dict
 
+    def _check_export_orders(self, orders, fmt, where):
+        """Raise if a polynomial term an export cannot write is not round-off.
+
+        Args:
+            orders (Container[int]): The ρ orders the export can write, e.g.
+                `range(2, 18, 2)` for Zemax EVENASPH (a2 to a16).
+            fmt (str): The export format, for the error message.
+            where (str): The surface, for the error message.
+
+        Raises:
+            NotImplementedError: If a coefficient of any other order adds more
+                than 1e-6 mm of sag at the semi-aperture `r`. Smaller terms
+                are round-off and may be dropped.
+        """
+        terms = [(2, self.ai2)] if self.ai2 is not None else []
+        terms += [
+            (2 * (i + 2), getattr(self, f"ai{2 * (i + 2)}"))
+            for i in range(self.ai_degree)
+        ]
+        for order, coeff in terms:
+            a = coeff.item()
+            sag = abs(a) * self.r**order
+            if order not in orders and sag > 1e-6:
+                raise NotImplementedError(
+                    f"{fmt} export cannot write the rho^{order} term "
+                    f"a{order} = {a:.6g} of {where}: it adds {sag:.3g} mm of "
+                    f"sag at r = {self.r} mm, above the 1e-6 mm that may be "
+                    "dropped. JSON keeps every term, Code V .seq keeps a4 to "
+                    "a20, and Zemax .zmx keeps a2 to a16."
+                )
+
     def zmx_str(self, surf_idx, d_next):
         """Return the Zemax (.zmx) text block for this surface.
 
         Emits an `EVENASPH` surface. PARM 1 holds the legacy 2nd-order
         coefficient `a2`, and PARM 2 onward hold `a4, a6, a8, ...`, padded
-        with zeros up to PARM 8 (a16).
+        with zeros up to PARM 8 (a16), the last term EVENASPH has.
 
         Args:
             surf_idx (int): Surface index in the Zemax file.
@@ -507,9 +538,14 @@ class Aspheric(Surface):
 
         Returns:
             zmx_str (str): Multi-line Zemax surface description.
+
+        Raises:
+            NotImplementedError: If a term above a16 (an AutoLens asphere has
+                a18) adds more than 1e-6 mm of sag at the semi-aperture.
         """
         # EVENASPH holds any base curvature, a flat one included, with or
-        # without polynomial terms.
+        # without polynomial terms, but nothing above PARM 8.
+        self._check_export_orders(range(2, 18, 2), "Zemax", f"SURF {surf_idx}")
 
         # Collect absolute ai values, PARM 1 = a2, PARM 2+ = a4, a6, ...
         abs_ai = [self.ai2.item() if self.ai2 is not None else 0.0]

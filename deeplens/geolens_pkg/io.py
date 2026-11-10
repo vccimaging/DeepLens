@@ -360,6 +360,12 @@ class GeoLensIO:
 
         Args:
             filename (str, optional): Output file path. Defaults to './test.zmx'.
+
+        Raises:
+            NotImplementedError: If a surface type has no Zemax form, or an
+                aspheric term above a16 (EVENASPH stops at PARM 8), e.g. the
+                a18 of every AutoLens asphere, adds more than 1e-6 mm of sag
+                at its semi-aperture.
         """
         lens_zmx_str = ""
         if self.float_enpd:
@@ -832,8 +838,9 @@ SURF 0
         Raises:
             NotImplementedError: If the lens has a surface type the writer
                 cannot express, e.g. `QTypeFreeform`, `Cubic` or `ThinLens`,
-                or an aspheric surface whose legacy ρ² term `a2` (Code V's ASP
-                has none) adds more than 1e-6 mm of sag at its semi-aperture.
+                or an aspheric term Code V's ASP has no coefficient for (the
+                legacy ρ² `a2`, or a22 and up) that adds more than 1e-6 mm of
+                sag at its semi-aperture.
         """
 
         import datetime
@@ -895,18 +902,10 @@ SURF 0
             is_stop_surface = getattr(surf, "is_aperture", False)
 
             if is_aspheric:
-                # Code V's ASP has no ρ² term. Refuse a legacy a2 rather than
-                # drop it, unless its sag is round-off (e.g. pancake's 2e-14).
-                if surf.ai2 is not None:
-                    a2 = surf.ai2.item()
-                    a2_sag = abs(a2) * surf.r**2
-                    if a2_sag > 1e-6:
-                        raise NotImplementedError(
-                            f"Code V export cannot write the legacy rho^2 term "
-                            f"a2 = {a2:.6g} of surface {idx}: it adds "
-                            f"{a2_sag:.3g} mm of sag at r = {surf.r} mm, above "
-                            "the 1e-6 mm that may be dropped."
-                        )
+                # Code V's ASP has A-J (a4 to a20) but no ρ² term. Refuse a
+                # legacy a2 or a22+ rather than drop it, unless its sag is
+                # round-off (e.g. pancake's 2e-14 a2).
+                surf._check_export_orders(range(4, 22, 2), "Code V", f"surface {idx}")
 
                 if abs(surf.c) > 1e-10:
                     radius = 1.0 / surf.c

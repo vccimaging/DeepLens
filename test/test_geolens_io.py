@@ -598,6 +598,60 @@ class TestCrossFormat:
         assert len(lens2.surfaces) == len(lens.surfaces)
         assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
 
+    @pytest.mark.parametrize(
+        "suffix, order, edge_sag, writable",
+        [
+            (".zmx", 18, 1e-2, False),
+            (".zmx", 18, 1e-9, True),
+            (".seq", 18, 1e-2, True),
+            (".seq", 22, 1e-2, False),
+        ],
+    )
+    def test_high_order_term_is_written_or_refused(
+        self, suffix, order, edge_sag, writable, lenses_dir, test_output_dir
+    ):
+        """A term a format cannot hold raises unless it is round-off.
+
+        Regression: Zemax EVENASPH stops at a16, and the writer dropped the
+        a18 of every AutoLens asphere without a word, up to millimetres of
+        sag on the 2026-10-06 AutoLens designs. The Code V writer dropped a22
+        and up the same way. Focal length cannot show such a drop, so the
+        round trip compares sag.
+        """
+        from deeplens import GeoLens
+        from deeplens.geometric_surface import Aspheric
+
+        lens = GeoLens(filename=os.path.join(lenses_dir, "cooke.json"))
+        first = lens.surfaces[0]
+        ai = [0.0] * (order // 2 - 1)  # a4 ... a{order}
+        ai[-1] = edge_sag / first.r**order
+        surf = Aspheric(
+            r=first.r,
+            d_next=float(first.d_next),
+            c=float(first.c),
+            k=0.0,
+            ai=ai,
+            mat2=first.mat2.get_name(),
+            device=first.c.device,
+        )
+        lens.surfaces[0] = surf
+        path = Path(test_output_dir) / f"high_order_a{order}_{edge_sag}{suffix}"
+        write = getattr(lens, f"write_lens_{suffix[1:]}")
+
+        if not writable:
+            with pytest.raises(NotImplementedError, match=rf"rho\^{order} term"):
+                write(str(path))
+            return
+        write(str(path))
+        surf2 = GeoLens(filename=str(path)).surfaces[0]
+        rho = torch.linspace(0.0, surf.r, 5).to(surf.c)
+        assert torch.allclose(
+            surf2.sag(rho, torch.zeros_like(rho)),
+            surf.sag(rho, torch.zeros_like(rho)),
+            rtol=1e-5,
+            atol=1e-7,
+        )
+
     def test_json_to_zmx(self, sample_singlet_lens, test_output_dir):
         """Read JSON → write ZMX → read ZMX: foclen should be similar."""
         lens = sample_singlet_lens
