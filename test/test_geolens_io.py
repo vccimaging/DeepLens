@@ -446,6 +446,27 @@ class TestSEQIO:
             surf.sag(rho, torch.zeros_like(rho)).double().cpu(), sag, rtol=1e-5
         )
 
+    def test_leading_air_gap_is_object_distance(self, test_output_dir):
+        """A skipped air surface ahead of the lens moves a finite object away.
+
+        Regression: the reader added a skipped surface's thickness to the
+        surface before it, and with no surface yet it dropped the gap, so the
+        object below sat 200 mm from the lens instead of 220 mm.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "RDM\nEPD 10.0\nYAN 0 10\nSO 0.0 200.0\nS 0.0 20.0\n  CIR 6.0\n"
+            "S 50.0 5.0 N-BK7\n  CIR 6.0\n  STO\nS -50.0 60.0\n  CIR 6.0\n"
+            "SI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        path = Path(test_output_dir) / "seq_leading_gap.seq"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+
+        assert len(lens.surfaces) == 2
+        assert lens.obj_depth == pytest.approx(-220.0)
+
     def test_aspheric_lens_round_trips(self, lenses_dir, test_output_dir):
         """Write then read keeps every aspheric coefficient at its order.
 

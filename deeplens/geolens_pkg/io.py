@@ -681,6 +681,7 @@ SURF 0
         d = 0.0  # Cumulative distance from the first optical surface to the current surface
         previous_material = "air"
         pending_gap = 0.0
+        finite_object = False
 
         for surf in surfaces:
             surf_idx = surf["index"]
@@ -693,6 +694,7 @@ SURF 0
             if surf_type == "OBJECT":
                 obj_thickness = surf["thickness"]
                 if obj_thickness < 1e9:  # Finite object distance
+                    finite_object = True
                     self.obj_depth = -float(obj_thickness)
                     print(
                         f"   Object surface thickness={obj_thickness} → obj_depth={self.obj_depth:.4f}"
@@ -785,6 +787,9 @@ SURF 0
             if created is not None:
                 if pending_gap != 0.0 and self.surfaces:
                     self.surfaces[-1].d_next += pending_gap
+                elif pending_gap != 0.0 and finite_object:
+                    # Air ahead of the first surface is object distance.
+                    self.obj_depth -= pending_gap
                 pending_gap = 0.0
                 created.is_aperture = is_stop
                 self.surfaces.append(created)
