@@ -508,12 +508,8 @@ class Aspheric(Surface):
         Returns:
             zmx_str (str): Multi-line Zemax surface description.
         """
-        assert self.c.item() != 0, (
-            "Aperture surface is re-implemented in Aperture class."
-        )
-        assert self.ai is not None or self.k != 0, (
-            "Spheric surface is re-implemented in Spheric class."
-        )
+        # EVENASPH holds any base curvature, a flat one included, with or
+        # without polynomial terms.
 
         # Collect absolute ai values, PARM 1 = a2, PARM 2+ = a4, a6, ...
         abs_ai = [self.ai2.item() if self.ai2 is not None else 0.0]

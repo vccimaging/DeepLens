@@ -125,6 +125,40 @@ class TestZMXIO:
             with pytest.raises(NotImplementedError, match=type(surf).__name__):
                 surf.zmx_str(surf_idx=1, d_next=torch.tensor(5.0))
 
+    def test_flat_base_asphere_round_trips(self, test_output_dir):
+        """An EVENASPH with zero base curvature writes and reads back.
+
+        Regression: ``Aspheric.zmx_str`` asserted ``c != 0``, so a lens read
+        from a valid Zemax file with a flat-base asphere (e.g. a Schmidt
+        plate) raised AssertionError on export.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "VERS 190513 80 123457 L123457\nMODE SEQ\nUNIT MM X W X CM MR CPMM\n"
+            "ENPD 10.0\nYFLN 0.0 5.0 10.0\n"
+            "SURF 0\n  TYPE STANDARD\n  CURV 0.0\n  DISZ INFINITY\n"
+            "SURF 1\n  TYPE EVENASPH\n  CURV 0.0\n  DISZ 3.0\n"
+            '  GLAS N-BK7 0 0 1.5168 64.17\n  DIAM 6.0 1 0 0 1 ""\n'
+            "  PARM 1 0.0\n  PARM 2 1e-4\n  STOP\n"
+            "SURF 2\n  TYPE STANDARD\n  CURV -0.02\n  DISZ 95.0\n"
+            '  DIAM 6.0 1 0 0 1 ""\n'
+            "SURF 3\n  TYPE STANDARD\n  CURV 0.0\n  DISZ 0.0\n  DIAM 5.0\n"
+        )
+        path = Path(test_output_dir) / "zmx_flat_asphere.zmx"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+        out = Path(test_output_dir) / "zmx_flat_asphere_out.zmx"
+        lens.write_lens_zmx(str(out))
+        lens2 = GeoLens(filename=str(out))
+
+        surf, surf2 = lens.surfaces[0], lens2.surfaces[0]
+        rho = torch.linspace(0.0, surf.r, 5).to(surf.c)
+        assert torch.allclose(
+            surf2.sag(rho, torch.zeros_like(rho)), surf.sag(rho, torch.zeros_like(rho))
+        )
+        assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
+
     def test_zmx_aperture_size_roundtrip(self, sample_cellphone_lens, test_output_dir):
         """Aperture semi-diameter must survive a .zmx write/read round-trip."""
         from deeplens import GeoLens
