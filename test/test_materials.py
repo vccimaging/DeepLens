@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from deeplens.material import Material, RII_data
+from deeplens.material.materials import CUSTOM_data
 
 # Spectral lines used for nd/Vd: He d-line, H F-line, H C-line [µm].
 WVLN_D, WVLN_F, WVLN_C = 0.5875618, 0.4861327, 0.6562725
@@ -411,3 +412,31 @@ class TestMaterialEdgeCases:
         n = mat.ior(wvln)
 
         assert n.device.type == device_auto.type
+
+
+class TestCustomTableConsistency:
+    """The stored (n, V) of a custom-table glass matches its own formula."""
+
+    @pytest.mark.parametrize(
+        "name",
+        sorted(
+            name
+            for table in ("SELLMEIER_TABLE", "SCHOTT_TABLE")
+            for name in CUSTOM_data[table]
+            if name in CUSTOM_data["MATERIAL_TABLE"] and name != "air"
+        ),
+    )
+    def test_stored_nd_vd_match_dispersion(self, name, device_auto):
+        """`n`/`V` feed the Zemax model glass and the start of material optimisation.
+
+        Regression: hk51 stored nd = 1.5501, but its Sellmeier terms (those of
+        CDGM H-K51, nd 1.52307) give 1.5231, so ``acl12708u`` exported to
+        .zmx with its focal length 4.5% off.
+        """
+        mat = Material(name=name, device=device_auto)
+        nd, nf, nc = (
+            mat.ior(torch.tensor([w], device=device_auto)).item()
+            for w in (WVLN_D, WVLN_F, WVLN_C)
+        )
+        assert nd == pytest.approx(mat.n, abs=2e-3)
+        assert (nd - 1) / (nf - nc) == pytest.approx(mat.V, abs=1.0)
