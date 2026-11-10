@@ -872,15 +872,10 @@ SURF 0
         for idx, surf in enumerate(self.surfaces):
             d_next = float(surf.d_next)
 
-            current_material = getattr(surf, "mat2", "air")
-
-            if current_material is None or current_material == "air":
-                material_str = ""
-            elif isinstance(current_material, str):
-                material_str = f" {current_material.upper()}"
-            else:
-                material_name = getattr(current_material, "name", str(current_material))
-                material_str = f" {material_name.upper()}"
+            # get_name() gives an optimised glass as its current "n/V", as the
+            # JSON writer does; `name` would still be the starting glass.
+            material_name = surf.mat2.get_name()
+            material_str = "" if material_name == "air" else f" {material_name.upper()}"
 
             is_aperture = surf.__class__.__name__ == "Aperture"
 

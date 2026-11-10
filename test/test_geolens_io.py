@@ -530,6 +530,30 @@ class TestSEQIO:
         )
         assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
 
+    def test_optimized_glass_is_written(self, sample_singlet_lens, test_output_dir):
+        """A glass under optimisation exports its current n/V, as JSON does.
+
+        Regression: the writer took ``Material.name``, which stays the
+        starting glass, so the optimised index and Abbe number were reverted.
+        Air surfaces were also written as an explicit `` AIR``, because a
+        ``Material`` never equals the string ``"air"``.
+        """
+        from deeplens import GeoLens
+
+        lens = sample_singlet_lens
+        idx = next(i for i, s in enumerate(lens.surfaces) if s.mat2.name != "air")
+        mat = lens.surfaces[idx].mat2
+        mat.get_optimizer_params()
+        with torch.no_grad():
+            mat.n += 0.05
+
+        path = Path(test_output_dir) / "seq_optimized_glass.seq"
+        lens.write_lens_seq(str(path))
+        assert " AIR" not in path.read_text(encoding="utf-8")
+        mat2 = GeoLens(filename=str(path)).surfaces[idx].mat2
+        assert float(mat2.n) == pytest.approx(mat.n.item(), abs=1e-4)
+        assert float(mat2.V) == pytest.approx(mat.V.item(), abs=1e-2)
+
     @pytest.mark.parametrize("surf_type", ["QTypeFreeform", "ThinLens"])
     def test_unsupported_surface_type_is_rejected(
         self, surf_type, lenses_dir, test_output_dir
