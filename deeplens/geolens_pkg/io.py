@@ -447,9 +447,10 @@ SURF 0
         mapped to `Aspheric`'s `ai = [a4, ..., a20]`), entrance pupil
         diameter (EPD), field angles
         (YAN, in degrees), aperture stop (STO, on an air gap or a refractive
-        surface), and the image surface (SI). Lines ending in `&` continue on
-        the next line. A file without EPD (e.g. one that gives FNO) floats
-        the pupil on the stop. Populates `self.surfaces`,
+        surface), and the image surface (SI). A surface's RDY, CUY or THI
+        line overrides its S-line radius or thickness. Lines ending in `&`
+        continue on the next line. A file without EPD (e.g. one that gives
+        FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
         `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
         Progress is printed to stdout.
@@ -462,9 +463,14 @@ SURF 0
             self (GeoLens): The updated lens (for chaining).
 
         Raises:
-            ValueError: If the file has no image surface (SI), or a surface has
-                no CIR semi-aperture and the file no EPD to default it to.
-            NotImplementedError: If a glass is not in the material catalogs.
+            ValueError: If the file has no image surface (SI), a surface has
+                no CIR semi-aperture and the file no EPD to default it to, or
+                its length unit is not millimetres (`DIM I`, `DIM C`).
+            NotImplementedError: If a glass is not in the material catalogs,
+                the file is in curvature mode (`RDM NO`), or a surface has a
+                shape or position no DeepLens surface here holds: SPS, XTO,
+                YTO, RDX, CUX, DIF, or a nonzero XDE, YDE, ZDE, ADE, BDE or
+                CDE.
         """
         print(f"\n{'=' * 60}")
         print(f"Start reading CODE V file: {filename}")
@@ -505,10 +511,28 @@ SURF 0
             continued = ""
             commands += [(line_num, command.strip()) for command in line.split(";")]
         for line_num, line in commands:
+            # DeepLens lengths are millimetres, and the S lines below are read
+            # as radii. A file in inches or centimetres (DIM I, DIM C), or in
+            # curvature mode (RDM NO), would be misread length by length.
+            words = line.split()
+            if words and words[0].upper() == "DIM":
+                unit = words[1].upper() if len(words) > 1 else "<missing>"
+                if unit not in ("M", "MM"):
+                    raise ValueError(
+                        f"Unsupported Code V length unit DIM {unit} on line "
+                        f"{line_num}; only DIM M (millimetres) is supported."
+                    )
+                continue
+            if words and words[0].upper() == "RDM":
+                if len(words) > 1 and words[1].upper().startswith("N"):
+                    raise NotImplementedError(
+                        f"Code V curvature mode ({line}, line {line_num}) is not "
+                        "supported; the reader takes S-line values as radii."
+                    )
+                continue
             # Skip irrelevant lines
             if not line or line.startswith(
                 (
-                    "RDM",
                     "TITLE",
                     "UID",
                     "GO",
@@ -521,7 +545,6 @@ SURF 0
                     "VUY",
                     "VLY",
                     "DOR",
-                    "DIM",
                     "THC",
                 )
             ):
@@ -613,6 +636,40 @@ SURF 0
                 continue
             # Handle surface attributes (CIR, STO, ASP, K, A~J, etc.)
             if current_surface:
+                command, *values = line.split()
+                command = command.upper()
+                # A shape or position the surfaces below cannot hold is
+                # refused rather than dropped: special surfaces (SPS),
+                # toroids and anamorphic curvatures (XTO, YTO, RDX, CUX),
+                # diffractive surfaces (DIF), and a nonzero decenter or tilt.
+                decentered = False
+                if command in ("XDE", "YDE", "ZDE", "ADE", "BDE", "CDE"):
+                    try:
+                        decentered = any(float(v) != 0.0 for v in values)
+                    except ValueError:  # a qualifier, e.g. a surface range
+                        decentered = True
+                if decentered or command in ("SPS", "XTO", "YTO", "RDX", "CUX", "DIF"):
+                    raise NotImplementedError(
+                        f"Code V command {line!r} (line {line_num}) on surface "
+                        f"{current_surface['index']} is not supported."
+                    )
+                # Y radius, Y curvature and thickness given after the S line.
+                if command in ("RDY", "CUY", "THI"):
+                    try:
+                        (value,) = (float(v) for v in values)
+                    except ValueError as exc:
+                        raise NotImplementedError(
+                            f"Code V command {line!r} (line {line_num}) is not "
+                            "supported; only a single value is."
+                        ) from exc
+                    if command == "THI":
+                        current_surface["thickness"] = value
+                    else:
+                        if command == "RDY":
+                            value = 1.0 / value if abs(value) > 1e-10 else 0.0
+                        current_surface["curvature"] = value
+                    continue
+
                 if line.startswith("CIR"):
                     current_surface["diameter"] = float(line.split()[1])
                     print(f"[Line {line_num}]   → CIR={current_surface['diameter']}")
@@ -825,9 +882,10 @@ SURF 0
         conic K and the 4th- to 20th-order coefficients A-H, J), pure
         apertures as `STO` air surfaces, the `STO` flag of a refractive stop,
         materials, field angles (YAN at 0, 0.707, and 0.99 of the effective
-        half-FoV, in degrees), entrance pupil diameter (for a floating pupil,
-        the paraxial one the stop gives), and the image surface in Code V
-        format.
+        half-FoV, in degrees), the lens's `wvln_rgb` (WL, in nm, with the
+        green one as reference wavelength 2), entrance pupil diameter (for a
+        floating pupil, the paraxial one the stop gives), and the image
+        surface in Code V format.
 
         Args:
             filename (str, optional): Output file path. Defaults to './test.seq'.
@@ -849,12 +907,15 @@ SURF 0
         # Code V has no floating pupil, so export the paraxial entrance pupil
         # diameter that the stop size gives.
         enpd = 2 * float(self.entr_pupilr_parax) if self.float_enpd else self.enpd
+        # The lens's own R, G, B wavelengths in nm, as the Zemax writer's WAVL;
+        # REF 2 is the green one, as its PWAV 2.
+        wl = " ".join(f"{1000 * w:g}" for w in self.wvln_rgb)
 
         head_str = f"""RDM;LEN       "VERSION: 2023.03       LENS VERSION: 89       Creation Date:  {current_date}"
     TITLE 'Lens Design'
     EPD   {enpd}
     DIM   M
-    WL    650.0 550.0 480.0
+    WL    {wl}
     REF   2
     WTW   1 2 1
     INI   '   '

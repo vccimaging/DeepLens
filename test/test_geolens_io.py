@@ -501,6 +501,105 @@ class TestSEQIO:
         assert len(lens.surfaces) == 2
         assert lens.obj_depth == pytest.approx(-220.0)
 
+    @pytest.mark.parametrize(
+        ("header", "error"),
+        [
+            ("DIM I", ValueError),
+            ("DIM C", ValueError),
+            ("RDM NO", NotImplementedError),
+            ("DIM M", None),
+            ("DIM MM", None),
+            ("RDM", None),
+            ("", None),
+        ],
+    )
+    def test_units_and_radius_mode(self, header, error, test_output_dir):
+        """A file in inches, centimetres or curvature mode is refused.
+
+        Regression: the reader skipped DIM and RDM, so ``DIM I`` and ``DIM C``
+        files loaded as millimetres (f 49.21 for all three units), and a file
+        in curvature mode would have had its curvatures read as radii.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            f"{header}\nEPD 10.0\nYAN 0 10\nSO 0.0 1e10\n"
+            "S 50.0 5.0 N-BK7\n  CIR 6.0\n  STO\nS -50.0 45.0\n  CIR 6.0\n"
+            "SI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        path = Path(test_output_dir) / f"seq_units_{header.replace(' ', '_')}.seq"
+        path.write_text(text, encoding="utf-8")
+        if error is None:
+            lens = GeoLens(filename=str(path))
+            assert float(lens.foclen) == pytest.approx(49.21, abs=0.01)
+        else:
+            with pytest.raises(error, match=header):
+                GeoLens(filename=str(path))
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            "ADE 5.0",
+            "YDE 0.0 1.0",
+            "SPS ODD",
+            "YTO",
+            "RDX 30.0",
+            "CUX 0.02",
+            "DIF HOE",
+            "XDE 0.0; ADE 2.0",
+            "THI S3 5.0",
+        ],
+    )
+    def test_unsupported_geometry_is_refused(self, extra, test_output_dir):
+        """A decenter, tilt or surface shape the reader cannot hold raises.
+
+        Regression: the reader ignored every such command, so a tilted,
+        toroidal, special (SPS) or diffractive surface loaded as the plain
+        centred sphere of its S line, f 49.21 in each case.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "RDM\nEPD 10.0\nYAN 0 10\nSO 0.0 1e10\n"
+            f"S 50.0 5.0 N-BK7\n  CIR 6.0\n  STO\n  {extra}\n"
+            "S -50.0 45.0\n  CIR 6.0\nSI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        path = Path(test_output_dir) / "seq_unsupported_geometry.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match="Code V command"):
+            GeoLens(filename=str(path))
+
+    @pytest.mark.parametrize(
+        ("extra", "radius", "thickness"),
+        [
+            ("XDE 0.0; ADE 0.0; SLB 'front'", 50.0, 5.0),
+            ("RDY 40.0", 40.0, 5.0),
+            ("CUY 0.025", 40.0, 5.0),
+            ("RDY 0.0", math.inf, 5.0),
+            ("THI 4.0", 50.0, 4.0),
+        ],
+    )
+    def test_radius_and_thickness_overrides(
+        self, extra, radius, thickness, test_output_dir
+    ):
+        """RDY, CUY and THI after an S line override its radius or thickness.
+
+        Regression: the reader ignored them, so the S-line values stood. A
+        zero decenter and a label are harmless and still load.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "RDM\nEPD 10.0\nYAN 0 10\nSO 0.0 1e10\n"
+            f"S 50.0 5.0 N-BK7\n  CIR 6.0\n  STO\n  {extra}\n"
+            "S -50.0 45.0\n  CIR 6.0\nSI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        path = Path(test_output_dir) / "seq_overrides.seq"
+        path.write_text(text, encoding="utf-8")
+        surf = GeoLens(filename=str(path)).surfaces[0]
+        assert float(surf.c) == pytest.approx(1.0 / radius)
+        assert float(surf.d_next) == pytest.approx(thickness)
+
     def test_aspheric_lens_round_trips(self, lenses_dir, test_output_dir):
         """Write then read keeps every aspheric coefficient at its order.
 
@@ -553,6 +652,31 @@ class TestSEQIO:
         mat2 = GeoLens(filename=str(path)).surfaces[idx].mat2
         assert float(mat2.n) == pytest.approx(mat.n.item(), abs=1e-4)
         assert float(mat2.V) == pytest.approx(mat.V.item(), abs=1e-2)
+
+    @pytest.mark.parametrize(
+        "wvln_rgb", [None, [0.62, 0.53, 0.47]], ids=["default", "custom"]
+    )
+    def test_wavelengths_are_the_lens_own(
+        self, wvln_rgb, sample_singlet_lens, test_output_dir
+    ):
+        """The WL line lists the lens's R, G, B wavelengths in nm.
+
+        Regression: the writer always wrote ``WL 650.0 550.0 480.0``, not the
+        default 656/587/486 nm nor any custom set, so Code V evaluated the
+        lens at other wavelengths, 550 nm for reference. Both readers skip
+        WL, so only the written line shows this.
+        """
+        lens = sample_singlet_lens
+        if wvln_rgb is not None:
+            lens.wvln_rgb = wvln_rgb
+        path = Path(test_output_dir) / "seq_wavelengths.seq"
+        lens.write_lens_seq(str(path))
+
+        lines = path.read_text(encoding="utf-8").splitlines()
+        wl = next(line.split()[1:] for line in lines if line.split()[:1] == ["WL"])
+        assert [float(w) for w in wl] == pytest.approx(
+            [1000 * w for w in lens.wvln_rgb]
+        )
 
     @pytest.mark.parametrize("surf_type", ["QTypeFreeform", "ThinLens"])
     def test_unsupported_surface_type_is_rejected(
