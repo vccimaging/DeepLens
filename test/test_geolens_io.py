@@ -501,6 +501,41 @@ class TestSEQIO:
         assert len(lens.surfaces) == 2
         assert lens.obj_depth == pytest.approx(-220.0)
 
+    @pytest.mark.parametrize(
+        ("header", "error"),
+        [
+            ("DIM I", ValueError),
+            ("DIM C", ValueError),
+            ("RDM NO", NotImplementedError),
+            ("DIM M", None),
+            ("DIM MM", None),
+            ("RDM", None),
+            ("", None),
+        ],
+    )
+    def test_units_and_radius_mode(self, header, error, test_output_dir):
+        """A file in inches, centimetres or curvature mode is refused.
+
+        Regression: the reader skipped DIM and RDM, so ``DIM I`` and ``DIM C``
+        files loaded as millimetres (f 49.21 for all three units), and a file
+        in curvature mode would have had its curvatures read as radii.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            f"{header}\nEPD 10.0\nYAN 0 10\nSO 0.0 1e10\n"
+            "S 50.0 5.0 N-BK7\n  CIR 6.0\n  STO\nS -50.0 45.0\n  CIR 6.0\n"
+            "SI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        path = Path(test_output_dir) / f"seq_units_{header.replace(' ', '_')}.seq"
+        path.write_text(text, encoding="utf-8")
+        if error is None:
+            lens = GeoLens(filename=str(path))
+            assert float(lens.foclen) == pytest.approx(49.21, abs=0.01)
+        else:
+            with pytest.raises(error, match=header):
+                GeoLens(filename=str(path))
+
     def test_aspheric_lens_round_trips(self, lenses_dir, test_output_dir):
         """Write then read keeps every aspheric coefficient at its order.
 

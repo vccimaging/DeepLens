@@ -462,9 +462,11 @@ SURF 0
             self (GeoLens): The updated lens (for chaining).
 
         Raises:
-            ValueError: If the file has no image surface (SI), or a surface has
-                no CIR semi-aperture and the file no EPD to default it to.
-            NotImplementedError: If a glass is not in the material catalogs.
+            ValueError: If the file has no image surface (SI), a surface has
+                no CIR semi-aperture and the file no EPD to default it to, or
+                its length unit is not millimetres (`DIM I`, `DIM C`).
+            NotImplementedError: If a glass is not in the material catalogs,
+                or the file is in curvature mode (`RDM NO`).
         """
         print(f"\n{'=' * 60}")
         print(f"Start reading CODE V file: {filename}")
@@ -505,10 +507,28 @@ SURF 0
             continued = ""
             commands += [(line_num, command.strip()) for command in line.split(";")]
         for line_num, line in commands:
+            # DeepLens lengths are millimetres, and the S lines below are read
+            # as radii. A file in inches or centimetres (DIM I, DIM C), or in
+            # curvature mode (RDM NO), would be misread length by length.
+            words = line.split()
+            if words and words[0].upper() == "DIM":
+                unit = words[1].upper() if len(words) > 1 else "<missing>"
+                if unit not in ("M", "MM"):
+                    raise ValueError(
+                        f"Unsupported Code V length unit DIM {unit} on line "
+                        f"{line_num}; only DIM M (millimetres) is supported."
+                    )
+                continue
+            if words and words[0].upper() == "RDM":
+                if len(words) > 1 and words[1].upper().startswith("N"):
+                    raise NotImplementedError(
+                        f"Code V curvature mode ({line}, line {line_num}) is not "
+                        "supported; the reader takes S-line values as radii."
+                    )
+                continue
             # Skip irrelevant lines
             if not line or line.startswith(
                 (
-                    "RDM",
                     "TITLE",
                     "UID",
                     "GO",
@@ -521,7 +541,6 @@ SURF 0
                     "VUY",
                     "VLY",
                     "DOR",
-                    "DIM",
                     "THC",
                 )
             ):
