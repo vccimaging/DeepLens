@@ -447,9 +447,10 @@ SURF 0
         mapped to `Aspheric`'s `ai = [a4, ..., a20]`), entrance pupil
         diameter (EPD), field angles
         (YAN, in degrees), aperture stop (STO, on an air gap or a refractive
-        surface), and the image surface (SI). Lines ending in `&` continue on
-        the next line. A file without EPD (e.g. one that gives FNO) floats
-        the pupil on the stop. Populates `self.surfaces`,
+        surface), and the image surface (SI). A surface's RDY, CUY or THI
+        line overrides its S-line radius or thickness. Lines ending in `&`
+        continue on the next line. A file without EPD (e.g. one that gives
+        FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
         `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
         Progress is printed to stdout.
@@ -466,7 +467,10 @@ SURF 0
                 no CIR semi-aperture and the file no EPD to default it to, or
                 its length unit is not millimetres (`DIM I`, `DIM C`).
             NotImplementedError: If a glass is not in the material catalogs,
-                or the file is in curvature mode (`RDM NO`).
+                the file is in curvature mode (`RDM NO`), or a surface has a
+                shape or position no DeepLens surface here holds: SPS, XTO,
+                YTO, RDX, CUX, DIF, or a nonzero XDE, YDE, ZDE, ADE, BDE or
+                CDE.
         """
         print(f"\n{'=' * 60}")
         print(f"Start reading CODE V file: {filename}")
@@ -632,6 +636,40 @@ SURF 0
                 continue
             # Handle surface attributes (CIR, STO, ASP, K, A~J, etc.)
             if current_surface:
+                command, *values = line.split()
+                command = command.upper()
+                # A shape or position the surfaces below cannot hold is
+                # refused rather than dropped: special surfaces (SPS),
+                # toroids and anamorphic curvatures (XTO, YTO, RDX, CUX),
+                # diffractive surfaces (DIF), and a nonzero decenter or tilt.
+                decentered = False
+                if command in ("XDE", "YDE", "ZDE", "ADE", "BDE", "CDE"):
+                    try:
+                        decentered = any(float(v) != 0.0 for v in values)
+                    except ValueError:  # a qualifier, e.g. a surface range
+                        decentered = True
+                if decentered or command in ("SPS", "XTO", "YTO", "RDX", "CUX", "DIF"):
+                    raise NotImplementedError(
+                        f"Code V command {line!r} (line {line_num}) on surface "
+                        f"{current_surface['index']} is not supported."
+                    )
+                # Y radius, Y curvature and thickness given after the S line.
+                if command in ("RDY", "CUY", "THI"):
+                    try:
+                        (value,) = (float(v) for v in values)
+                    except ValueError as exc:
+                        raise NotImplementedError(
+                            f"Code V command {line!r} (line {line_num}) is not "
+                            "supported; only a single value is."
+                        ) from exc
+                    if command == "THI":
+                        current_surface["thickness"] = value
+                    else:
+                        if command == "RDY":
+                            value = 1.0 / value if abs(value) > 1e-10 else 0.0
+                        current_surface["curvature"] = value
+                    continue
+
                 if line.startswith("CIR"):
                     current_surface["diameter"] = float(line.split()[1])
                     print(f"[Line {line_num}]   → CIR={current_surface['diameter']}")

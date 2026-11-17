@@ -536,6 +536,70 @@ class TestSEQIO:
             with pytest.raises(error, match=header):
                 GeoLens(filename=str(path))
 
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            "ADE 5.0",
+            "YDE 0.0 1.0",
+            "SPS ODD",
+            "YTO",
+            "RDX 30.0",
+            "CUX 0.02",
+            "DIF HOE",
+            "XDE 0.0; ADE 2.0",
+            "THI S3 5.0",
+        ],
+    )
+    def test_unsupported_geometry_is_refused(self, extra, test_output_dir):
+        """A decenter, tilt or surface shape the reader cannot hold raises.
+
+        Regression: the reader ignored every such command, so a tilted,
+        toroidal, special (SPS) or diffractive surface loaded as the plain
+        centred sphere of its S line, f 49.21 in each case.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "RDM\nEPD 10.0\nYAN 0 10\nSO 0.0 1e10\n"
+            f"S 50.0 5.0 N-BK7\n  CIR 6.0\n  STO\n  {extra}\n"
+            "S -50.0 45.0\n  CIR 6.0\nSI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        path = Path(test_output_dir) / "seq_unsupported_geometry.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match="Code V command"):
+            GeoLens(filename=str(path))
+
+    @pytest.mark.parametrize(
+        ("extra", "radius", "thickness"),
+        [
+            ("XDE 0.0; ADE 0.0; SLB 'front'", 50.0, 5.0),
+            ("RDY 40.0", 40.0, 5.0),
+            ("CUY 0.025", 40.0, 5.0),
+            ("RDY 0.0", math.inf, 5.0),
+            ("THI 4.0", 50.0, 4.0),
+        ],
+    )
+    def test_radius_and_thickness_overrides(
+        self, extra, radius, thickness, test_output_dir
+    ):
+        """RDY, CUY and THI after an S line override its radius or thickness.
+
+        Regression: the reader ignored them, so the S-line values stood. A
+        zero decenter and a label are harmless and still load.
+        """
+        from deeplens import GeoLens
+
+        text = (
+            "RDM\nEPD 10.0\nYAN 0 10\nSO 0.0 1e10\n"
+            f"S 50.0 5.0 N-BK7\n  CIR 6.0\n  STO\n  {extra}\n"
+            "S -50.0 45.0\n  CIR 6.0\nSI 0.0 0.0\n  CIR 5.0\nGO\n"
+        )
+        path = Path(test_output_dir) / "seq_overrides.seq"
+        path.write_text(text, encoding="utf-8")
+        surf = GeoLens(filename=str(path)).surfaces[0]
+        assert float(surf.c) == pytest.approx(1.0 / radius)
+        assert float(surf.d_next) == pytest.approx(thickness)
+
     def test_aspheric_lens_round_trips(self, lenses_dir, test_output_dir):
         """Write then read keeps every aspheric coefficient at its order.
 
