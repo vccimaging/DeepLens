@@ -589,6 +589,31 @@ class TestSEQIO:
         assert float(mat2.n) == pytest.approx(mat.n.item(), abs=1e-4)
         assert float(mat2.V) == pytest.approx(mat.V.item(), abs=1e-2)
 
+    @pytest.mark.parametrize(
+        "wvln_rgb", [None, [0.62, 0.53, 0.47]], ids=["default", "custom"]
+    )
+    def test_wavelengths_are_the_lens_own(
+        self, wvln_rgb, sample_singlet_lens, test_output_dir
+    ):
+        """The WL line lists the lens's R, G, B wavelengths in nm.
+
+        Regression: the writer always wrote ``WL 650.0 550.0 480.0``, not the
+        default 656/587/486 nm nor any custom set, so Code V evaluated the
+        lens at other wavelengths, 550 nm for reference. Both readers skip
+        WL, so only the written line shows this.
+        """
+        lens = sample_singlet_lens
+        if wvln_rgb is not None:
+            lens.wvln_rgb = wvln_rgb
+        path = Path(test_output_dir) / "seq_wavelengths.seq"
+        lens.write_lens_seq(str(path))
+
+        lines = path.read_text(encoding="utf-8").splitlines()
+        wl = next(line.split()[1:] for line in lines if line.split()[:1] == ["WL"])
+        assert [float(w) for w in wl] == pytest.approx(
+            [1000 * w for w in lens.wvln_rgb]
+        )
+
     @pytest.mark.parametrize("surf_type", ["QTypeFreeform", "ThinLens"])
     def test_unsupported_surface_type_is_rejected(
         self, surf_type, lenses_dir, test_output_dir

@@ -844,9 +844,10 @@ SURF 0
         conic K and the 4th- to 20th-order coefficients A-H, J), pure
         apertures as `STO` air surfaces, the `STO` flag of a refractive stop,
         materials, field angles (YAN at 0, 0.707, and 0.99 of the effective
-        half-FoV, in degrees), entrance pupil diameter (for a floating pupil,
-        the paraxial one the stop gives), and the image surface in Code V
-        format.
+        half-FoV, in degrees), the lens's `wvln_rgb` (WL, in nm, with the
+        green one as reference wavelength 2), entrance pupil diameter (for a
+        floating pupil, the paraxial one the stop gives), and the image
+        surface in Code V format.
 
         Args:
             filename (str, optional): Output file path. Defaults to './test.seq'.
@@ -868,12 +869,15 @@ SURF 0
         # Code V has no floating pupil, so export the paraxial entrance pupil
         # diameter that the stop size gives.
         enpd = 2 * float(self.entr_pupilr_parax) if self.float_enpd else self.enpd
+        # The lens's own R, G, B wavelengths in nm, as the Zemax writer's WAVL;
+        # REF 2 is the green one, as its PWAV 2.
+        wl = " ".join(f"{1000 * w:g}" for w in self.wvln_rgb)
 
         head_str = f"""RDM;LEN       "VERSION: 2023.03       LENS VERSION: 89       Creation Date:  {current_date}"
     TITLE 'Lens Design'
     EPD   {enpd}
     DIM   M
-    WL    650.0 550.0 480.0
+    WL    {wl}
     REF   2
     WTW   1 2 1
     INI   '   '
