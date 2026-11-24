@@ -448,8 +448,9 @@ SURF 0
         diameter (EPD), field angles
         (YAN, in degrees), aperture stop (STO, on an air gap or a refractive
         surface), and the image surface (SI). A surface's RDY, CUY or THI
-        line overrides its S-line radius or thickness. Lines ending in `&`
-        continue on the next line. A file without EPD (e.g. one that gives
+        line overrides its S-line radius or thickness. Commands are
+        case-insensitive, any whitespace separates their words, and lines
+        ending in `&` continue on the next line. A file without EPD (e.g. one that gives
         FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
         `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
@@ -464,8 +465,9 @@ SURF 0
 
         Raises:
             ValueError: If the file has no image surface (SI), a surface has
-                no CIR semi-aperture and the file no EPD to default it to, or
-                its length unit is not millimetres (`DIM I`, `DIM C`).
+                no CIR semi-aperture and the file no EPD to default it to, an
+                aspheric coefficient is not a number, or the length unit is
+                not millimetres (`DIM I`, `DIM C`).
             NotImplementedError: If a glass is not in the material catalogs,
                 the file is in curvature mode (`RDM NO`), or a surface has a
                 shape or position no DeepLens surface here holds: SPS, XTO,
@@ -492,6 +494,7 @@ SURF 0
         current_surface = {}
         surface_index = 0
         global_diameter = None
+        asph_keys = ("A", "B", "C", "D", "E", "F", "G", "H", "J")
         # Without EPD (e.g. an FNO aperture), the stop sets the pupil.
         self.enpd = None
         self.float_enpd = True
@@ -500,7 +503,10 @@ SURF 0
 
         # "!" starts a Code V comment, a trailing "&" continues the line, and
         # ";" separates commands on one line, so every branch below sees a
-        # single command.
+        # single command. Code V commands are case-insensitive and any
+        # whitespace separates their words, so each command is upper-cased
+        # and matched on its first word; the glass names it carries are
+        # looked up case-insensitively anyway.
         commands = []
         continued = ""
         for line_num, line in enumerate(lines, 1):
@@ -509,49 +515,36 @@ SURF 0
                 continued = line[:-1] + " "
                 continue
             continued = ""
-            commands += [(line_num, command.strip()) for command in line.split(";")]
+            commands += [
+                (line_num, command.strip().upper()) for command in line.split(";")
+            ]
         for line_num, line in commands:
+            if not line.split():
+                continue
+            command, *values = line.split()
             # DeepLens lengths are millimetres, and the S lines below are read
             # as radii. A file in inches or centimetres (DIM I, DIM C), or in
             # curvature mode (RDM NO), would be misread length by length.
-            words = line.split()
-            if words and words[0].upper() == "DIM":
-                unit = words[1].upper() if len(words) > 1 else "<missing>"
+            if command == "DIM":
+                unit = values[0] if values else "<missing>"
                 if unit not in ("M", "MM"):
                     raise ValueError(
                         f"Unsupported Code V length unit DIM {unit} on line "
                         f"{line_num}; only DIM M (millimetres) is supported."
                     )
                 continue
-            if words and words[0].upper() == "RDM":
-                if len(words) > 1 and words[1].upper().startswith("N"):
+            if command == "RDM":
+                if values and values[0].startswith("N"):
                     raise NotImplementedError(
                         f"Code V curvature mode ({line}, line {line_num}) is not "
                         "supported; the reader takes S-line values as radii."
                     )
                 continue
-            # Skip irrelevant lines
-            if not line or line.startswith(
-                (
-                    "TITLE",
-                    "UID",
-                    "GO",
-                    "WL",
-                    "XAN",
-                    "REF",
-                    "WTW",
-                    "INI",
-                    "WTF",
-                    "VUY",
-                    "VLY",
-                    "DOR",
-                    "THC",
-                )
-            ):
-                continue
+            # Every command not handled below (TITLE, WL, REF, XAN, ...) is
+            # ignored.
             # Read entrance pupil diameter
-            if line.startswith("EPD"):
-                self.enpd = float(line.split()[1])
+            if command == "EPD":
+                self.enpd = float(values[0])
                 self.float_enpd = False
                 global_diameter = self.enpd / 2.0
                 print(
@@ -559,8 +552,8 @@ SURF 0
                 )
                 continue
             # Read field of view angle
-            if line.startswith("YAN"):
-                angles = [abs(float(x)) for x in line.split()[1:] if float(x) != 0.0]
+            if command == "YAN":
+                angles = [abs(float(x)) for x in values if float(x) != 0.0]
                 if angles:
                     # Only rfov_eff [rad]: calc_fov later sets every FoV, and
                     # self.hfov there is the full horizontal FoV in radians.
@@ -568,9 +561,8 @@ SURF 0
                     print(f"[Line {line_num}] Max field of view={max(angles)} deg")
                 continue
             # Object surface
-            if line.startswith("SO"):
-                parts = line.split()
-                thickness = float(parts[2]) if len(parts) > 2 else 1e10
+            if command == "SO":
+                thickness = float(values[1]) if len(values) > 1 else 1e10
 
                 current_surface = {
                     "type": "OBJECT",
@@ -583,16 +575,15 @@ SURF 0
                 current_surface = {}
                 continue
             # Standard surface
-            if line.startswith("S "):
+            if command == "S":
                 # Save the previous surface
                 if current_surface:
                     surfaces.append(current_surface)
                     surface_index += 1
 
-                parts = line.split()
-                radius_value = float(parts[1]) if len(parts) > 1 else 0.0
-                thickness = float(parts[2]) if len(parts) > 2 else 0.0
-                material = parts[3].upper() if len(parts) > 3 else "AIR"
+                radius_value = float(values[0]) if len(values) > 0 else 0.0
+                thickness = float(values[1]) if len(values) > 1 else 0.0
+                material = values[2] if len(values) > 2 else "AIR"
 
                 # Key: compute curvature C = 1/R
                 if abs(radius_value) > 1e-10:
@@ -618,13 +609,12 @@ SURF 0
                 )
                 continue
             # Image surface - do not append yet, wait for CIR
-            if line.startswith("SI"):
+            if command == "SI":
                 if current_surface:
                     surfaces.append(current_surface)
                     surface_index += 1
 
-                parts = line.split()
-                thickness = float(parts[1]) if len(parts) > 1 else 0.0
+                thickness = float(values[0]) if values else 0.0
 
                 current_surface = {
                     "type": "IMAGE",
@@ -636,8 +626,6 @@ SURF 0
                 continue
             # Handle surface attributes (CIR, STO, ASP, K, A~J, etc.)
             if current_surface:
-                command, *values = line.split()
-                command = command.upper()
                 # A shape or position the surfaces below cannot hold is
                 # refused rather than dropped: special surfaces (SPS),
                 # toroids and anamorphic curvatures (XTO, YTO, RDX, CUX),
@@ -670,61 +658,38 @@ SURF 0
                         current_surface["curvature"] = value
                     continue
 
-                if line.startswith("CIR"):
-                    current_surface["diameter"] = float(line.split()[1])
+                if command == "CIR":
+                    current_surface["diameter"] = float(values[0])
                     print(f"[Line {line_num}]   → CIR={current_surface['diameter']}")
 
-                elif line.startswith("STO"):
+                elif command == "STO":
                     current_surface["is_stop"] = True
                     print(f"[Line {line_num}]   → Aperture stop flag")
 
-                elif line.startswith("ASP"):
+                elif command == "ASP":
                     current_surface["type"] = "ASPHERIC"
                     print(f"[Line {line_num}]   → Aspheric surface")
 
-                elif line.startswith("K "):
-                    current_surface["conic"] = float(line.split()[1])
+                elif command == "K":
+                    current_surface["conic"] = float(values[0])
                     print(f"[Line {line_num}]   → K={current_surface['conic']}")
 
-                # Only extract the single-letter coefficients A-H, J (Code V
-                # has no I coefficient)
-                elif any(
-                    line.startswith(p)
-                    for p in [
-                        "A ",
-                        "B ",
-                        "C ",
-                        "D ",
-                        "E ",
-                        "F ",
-                        "G ",
-                        "H ",
-                        "J ",
-                    ]
-                ):
-                    parts = line.split()
-                    i = 0
-                    while i < len(parts) - 1:
+                # The coefficients A-H, J (Code V has no I), one or more
+                # "letter value" pairs per command.
+                elif command in asph_keys:
+                    words = [command, *values]
+                    for key, value in zip(words[::2], words[1::2]):
+                        if key not in asph_keys:
+                            continue
                         try:
-                            key = parts[i]
-                            # Only accept the single letters A-H, J
-                            if len(key) == 1 and key in [
-                                "A",
-                                "B",
-                                "C",
-                                "D",
-                                "E",
-                                "F",
-                                "G",
-                                "H",
-                                "J",
-                            ]:
-                                value = float(parts[i + 1])
-                                current_surface["asph_coeffs"][key] = value
-                                print(f"[Line {line_num}]   → {key}={value}")
-                            i += 2
-                        except:
-                            i += 1
+                            value = float(value)
+                        except ValueError as exc:
+                            raise ValueError(
+                                f"Code V aspheric coefficient {key} {value!r} "
+                                f"(line {line_num}) is not a number."
+                            ) from exc
+                        current_surface["asph_coeffs"][key] = value
+                        print(f"[Line {line_num}]   → {key}={value}")
 
         # Save the last surface
         if current_surface:

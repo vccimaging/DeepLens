@@ -600,6 +600,100 @@ class TestSEQIO:
         assert float(surf.c) == pytest.approx(1.0 / radius)
         assert float(surf.d_next) == pytest.approx(thickness)
 
+    _CASE_REFERENCE = (
+        "RDM\nDIM M\nEPD 10.0\nYAN 0 10\nSO 0.0 1e10\n"
+        "S 0.0 2.0\n  STO\n  CIR 3.0\n"
+        "S 50.0 5.0 N-BK7\n  ASP\n  K -1.0\n  A 1e-5\n  CIR 6.0\n"
+        "S -50.0 45.0\n  CIR 5.5\nSI 0.0 0.0\n  CIR 5.0\nGO\n"
+    )
+
+    @pytest.mark.parametrize(
+        "variant",
+        [
+            "lowercase",
+            "tabs",
+            "lowercase S line",
+            "lowercase attributes",
+            "tab after K and A",
+            "lowercase EPD",
+        ],
+    )
+    def test_commands_ignore_case_and_whitespace(self, variant, test_output_dir):
+        """Code V commands load the same in any case and with any whitespace.
+
+        Regression: the reader matched most commands on the raw, case- and
+        space-sensitive line. A lowercase ``s`` line was dropped (f 146.7
+        instead of 49.2), lowercase ``asp``/``k``/``a``/``cir``/``sto`` were
+        dropped, so the asphere loaded as a sphere at the EPD radius with no
+        stop, a tab after ``K`` or ``A`` dropped the conic and the
+        coefficient, and a lowercase ``epd`` floated the pupil.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE
+        lines = text.splitlines()
+        if variant == "lowercase":
+            text = text.lower()
+        elif variant == "tabs":
+            text = "\n".join("\t".join(line.split()) for line in lines) + "\n"
+        elif variant == "lowercase S line":
+            text = text.replace("S -50.0 45.0", "s -50.0 45.0")
+        elif variant == "lowercase attributes":
+            for command in ("STO", "CIR", "ASP", "K", "A"):
+                text = text.replace(f"  {command} ", f"  {command.lower()} ")
+                text = text.replace(f"  {command}\n", f"  {command.lower()}\n")
+        elif variant == "tab after K and A":
+            text = text.replace("  K -1.0", "  K\t-1.0").replace(
+                "  A 1e-5", "  A\t1e-5"
+            )
+        elif variant == "lowercase EPD":
+            text = text.replace("EPD 10.0", "epd 10.0")
+        assert text != self._CASE_REFERENCE
+
+        def load(name, content):
+            path = Path(test_output_dir) / name
+            path.write_text(content, encoding="utf-8")
+            return GeoLens(filename=str(path))
+
+        reference = load("seq_case_reference.seq", self._CASE_REFERENCE)
+        lens = load("seq_case_variant.seq", text)
+
+        assert [type(s).__name__ for s in lens.surfaces] == [
+            "Aperture",
+            "Aspheric",
+            "Spheric",
+        ]
+        assert [type(s).__name__ for s in lens.surfaces] == [
+            type(s).__name__ for s in reference.surfaces
+        ]
+        assert lens.surfaces[0].is_aperture
+        assert lens.enpd == reference.enpd == 10.0
+        assert lens.float_enpd is reference.float_enpd is False
+        for surf, ref in zip(lens.surfaces, reference.surfaces):
+            assert float(surf.r) == pytest.approx(float(ref.r))
+            assert float(surf.d_next) == pytest.approx(float(ref.d_next))
+        asph, asph_ref = lens.surfaces[1], reference.surfaces[1]
+        assert float(asph.c) == pytest.approx(1 / 50.0)
+        assert float(asph.k) == pytest.approx(float(asph_ref.k)) == -1.0
+        assert float(asph.ai4) == pytest.approx(float(asph_ref.ai4), rel=1e-6)
+        assert float(asph_ref.ai4) == pytest.approx(1e-5, rel=1e-6)
+        assert float(lens.surfaces[2].c) == pytest.approx(-1 / 50.0)
+        assert float(lens.foclen) == pytest.approx(float(reference.foclen))
+
+    def test_aspheric_coefficient_must_be_a_number(self, test_output_dir):
+        """A non-numeric A-J value raises instead of being skipped.
+
+        Regression: a bare ``except`` skipped it, so ``A ZOO 1e-5 2e-5``
+        loaded an asphere with A = 0.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace("  A 1e-5", "  A ZOO 1e-5 2e-5")
+        path = Path(test_output_dir) / "seq_bad_coefficient.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError, match="aspheric coefficient A 'ZOO'"):
+            GeoLens(filename=str(path))
+
     def test_aspheric_lens_round_trips(self, lenses_dir, test_output_dir):
         """Write then read keeps every aspheric coefficient at its order.
 
