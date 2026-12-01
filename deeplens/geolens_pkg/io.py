@@ -449,9 +449,10 @@ SURF 0
         (YAN, in degrees), aperture stop (STO, on an air gap or a refractive
         surface), and the image surface (SI). A surface's RDY, CUY or THI
         line overrides its S-line radius or thickness. Commands are
-        case-insensitive, any whitespace separates their words, and lines
-        ending in `&` continue on the next line. A file without EPD (e.g. one that gives
-        FNO) floats the pupil on the stop. Populates `self.surfaces`,
+        case-insensitive and read by their first three letters (TITLE is TIT,
+        STOP is STO), any whitespace separates their words, and lines ending
+        in `&` continue on the next line. A file without EPD (e.g. one that
+        gives FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
         `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
         Progress is printed to stdout.
@@ -466,11 +467,14 @@ SURF 0
         Raises:
             ValueError: If the file has no image surface (SI), a surface has
                 no CIR semi-aperture and the file no EPD to default it to, an
-                aspheric coefficient is not a number, or the length unit is
-                not millimetres (`DIM I`, `DIM C`).
+                aspheric command is not A-H, J letters each followed by a
+                number, or the length unit is not millimetres (`DIM I`,
+                `DIM C`).
             NotImplementedError: If a glass is not in the material catalogs,
-                the file is in curvature mode (`RDM NO`), or a surface has a
-                shape or position no DeepLens surface here holds: SPS, XTO,
+                the file is in curvature mode (`RDM NO`), STO carries a
+                qualifier (`STO S3`) or does not follow a lens surface's S
+                line, or a surface has a shape or position no DeepLens
+                surface here holds: SPS, XTO,
                 YTO, RDX, CUX, DIF, or a nonzero XDE, YDE, ZDE, ADE, BDE or
                 CDE.
         """
@@ -505,8 +509,9 @@ SURF 0
         # ";" separates commands on one line, so every branch below sees a
         # single command. Code V commands are case-insensitive and any
         # whitespace separates their words, so each command is upper-cased
-        # and matched on its first word; the glass names it carries are
-        # looked up case-insensitively anyway.
+        # and matched on the first three letters of its first word, as
+        # ray-optics' reader does (TITLE is TIT, STOP is STO); the glass
+        # names it carries are looked up case-insensitively anyway.
         commands = []
         continued = ""
         for line_num, line in enumerate(lines, 1):
@@ -519,9 +524,10 @@ SURF 0
                 (line_num, command.strip().upper()) for command in line.split(";")
             ]
         for line_num, line in commands:
-            if not line.split():
+            words = line.split()
+            if not words:
                 continue
-            command, *values = line.split()
+            command, values = words[0][:3], words[1:]
             # DeepLens lengths are millimetres, and the S lines below are read
             # as radii. A file in inches or centimetres (DIM I, DIM C), or in
             # curvature mode (RDM NO), would be misread length by length.
@@ -624,6 +630,17 @@ SURF 0
                 }
                 print(f"[Line {line_num}] Image surface")
                 continue
+            # A bare STO marks the lens surface whose S line it follows. With
+            # a surface qualifier (STO S3), in the header, or under SI it
+            # would mark the wrong surface or none, and an air-gap stop would
+            # then be dropped as a dummy surface.
+            if command == "STO" and (
+                values or not current_surface or current_surface["type"] == "IMAGE"
+            ):
+                raise NotImplementedError(
+                    f"Code V command {line!r} (line {line_num}) is not "
+                    "supported; only a bare STO under a lens surface's S line is."
+                )
             # Handle surface attributes (CIR, STO, ASP, K, A~J, etc.)
             if current_surface:
                 # A shape or position the surfaces below cannot hold is
@@ -677,10 +694,14 @@ SURF 0
                 # The coefficients A-H, J (Code V has no I), one or more
                 # "letter value" pairs per command.
                 elif command in asph_keys:
-                    words = [command, *values]
-                    for key, value in zip(words[::2], words[1::2]):
-                        if key not in asph_keys:
-                            continue
+                    for i in range(0, len(words), 2):
+                        pair = words[i : i + 2]
+                        if pair[0] not in asph_keys or len(pair) < 2:
+                            raise ValueError(
+                                f"Code V command {line!r} (line {line_num}) is "
+                                "not A-H, J letters each followed by a value."
+                            )
+                        key, value = pair
                         try:
                             value = float(value)
                         except ValueError as exc:
