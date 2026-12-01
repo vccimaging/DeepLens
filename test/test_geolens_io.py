@@ -694,6 +694,97 @@ class TestSEQIO:
         with pytest.raises(ValueError, match="aspheric coefficient A 'ZOO'"):
             GeoLens(filename=str(path))
 
+    @pytest.mark.parametrize("coefficients", ["A 1e-5 B", "A 1e-5 K -2.0"])
+    def test_aspheric_command_pairs_letters_with_values(
+        self, coefficients, test_output_dir
+    ):
+        """An A-J command that is not letter-value pairs raises.
+
+        Regression: the pair loop skipped a trailing letter with no value and
+        any letter outside A-H, J, so ``A 1e-5 K -2.0`` loaded k = 0.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace(
+            "  K -1.0\n  A 1e-5\n", f"  {coefficients}\n"
+        )
+        path = Path(test_output_dir) / "seq_bad_coefficient_pairs.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError, match="not A-H, J letters"):
+            GeoLens(filename=str(path))
+
+    @pytest.mark.parametrize(
+        ("short_form", "long_form"),
+        [("STO\n", "STOP\n"), ("CIR 6.0", "CIRC 6.0"), ("ASP\n", "ASPH\n")],
+    )
+    def test_commands_read_by_first_three_letters(
+        self, short_form, long_form, test_output_dir
+    ):
+        """A long command word loads as its three-letter command.
+
+        Regression: from 2026-11-24 the reader matched the whole first word,
+        so ``STOP``, ``CIRC`` and ``ASPH``, which its earlier prefix matching
+        had read, were dropped without an error: the air-gap stop vanished
+        and the smallest surface became the stop, the asphere's semi-aperture
+        fell back to the EPD radius (5.0, not 6.0), or its A term was lost.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace(f"  {short_form}", f"  {long_form}")
+        assert text != self._CASE_REFERENCE
+        path = Path(test_output_dir) / "seq_long_form.seq"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+
+        assert [type(s).__name__ for s in lens.surfaces] == [
+            "Aperture",
+            "Aspheric",
+            "Spheric",
+        ]
+        assert lens.surfaces[0].is_aperture
+        assert int(lens.aper_idx) == 0
+        asph = lens.surfaces[1]
+        assert float(asph.r) == pytest.approx(6.0)
+        # Without ASP the surface is a conic with no ai4 attribute.
+        assert float(getattr(asph, "ai4", 0.0)) == pytest.approx(1e-5, rel=1e-6)
+
+    @pytest.mark.parametrize(
+        "variant",
+        [
+            "STO S1 in header",
+            "STO S3 under surface 1",
+            "bare STO in header",
+            "bare STO before first S",
+            "bare STO under SI",
+        ],
+    )
+    def test_stop_must_follow_a_lens_surface(self, variant, test_output_dir):
+        """STO with a qualifier, or not under a lens surface, raises.
+
+        Regression: ``STO S1`` or a bare ``STO`` in the header, before the
+        first S line, or under SI was ignored, so the air-gap stop surface
+        was dropped as a dummy and the smallest surface became the stop.
+        ``STO S3`` under surface 1 marked surface 1.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace("  STO\n", "")
+        if variant == "STO S1 in header":
+            text = text.replace("DIM M\n", "DIM M\nSTO S1\n")
+        elif variant == "STO S3 under surface 1":
+            text = self._CASE_REFERENCE.replace("  STO\n", "  STO S3\n")
+        elif variant == "bare STO in header":
+            text = text.replace("DIM M\n", "DIM M\nSTO\n")
+        elif variant == "bare STO before first S":
+            text = text.replace("SO 0.0 1e10\n", "SO 0.0 1e10\nSTO\n")
+        elif variant == "bare STO under SI":
+            text = text.replace("  CIR 5.0\nGO", "  CIR 5.0\n  STO\nGO")
+        assert "STO" in text
+        path = Path(test_output_dir) / "seq_misplaced_stop.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match="STO"):
+            GeoLens(filename=str(path))
+
     def test_aspheric_lens_round_trips(self, lenses_dir, test_output_dir):
         """Write then read keeps every aspheric coefficient at its order.
 
