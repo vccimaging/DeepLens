@@ -785,6 +785,183 @@ class TestSEQIO:
         with pytest.raises(NotImplementedError, match="STO"):
             GeoLens(filename=str(path))
 
+    @pytest.mark.parametrize("where", ["header", "under SO"])
+    @pytest.mark.parametrize(
+        "command",
+        ["THI S2 10.0", "XDE S2 1.0", "ADE 5.0", "SPS ODD", "DIF DOE", "RDY S2 80.0"],
+    )
+    def test_surface_commands_before_first_surface_are_refused(
+        self, where, command, test_output_dir
+    ):
+        """A surface command before the first S line raises, as under one.
+
+        Regression: the checks that refuse these commands under a lens
+        surface ran only while one was open, so in the header or between SO
+        and the first S line each was ignored and the lens loaded as the
+        centred, unchanged reference.
+        """
+        from deeplens import GeoLens
+
+        anchor = "DIM M\n" if where == "header" else "SO 0.0 1e10\n"
+        text = self._CASE_REFERENCE.replace(anchor, f"{anchor}{command}\n")
+        assert text != self._CASE_REFERENCE
+        path = Path(test_output_dir) / "seq_command_before_surface.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match="Code V command"):
+            GeoLens(filename=str(path))
+
+    @pytest.mark.parametrize("command", ["THI 4.0", "RDY 80.0", "GLA N-BK7"])
+    def test_surface_overrides_in_header_are_refused(self, command, test_output_dir):
+        """RDY, CUY, THI or GLA with no SO or S line before it raises."""
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace("DIM M\n", f"DIM M\n{command}\n")
+        path = Path(test_output_dir) / "seq_override_in_header.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match="must follow an SO or S"):
+            GeoLens(filename=str(path))
+
+    def test_thickness_under_object_surface_is_object_distance(self, test_output_dir):
+        """THI under SO sets the object distance, as SO's own value does.
+
+        Regression: it was ignored, so the object stayed at infinity
+        (obj_depth -20000, not -500).
+        """
+        from deeplens import GeoLens
+
+        def load(name, text):
+            path = Path(test_output_dir) / name
+            path.write_text(text, encoding="utf-8")
+            return GeoLens(filename=str(path))
+
+        on_line = load(
+            "seq_object_on_line.seq",
+            self._CASE_REFERENCE.replace("SO 0.0 1e10\n", "SO 0.0 500.0\n"),
+        )
+        under = load(
+            "seq_object_thi.seq",
+            self._CASE_REFERENCE.replace("SO 0.0 1e10\n", "SO 0.0 1e10\n  THI 500.0\n"),
+        )
+        assert on_line.obj_depth == pytest.approx(-500.0)
+        assert under.obj_depth == pytest.approx(on_line.obj_depth)
+        assert float(under.foclen) == pytest.approx(float(on_line.foclen))
+
+    @pytest.mark.parametrize("command", ["ASP", "A 1e-5"])
+    def test_image_surface_cannot_be_aspheric(self, command, test_output_dir):
+        """ASP or an A-J coefficient under SI raises a clear error.
+
+        Regression: ASP turned the image surface into a lens surface, so the
+        reader then reported a missing SI, and A raised a bare KeyError.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace(
+            "  CIR 5.0\nGO", f"  {command}\n  CIR 5.0\nGO"
+        )
+        path = Path(test_output_dir) / "seq_aspheric_image.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match=r"image surface \(SI\)"):
+            GeoLens(filename=str(path))
+
+    @pytest.mark.parametrize("drop", ["  ASP\n", "  ASP\n  K -1.0\n"])
+    def test_coefficient_without_asp_is_kept(self, drop, test_output_dir):
+        """An A-J coefficient makes its surface aspheric without ASP.
+
+        Regression: without ASP the coefficient was dropped, so the surface
+        loaded as a conic with no a4, or as a sphere when K was absent too.
+        """
+        from deeplens import GeoLens
+        from deeplens.geometric_surface import Aspheric
+
+        text = self._CASE_REFERENCE.replace(drop, "")
+        assert text != self._CASE_REFERENCE
+        path = Path(test_output_dir) / "seq_coefficient_without_asp.seq"
+        path.write_text(text, encoding="utf-8")
+        asph = GeoLens(filename=str(path)).surfaces[1]
+        assert isinstance(asph, Aspheric)
+        assert float(asph.ai4) == pytest.approx(1e-5, rel=1e-6)
+        assert float(asph.k) == pytest.approx(-1.0 if "K" not in drop else 0.0)
+
+    @pytest.mark.parametrize(
+        ("old", "new"),
+        [
+            ("S -50.0 45.0\n", "S -50.0 45.0 REFL\n"),
+            ("S -50.0 45.0\n", "S -50.0 45.0 AIR REFL\n"),
+            ("  CIR 5.5\n", "  RMD REFL\n  CIR 5.5\n"),
+            ("  CIR 5.5\n", "  RMD TIR\n  CIR 5.5\n"),
+            ("  CIR 5.5\n", "  GLA REFL\n  CIR 5.5\n"),
+        ],
+    )
+    def test_mirror_is_refused(self, old, new, test_output_dir):
+        """A reflecting surface raises rather than loading as a refracting one.
+
+        Regression: RMD REFL, RMD TIR and a REFL mode after the S-line glass
+        were ignored, so the mirror loaded as a refracting surface, and a
+        REFL glass failed as an unknown material.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace(old, new)
+        assert text != self._CASE_REFERENCE
+        path = Path(test_output_dir) / "seq_mirror.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match="REFL|TIR"):
+            GeoLens(filename=str(path))
+
+    def test_private_catalog_is_skipped(self, test_output_dir):
+        """Glass names in a PRV ... END block are not read as commands.
+
+        Regression: a name was read by its first three letters, so EPDX set
+        the EPD to its first index (1.7, not 10.0), and GLASS1 would read as
+        GLA. A name that starts with END, such as ENDURA, must not close the
+        block.
+        """
+        from deeplens import GeoLens
+
+        catalog = (
+            "PRV\nPWL 656.3 587.6 486.1\nENDURA 1.55 1.56 1.57\n"
+            "EPDX 1.7 1.71 1.72\nGLASS1 1.5 1.51 1.52\n'THIN' 1.6 1.61 1.62\nEND\n"
+        )
+        text = self._CASE_REFERENCE.replace("YAN 0 10\n", f"YAN 0 10\n{catalog}")
+        path = Path(test_output_dir) / "seq_private_catalog.seq"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+        assert lens.enpd == 10.0
+        assert [type(s).__name__ for s in lens.surfaces] == [
+            "Aperture",
+            "Aspheric",
+            "Spheric",
+        ]
+        assert float(lens.foclen) == pytest.approx(49.21, abs=0.01)
+
+    @pytest.mark.parametrize("s_line", ["S 50.0 5.0\n", "S 50.0 5.0 N-SF11\n"])
+    def test_glass_command_overrides_s_line_glass(self, s_line, test_output_dir):
+        """GLA after an S line sets that surface's glass.
+
+        Regression: GLA was ignored, so an element whose glass it gave loaded
+        as air (the singlet went afocal) or kept its S-line glass (f 32.6,
+        not 49.2).
+        """
+        from deeplens import GeoLens
+
+        def load(name, text):
+            path = Path(test_output_dir) / name
+            path.write_text(text, encoding="utf-8")
+            return GeoLens(filename=str(path))
+
+        lens = load(
+            "seq_gla.seq",
+            self._CASE_REFERENCE.replace(
+                "S 50.0 5.0 N-BK7\n", f"{s_line}  GLA N-BK7\n"
+            ),
+        )
+        reference = load("seq_gla_reference.seq", self._CASE_REFERENCE)
+        assert [type(s).__name__ for s in lens.surfaces] == [
+            type(s).__name__ for s in reference.surfaces
+        ]
+        assert lens.surfaces[1].mat2.name == "n-bk7"
+        assert float(lens.foclen) == pytest.approx(float(reference.foclen))
+
     def test_aspheric_lens_round_trips(self, lenses_dir, test_output_dir):
         """Write then read keeps every aspheric coefficient at its order.
 

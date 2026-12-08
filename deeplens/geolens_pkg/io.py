@@ -443,15 +443,18 @@ SURF 0
         """Load the lens from a Code V .seq sequential file.
 
         Parses spherical, conic (CON, or any surface with K) and aspheric
-        surfaces (conic K and the 4th- to 20th-order coefficients A-H, J,
-        mapped to `Aspheric`'s `ai = [a4, ..., a20]`), entrance pupil
-        diameter (EPD), field angles
+        surfaces (ASP, or any surface with an A-J coefficient; conic K and
+        the 4th- to 20th-order coefficients A-H, J, mapped to `Aspheric`'s
+        `ai = [a4, ..., a20]`), entrance pupil diameter (EPD), field angles
         (YAN, in degrees), aperture stop (STO, on an air gap or a refractive
-        surface), and the image surface (SI). A surface's RDY, CUY or THI
-        line overrides its S-line radius or thickness. Commands are
+        surface), and the image surface (SI). A surface's RDY, CUY, THI or
+        GLA line overrides its S-line radius, thickness or glass, and a THI
+        under SO sets the object distance. Commands are
         case-insensitive and read by their first three letters (TITLE is TIT,
         STOP is STO), any whitespace separates their words, and lines ending
-        in `&` continue on the next line. A file without EPD (e.g. one that
+        in `&` continue on the next line. A private glass catalog (PRV ...
+        END) is skipped, so a surface that uses one of its glasses fails as
+        an unknown glass. A file without EPD (e.g. one that
         gives FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
         `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
@@ -473,10 +476,13 @@ SURF 0
             NotImplementedError: If a glass is not in the material catalogs,
                 the file is in curvature mode (`RDM NO`), STO carries a
                 qualifier (`STO S3`) or does not follow a lens surface's S
-                line, or a surface has a shape or position no DeepLens
-                surface here holds: SPS, XTO,
-                YTO, RDX, CUX, DIF, or a nonzero XDE, YDE, ZDE, ADE, BDE or
-                CDE.
+                line, RDY, CUY, THI or GLA carries a qualifier (`THI S3 5`)
+                or does not follow an SO or S line, SI carries ASP or an
+                A-J coefficient, or the file anywhere holds a shape or
+                position no DeepLens surface here holds: a mirror (REFL
+                glass, or a REFL or TIR mode in RMD or after the S-line
+                glass), SPS, XTO, YTO, RDX, CUX,
+                DIF, or a nonzero XDE, YDE, ZDE, ADE, BDE or CDE.
         """
         print(f"\n{'=' * 60}")
         print(f"Start reading CODE V file: {filename}")
@@ -523,11 +529,21 @@ SURF 0
             commands += [
                 (line_num, command.strip().upper()) for command in line.split(";")
             ]
+        in_private_catalog = False
         for line_num, line in commands:
             words = line.split()
             if not words:
                 continue
             command, values = words[0][:3], words[1:]
+            # A private glass catalog (PRV ... END) holds glass names and
+            # indices, not commands, so a name such as GLASS1 or EPDX must not
+            # be read as GLA or EPD. Its glasses are not supported, as in
+            # Optiland's reader; a surface that uses one fails as an unknown
+            # glass. PRV and END are whole words, so a glass named ENDURA
+            # does not close the block.
+            if in_private_catalog or words[0] == "PRV":
+                in_private_catalog = words[0] != "END"
+                continue
             # DeepLens lengths are millimetres, and the S lines below are read
             # as radii. A file in inches or centimetres (DIM I, DIM C), or in
             # curvature mode (RDM NO), would be misread length by length.
@@ -590,6 +606,11 @@ SURF 0
                 radius_value = float(values[0]) if len(values) > 0 else 0.0
                 thickness = float(values[1]) if len(values) > 1 else 0.0
                 material = values[2] if len(values) > 2 else "AIR"
+                # A refract mode after the glass, as in RMD, can make a mirror.
+                if any(v in ("REFL", "TIR") for v in values[3:]):
+                    raise NotImplementedError(
+                        f"Code V command {line!r} (line {line_num}) is not supported."
+                    )
 
                 # Key: compute curvature C = 1/R
                 if abs(radius_value) > 1e-10:
@@ -641,39 +662,68 @@ SURF 0
                     f"Code V command {line!r} (line {line_num}) is not "
                     "supported; only a bare STO under a lens surface's S line is."
                 )
-            # Handle surface attributes (CIR, STO, ASP, K, A~J, etc.)
-            if current_surface:
-                # A shape or position the surfaces below cannot hold is
-                # refused rather than dropped: special surfaces (SPS),
-                # toroids and anamorphic curvatures (XTO, YTO, RDX, CUX),
-                # diffractive surfaces (DIF), and a nonzero decenter or tilt.
-                decentered = False
-                if command in ("XDE", "YDE", "ZDE", "ADE", "BDE", "CDE"):
-                    try:
-                        decentered = any(float(v) != 0.0 for v in values)
-                    except ValueError:  # a qualifier, e.g. a surface range
-                        decentered = True
-                if decentered or command in ("SPS", "XTO", "YTO", "RDX", "CUX", "DIF"):
+            # A shape or position the surfaces below cannot hold is refused
+            # rather than dropped, wherever it appears (in the header and
+            # under SO too, where no lens surface is open): special surfaces
+            # (SPS), toroids and anamorphic curvatures (XTO, YTO, RDX, CUX),
+            # diffractive surfaces (DIF), a nonzero decenter or tilt, and a
+            # mirror (RMD REFL or TIR).
+            decentered = False
+            if command in ("XDE", "YDE", "ZDE", "ADE", "BDE", "CDE"):
+                try:
+                    decentered = any(float(v) != 0.0 for v in values)
+                except ValueError:  # a qualifier, e.g. a surface range
+                    decentered = True
+            mirror = command == "RMD" and any(v in ("REFL", "TIR") for v in values)
+            if (
+                decentered
+                or mirror
+                or command in ("SPS", "XTO", "YTO", "RDX", "CUX", "DIF")
+            ):
+                raise NotImplementedError(
+                    f"Code V command {line!r} (line {line_num}) is not supported."
+                )
+            # Y radius, Y curvature, thickness and glass given after the S
+            # line. Under SO, THI is the object distance, as in ray-optics;
+            # the object's radius and glass are ignored, as SO's own are.
+            if command in ("RDY", "CUY", "THI", "GLA"):
+                try:
+                    (value,) = values
+                    if command != "GLA":
+                        value = float(value)
+                except ValueError as exc:
                     raise NotImplementedError(
-                        f"Code V command {line!r} (line {line_num}) on surface "
-                        f"{current_surface['index']} is not supported."
-                    )
-                # Y radius, Y curvature and thickness given after the S line.
-                if command in ("RDY", "CUY", "THI"):
-                    try:
-                        (value,) = (float(v) for v in values)
-                    except ValueError as exc:
+                        f"Code V command {line!r} (line {line_num}) is not "
+                        "supported; only a single value is."
+                    ) from exc
+                if not current_surface:
+                    if not surfaces or surfaces[-1]["type"] != "OBJECT":
                         raise NotImplementedError(
                             f"Code V command {line!r} (line {line_num}) is not "
-                            "supported; only a single value is."
-                        ) from exc
+                            "supported; it must follow an SO or S line."
+                        )
                     if command == "THI":
-                        current_surface["thickness"] = value
-                    else:
-                        if command == "RDY":
-                            value = 1.0 / value if abs(value) > 1e-10 else 0.0
-                        current_surface["curvature"] = value
-                    continue
+                        surfaces[-1]["thickness"] = value
+                elif command == "THI":
+                    current_surface["thickness"] = value
+                elif command == "GLA":
+                    current_surface["material"] = value
+                else:
+                    if command == "RDY":
+                        value = 1.0 / value if abs(value) > 1e-10 else 0.0
+                    current_surface["curvature"] = value
+                continue
+            # Handle surface attributes (CIR, STO, ASP, K, A~J, etc.)
+            if current_surface:
+                # The image surface is flat; an aspheric one is refused
+                # rather than turned into a lens surface.
+                if current_surface["type"] == "IMAGE" and (
+                    command == "ASP" or command in asph_keys
+                ):
+                    raise NotImplementedError(
+                        f"Code V command {line!r} (line {line_num}) is not "
+                        "supported; the image surface (SI) cannot be aspheric."
+                    )
 
                 if command == "CIR":
                     current_surface["diameter"] = float(values[0])
@@ -692,8 +742,10 @@ SURF 0
                     print(f"[Line {line_num}]   → K={current_surface['conic']}")
 
                 # The coefficients A-H, J (Code V has no I), one or more
-                # "letter value" pairs per command.
+                # "letter value" pairs per command. A coefficient makes the
+                # surface aspheric even without ASP, as in Optiland's reader.
                 elif command in asph_keys:
+                    current_surface["type"] = "ASPHERIC"
                     for i in range(0, len(words), 2):
                         pair = words[i : i + 2]
                         if pair[0] not in asph_keys or len(pair) < 2:
@@ -770,6 +822,11 @@ SURF 0
                 current_material = "air"
             else:
                 current_material = current_material.lower()
+            if current_material == "refl":
+                raise NotImplementedError(
+                    f"Code V surface {surf_idx} is a mirror (REFL), which is "
+                    "not supported."
+                )
 
             c = surf.get("curvature", 0.0)
             r = surf.get("diameter")
