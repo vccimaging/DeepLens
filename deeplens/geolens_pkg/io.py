@@ -478,7 +478,8 @@ SURF 0
                 or does not follow an SO or S line, SI carries ASP or an
                 A-J coefficient, or the file anywhere holds a shape or
                 position no DeepLens surface here holds: a mirror (REFL
-                glass, `RMD REFL` or `RMD TIR`), SPS, XTO, YTO, RDX, CUX,
+                glass, or a REFL or TIR mode in RMD or after the S-line
+                glass), SPS, XTO, YTO, RDX, CUX,
                 DIF, or a nonzero XDE, YDE, ZDE, ADE, BDE or CDE.
         """
         print(f"\n{'=' * 60}")
@@ -593,6 +594,11 @@ SURF 0
                 radius_value = float(values[0]) if len(values) > 0 else 0.0
                 thickness = float(values[1]) if len(values) > 1 else 0.0
                 material = values[2] if len(values) > 2 else "AIR"
+                # A refract mode after the glass, as in RMD, can make a mirror.
+                if any(v in ("REFL", "TIR") for v in values[3:]):
+                    raise NotImplementedError(
+                        f"Code V command {line!r} (line {line_num}) is not supported."
+                    )
 
                 # Key: compute curvature C = 1/R
                 if abs(radius_value) > 1e-10:

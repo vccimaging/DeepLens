@@ -886,6 +886,7 @@ class TestSEQIO:
         ("old", "new"),
         [
             ("S -50.0 45.0\n", "S -50.0 45.0 REFL\n"),
+            ("S -50.0 45.0\n", "S -50.0 45.0 AIR REFL\n"),
             ("  CIR 5.5\n", "  RMD REFL\n  CIR 5.5\n"),
             ("  CIR 5.5\n", "  RMD TIR\n  CIR 5.5\n"),
             ("  CIR 5.5\n", "  GLA REFL\n  CIR 5.5\n"),
@@ -894,9 +895,9 @@ class TestSEQIO:
     def test_mirror_is_refused(self, old, new, test_output_dir):
         """A reflecting surface raises rather than loading as a refracting one.
 
-        Regression: RMD REFL and RMD TIR were ignored, so the mirror loaded
-        as a refracting surface, and a REFL glass failed as an unknown
-        material.
+        Regression: RMD REFL, RMD TIR and a REFL mode after the S-line glass
+        were ignored, so the mirror loaded as a refracting surface, and a
+        REFL glass failed as an unknown material.
         """
         from deeplens import GeoLens
 
