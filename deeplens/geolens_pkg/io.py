@@ -539,9 +539,10 @@ SURF 0
             # indices, not commands, so a name such as GLASS1 or EPDX must not
             # be read as GLA or EPD. Its glasses are not supported, as in
             # Optiland's reader; a surface that uses one fails as an unknown
-            # glass.
-            if in_private_catalog or command == "PRV":
-                in_private_catalog = command != "END"
+            # glass. PRV and END are whole words, so a glass named ENDURA
+            # does not close the block.
+            if in_private_catalog or words[0] == "PRV":
+                in_private_catalog = words[0] != "END"
                 continue
             # DeepLens lengths are millimetres, and the S lines below are read
             # as radii. A file in inches or centimetres (DIM I, DIM C), or in

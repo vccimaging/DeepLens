@@ -913,13 +913,14 @@ class TestSEQIO:
 
         Regression: a name was read by its first three letters, so EPDX set
         the EPD to its first index (1.7, not 10.0), and GLASS1 would read as
-        GLA.
+        GLA. A name that starts with END, such as ENDURA, must not close the
+        block.
         """
         from deeplens import GeoLens
 
         catalog = (
-            "PRV\nPWL 656.3 587.6 486.1\nEPDX 1.7 1.71 1.72\n"
-            "GLASS1 1.5 1.51 1.52\n'THIN' 1.6 1.61 1.62\nEND\n"
+            "PRV\nPWL 656.3 587.6 486.1\nENDURA 1.55 1.56 1.57\n"
+            "EPDX 1.7 1.71 1.72\nGLASS1 1.5 1.51 1.52\n'THIN' 1.6 1.61 1.62\nEND\n"
         )
         text = self._CASE_REFERENCE.replace("YAN 0 10\n", f"YAN 0 10\n{catalog}")
         path = Path(test_output_dir) / "seq_private_catalog.seq"
