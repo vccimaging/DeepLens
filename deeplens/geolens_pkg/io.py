@@ -452,7 +452,9 @@ SURF 0
         under SO sets the object distance. Commands are
         case-insensitive and read by their first three letters (TITLE is TIT,
         STOP is STO), any whitespace separates their words, and lines ending
-        in `&` continue on the next line. A file without EPD (e.g. one that
+        in `&` continue on the next line. A private glass catalog (PRV ...
+        END) is skipped, so a surface that uses one of its glasses fails as
+        an unknown glass. A file without EPD (e.g. one that
         gives FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
         `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
@@ -527,11 +529,20 @@ SURF 0
             commands += [
                 (line_num, command.strip().upper()) for command in line.split(";")
             ]
+        in_private_catalog = False
         for line_num, line in commands:
             words = line.split()
             if not words:
                 continue
             command, values = words[0][:3], words[1:]
+            # A private glass catalog (PRV ... END) holds glass names and
+            # indices, not commands, so a name such as GLASS1 or EPDX must not
+            # be read as GLA or EPD. Its glasses are not supported, as in
+            # Optiland's reader; a surface that uses one fails as an unknown
+            # glass.
+            if in_private_catalog or command == "PRV":
+                in_private_catalog = command != "END"
+                continue
             # DeepLens lengths are millimetres, and the S lines below are read
             # as radii. A file in inches or centimetres (DIM I, DIM C), or in
             # curvature mode (RDM NO), would be misread length by length.

@@ -908,6 +908,31 @@ class TestSEQIO:
         with pytest.raises(NotImplementedError, match="REFL|TIR"):
             GeoLens(filename=str(path))
 
+    def test_private_catalog_is_skipped(self, test_output_dir):
+        """Glass names in a PRV ... END block are not read as commands.
+
+        Regression: a name was read by its first three letters, so EPDX set
+        the EPD to its first index (1.7, not 10.0), and GLASS1 would read as
+        GLA.
+        """
+        from deeplens import GeoLens
+
+        catalog = (
+            "PRV\nPWL 656.3 587.6 486.1\nEPDX 1.7 1.71 1.72\n"
+            "GLASS1 1.5 1.51 1.52\n'THIN' 1.6 1.61 1.62\nEND\n"
+        )
+        text = self._CASE_REFERENCE.replace("YAN 0 10\n", f"YAN 0 10\n{catalog}")
+        path = Path(test_output_dir) / "seq_private_catalog.seq"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+        assert lens.enpd == 10.0
+        assert [type(s).__name__ for s in lens.surfaces] == [
+            "Aperture",
+            "Aspheric",
+            "Spheric",
+        ]
+        assert float(lens.foclen) == pytest.approx(49.21, abs=0.01)
+
     @pytest.mark.parametrize("s_line", ["S 50.0 5.0\n", "S 50.0 5.0 N-SF11\n"])
     def test_glass_command_overrides_s_line_glass(self, s_line, test_output_dir):
         """GLA after an S line sets that surface's glass.
