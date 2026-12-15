@@ -934,6 +934,105 @@ class TestSEQIO:
         ]
         assert float(lens.foclen) == pytest.approx(49.21, abs=0.01)
 
+    @pytest.mark.parametrize(
+        ("cir", "radius"),
+        [
+            ("  CIR 6.0\n  CIR EDG 7.0\n", 6.0),
+            ("  CIR EDG 7.0\n  CIR 6.0\n", 6.0),
+            ("  CIR CLR 6.5\n", 6.5),
+        ],
+    )
+    def test_clear_and_edge_apertures(self, cir, radius, test_output_dir):
+        """CIR CLR sets the semi-aperture, and CIR EDG (the edge) is skipped.
+
+        Regression: the qualifier was read as the radius, so Code V's own
+        ``CIR EDG 6.0`` (written next to the plain CIR) raised a bare
+        ``could not convert string to float: 'EDG'``.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace("  CIR 6.0\n", cir)
+        path = Path(test_output_dir) / "seq_cir_qualifier.seq"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+        assert float(lens.surfaces[1].r) == radius
+
+    @pytest.mark.parametrize("cir", ["CIR OBS 1.0", "CIR HOL 1.0", "CIR S3 6.0"])
+    def test_obscuration_and_qualified_aperture_are_refused(self, cir, test_output_dir):
+        """CIR OBS, CIR HOL or a surface qualifier raises a clear error."""
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace("  CIR 6.0\n", f"  CIR 6.0\n  {cir}\n")
+        path = Path(test_output_dir) / "seq_cir_refused.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match=f"Code V command '{cir}'"):
+            GeoLens(filename=str(path))
+
+    @pytest.mark.parametrize(
+        ("field", "expected"),
+        [("YAN 0 10", "yan"), ("YIM 0 3 4", 4.0), ("YAN 0", 18.0)],
+    )
+    def test_sensor_radius_without_image_cir(self, field, expected, test_output_dir):
+        """Without a CIR under SI, the field sets the sensor radius.
+
+        Regression: the radius defaulted to 18 mm whatever the field, as in
+        every Code V export (Code V writes a bare ``SI 0.0 0.0``), so a lens
+        with f 49.2 and YAN 10 loaded with an effective FoV of 20.1 deg. A
+        YIM is the image height itself; with no off-axis field, 18 mm stays.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace("YAN 0 10\n", f"{field}\n").replace(
+            "SI 0.0 0.0\n  CIR 5.0\n", "SI 0.0 0.0\n"
+        )
+        assert field in text and "  CIR 5.0\nGO" not in text
+        path = Path(test_output_dir) / "seq_sensor_from_field.seq"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+        if expected == "yan":
+            assert lens.rfov_eff == pytest.approx(math.radians(10.0))
+            expected = float(lens.foclen) * math.tan(math.radians(10.0))
+        assert lens.r_sensor == pytest.approx(expected)
+
+    def test_epd_after_surfaces_sets_default_semi_aperture(self, test_output_dir):
+        """A surface without CIR takes EPD / 2 when EPD follows the surfaces.
+
+        Regression: the default was taken when each S line was read, so an
+        EPD given after the surfaces (as in hand-written files) left the
+        surface without one, and the reader said the file had no EPD.
+        """
+        from deeplens import GeoLens
+
+        def load(name, text):
+            path = Path(test_output_dir) / name
+            path.write_text(text, encoding="utf-8")
+            return GeoLens(filename=str(path))
+
+        reference = self._CASE_REFERENCE.replace("  CIR 5.5\n", "")
+        moved = reference.replace("EPD 10.0\n", "").replace("GO\n", "EPD 10.0\nGO\n")
+        assert moved != reference
+        lens = load("seq_epd_after.seq", moved)
+        expected = load("seq_epd_before.seq", reference)
+        assert float(lens.surfaces[2].r) == float(expected.surfaces[2].r) == 5.0
+        assert lens.enpd == expected.enpd == 10.0
+        assert lens.float_enpd is expected.float_enpd is False
+
+    def test_unclosed_private_catalog_is_reported(self, test_output_dir):
+        """A PRV block without END raises an error that names the PRV line.
+
+        Regression: the block swallowed every later command, and the reader
+        reported that the file was missing its image surface (SI).
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace(
+            "YAN 0 10\n", "YAN 0 10\nPRV\nPWL 587.6\n'G1' 1.5\n"
+        )
+        path = Path(test_output_dir) / "seq_unclosed_private_catalog.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError, match=r"PRV, line 5\) is not closed by END"):
+            GeoLens(filename=str(path))
+
     @pytest.mark.parametrize("s_line", ["S 50.0 5.0\n", "S 50.0 5.0 N-SF11\n"])
     def test_glass_command_overrides_s_line_glass(self, s_line, test_output_dir):
         """GLA after an S line sets that surface's glass.

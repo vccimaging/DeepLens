@@ -454,10 +454,17 @@ SURF 0
         STOP is STO), any whitespace separates their words, and lines ending
         in `&` continue on the next line. A private glass catalog (PRV ...
         END) is skipped, so a surface that uses one of its glasses fails as
-        an unknown glass. A file without EPD (e.g. one that
+        an unknown glass. `CIR CLR r` is read as `CIR r`, and `CIR EDG r`
+        (the mechanical edge) is skipped. A surface without CIR takes half
+        the EPD, wherever the file gives it. A file without EPD (e.g. one that
         gives FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
         `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
+        `self.r_sensor` is the CIR under SI. Without one it is the image
+        height of the last field command: the largest YIM, or $f \\tan\\theta$
+        for the largest YAN $\\theta$ and the paraxial focal length $f$, so
+        the effective FoV is that YAN. With neither, or a YAN of 90 deg or
+        more, it defaults to 18 mm.
         Progress is printed to stdout.
 
         Args:
@@ -468,7 +475,8 @@ SURF 0
             self (GeoLens): The updated lens (for chaining).
 
         Raises:
-            ValueError: If the file has no image surface (SI), a surface has
+            ValueError: If a private glass catalog (PRV) is not closed by END,
+                the file has no image surface (SI), a surface has
                 no CIR semi-aperture and the file no EPD to default it to, an
                 aspheric command is not A-H, J letters each followed by a
                 number, or the length unit is not millimetres (`DIM I`,
@@ -477,7 +485,9 @@ SURF 0
                 the file is in curvature mode (`RDM NO`), STO carries a
                 qualifier (`STO S3`) or does not follow a lens surface's S
                 line, RDY, CUY, THI or GLA carries a qualifier (`THI S3 5`)
-                or does not follow an SO or S line, SI carries ASP or an
+                or does not follow an SO or S line, a CIR under a surface
+                carries a qualifier other than CLR or EDG (`CIR OBS 1`,
+                `CIR HOL 1`, `CIR S3 6`), SI carries ASP or an
                 A-J coefficient, or the file anywhere holds a shape or
                 position no DeepLens surface here holds: a mirror (REFL
                 glass, or a REFL or TIR mode in RMD or after the S-line
@@ -503,8 +513,10 @@ SURF 0
         surfaces = []
         current_surface = {}
         surface_index = 0
-        global_diameter = None
         asph_keys = ("A", "B", "C", "D", "E", "F", "G", "H", "J")
+        # The last field command and its largest value: ("YAN", deg) or
+        # ("YIM", mm), or None when it has no off-axis field.
+        field = None
         # Without EPD (e.g. an FNO aperture), the stop sets the pupil.
         self.enpd = None
         self.float_enpd = True
@@ -529,7 +541,7 @@ SURF 0
             commands += [
                 (line_num, command.strip().upper()) for command in line.split(";")
             ]
-        in_private_catalog = False
+        private_catalog_line = None  # the line of a PRV block not yet closed
         for line_num, line in commands:
             words = line.split()
             if not words:
@@ -541,8 +553,11 @@ SURF 0
             # Optiland's reader; a surface that uses one fails as an unknown
             # glass. PRV and END are whole words, so a glass named ENDURA
             # does not close the block.
-            if in_private_catalog or words[0] == "PRV":
-                in_private_catalog = words[0] != "END"
+            if private_catalog_line is not None or words[0] == "PRV":
+                if words[0] == "END":
+                    private_catalog_line = None
+                elif private_catalog_line is None:
+                    private_catalog_line = line_num
                 continue
             # DeepLens lengths are millimetres, and the S lines below are read
             # as radii. A file in inches or centimetres (DIM I, DIM C), or in
@@ -568,19 +583,24 @@ SURF 0
             if command == "EPD":
                 self.enpd = float(values[0])
                 self.float_enpd = False
-                global_diameter = self.enpd / 2.0
                 print(
-                    f"[Line {line_num}] EPD={self.enpd} -> default radius={global_diameter}"
+                    f"[Line {line_num}] EPD={self.enpd} -> default radius={self.enpd / 2.0}"
                 )
                 continue
             # Read field of view angle
             if command == "YAN":
                 angles = [abs(float(x)) for x in values if float(x) != 0.0]
+                field = ("YAN", max(angles)) if angles else None
                 if angles:
                     # Only rfov_eff [rad]: calc_fov later sets every FoV, and
                     # self.hfov there is the full horizontal FoV in radians.
                     self.rfov_eff = math.radians(max(angles))
                     print(f"[Line {line_num}] Max field of view={max(angles)} deg")
+                continue
+            # Read image height field
+            if command == "YIM":
+                heights = [abs(float(x)) for x in values if float(x) != 0.0]
+                field = ("YIM", max(heights)) if heights else None
                 continue
             # Object surface
             if command == "SO":
@@ -625,7 +645,7 @@ SURF 0
                     "thickness": thickness,
                     "material": material,
                     "index": surface_index,
-                    "diameter": global_diameter,
+                    "diameter": None,  # CIR, else EPD / 2 once the file is read
                     "conic": 0.0,
                     "asph_coeffs": {},
                     "is_stop": False,
@@ -725,8 +745,25 @@ SURF 0
                         "supported; the image surface (SI) cannot be aspheric."
                     )
 
+                # CIR [CLR | EDG | OBS | HOL] r. CLR is the clear aperture, as
+                # a bare CIR is. EDG is the lens's mechanical edge, which
+                # clips no rays, so it is skipped (ray-optics keeps it apart
+                # from the clear aperture). An obscuration or hole (OBS, HOL),
+                # or a surface or zoom qualifier, has no DeepLens equivalent.
                 if command == "CIR":
-                    current_surface["diameter"] = float(values[0])
+                    qualifier = values[:-1]
+                    if qualifier == ["EDG"]:
+                        continue
+                    try:
+                        radius = float(values[-1])
+                    except (IndexError, ValueError):
+                        radius = None
+                    if radius is None or qualifier not in ([], ["CLR"]):
+                        raise NotImplementedError(
+                            f"Code V command {line!r} (line {line_num}) is not "
+                            "supported; only CIR r, CIR CLR r and CIR EDG r are."
+                        )
+                    current_surface["diameter"] = radius
                     print(f"[Line {line_num}]   → CIR={current_surface['diameter']}")
 
                 elif command == "STO":
@@ -768,6 +805,13 @@ SURF 0
         if current_surface:
             surfaces.append(current_surface)
 
+        # Without END the block swallowed every command after PRV, so the
+        # missing SI or EPD that would be reported next is not the cause.
+        if private_catalog_line is not None:
+            raise ValueError(
+                f"Code V private glass catalog (PRV, line {private_catalog_line}) "
+                "is not closed by END."
+            )
         if not any(surface["type"] == "IMAGE" for surface in surfaces):
             raise ValueError("Code V lens file is missing its image surface (SI).")
 
@@ -783,6 +827,7 @@ SURF 0
         previous_material = "air"
         pending_gap = 0.0
         finite_object = False
+        image_r = None
 
         for surf in surfaces:
             surf_idx = surf["index"]
@@ -807,13 +852,8 @@ SURF 0
 
             # Handle image surface
             if surf_type == "IMAGE":
-                # Read diameter from surf dictionary (CIR value)
-                self.r_sensor = (
-                    surf.get("diameter") if surf.get("diameter") is not None else 18.0
-                )
-                print(
-                    f"   Image plane position: d_sensor={d:.4f}, r_sensor={self.r_sensor:.4f}"
-                )
+                image_r = surf.get("diameter")  # the CIR under SI, if any
+                print(f"   Image plane position: d_sensor={d:.4f}")
                 break
 
             # Get surface parameters
@@ -829,7 +869,11 @@ SURF 0
                 )
 
             c = surf.get("curvature", 0.0)
+            # A surface without CIR takes half the EPD, wherever in the file
+            # the EPD is given (Code V reads it as a system setting).
             r = surf.get("diameter")
+            if r is None and self.enpd is not None:
+                r = self.enpd / 2.0
             d_next = surf.get("thickness", 0.0)
             is_stop = surf.get("is_stop", False)
             if r is None:
@@ -909,6 +953,30 @@ SURF 0
 
         if pending_gap != 0.0 and self.surfaces:
             self.surfaces[-1].d_next += pending_gap
+
+        # A Code V export usually has a bare SI line, with no CIR (so do all
+        # of ray-optics' sample exports). The sensor radius is then the image
+        # height of the file's largest field: a YIM directly, or a YAN through
+        # the paraxial focal length, which makes the effective FoV calc_fov
+        # derives (atan(r_sensor / f)) that YAN.
+        if image_r is not None:
+            self.r_sensor = image_r
+        elif field is not None and field[0] == "YIM":
+            self.r_sensor = field[1]
+        elif field is not None and field[1] < 90.0:
+            self.to(self.device)
+            foclen = abs(self.calc_foclen())
+            # calc_foclen caches efl, foclen and bfl. Until post_computation
+            # sets them again after the pupil, calc_fov must not run, and
+            # create_dummy_sensor calls it whenever foclen exists.
+            del self.efl, self.foclen, self.bfl
+            self.r_sensor = foclen * math.tan(math.radians(field[1]))
+        else:
+            self.r_sensor = 18.0
+            print(
+                "   SI has no CIR and the file no off-axis YIM or YAN below 90 "
+                "deg; r_sensor defaults to 18 mm."
+            )
 
         print(f"\n{'=' * 60}")
         print(f"   Done! Created {len(self.surfaces)} objects")
