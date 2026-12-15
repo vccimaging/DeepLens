@@ -460,6 +460,11 @@ SURF 0
         gives FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
         `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
+        `self.r_sensor` is the CIR under SI. Without one it is the image
+        height of the last field command: the largest YIM, or $f \\tan\\theta$
+        for the largest YAN $\\theta$ and the paraxial focal length $f$, so
+        the effective FoV is that YAN. With neither, or a YAN of 90 deg or
+        more, it defaults to 18 mm.
         Progress is printed to stdout.
 
         Args:
@@ -509,6 +514,9 @@ SURF 0
         current_surface = {}
         surface_index = 0
         asph_keys = ("A", "B", "C", "D", "E", "F", "G", "H", "J")
+        # The last field command and its largest value: ("YAN", deg) or
+        # ("YIM", mm), or None when it has no off-axis field.
+        field = None
         # Without EPD (e.g. an FNO aperture), the stop sets the pupil.
         self.enpd = None
         self.float_enpd = True
@@ -582,11 +590,17 @@ SURF 0
             # Read field of view angle
             if command == "YAN":
                 angles = [abs(float(x)) for x in values if float(x) != 0.0]
+                field = ("YAN", max(angles)) if angles else None
                 if angles:
                     # Only rfov_eff [rad]: calc_fov later sets every FoV, and
                     # self.hfov there is the full horizontal FoV in radians.
                     self.rfov_eff = math.radians(max(angles))
                     print(f"[Line {line_num}] Max field of view={max(angles)} deg")
+                continue
+            # Read image height field
+            if command == "YIM":
+                heights = [abs(float(x)) for x in values if float(x) != 0.0]
+                field = ("YIM", max(heights)) if heights else None
                 continue
             # Object surface
             if command == "SO":
@@ -813,6 +827,7 @@ SURF 0
         previous_material = "air"
         pending_gap = 0.0
         finite_object = False
+        image_r = None
 
         for surf in surfaces:
             surf_idx = surf["index"]
@@ -837,13 +852,8 @@ SURF 0
 
             # Handle image surface
             if surf_type == "IMAGE":
-                # Read diameter from surf dictionary (CIR value)
-                self.r_sensor = (
-                    surf.get("diameter") if surf.get("diameter") is not None else 18.0
-                )
-                print(
-                    f"   Image plane position: d_sensor={d:.4f}, r_sensor={self.r_sensor:.4f}"
-                )
+                image_r = surf.get("diameter")  # the CIR under SI, if any
+                print(f"   Image plane position: d_sensor={d:.4f}")
                 break
 
             # Get surface parameters
@@ -943,6 +953,30 @@ SURF 0
 
         if pending_gap != 0.0 and self.surfaces:
             self.surfaces[-1].d_next += pending_gap
+
+        # A Code V export usually has a bare SI line, with no CIR (so do all
+        # of ray-optics' sample exports). The sensor radius is then the image
+        # height of the file's largest field: a YIM directly, or a YAN through
+        # the paraxial focal length, which makes the effective FoV calc_fov
+        # derives (atan(r_sensor / f)) that YAN.
+        if image_r is not None:
+            self.r_sensor = image_r
+        elif field is not None and field[0] == "YIM":
+            self.r_sensor = field[1]
+        elif field is not None and field[1] < 90.0:
+            self.to(self.device)
+            foclen = abs(self.calc_foclen())
+            # calc_foclen caches efl, foclen and bfl. Until post_computation
+            # sets them again after the pupil, calc_fov must not run, and
+            # create_dummy_sensor calls it whenever foclen exists.
+            del self.efl, self.foclen, self.bfl
+            self.r_sensor = foclen * math.tan(math.radians(field[1]))
+        else:
+            self.r_sensor = 18.0
+            print(
+                "   SI has no CIR and the file no off-axis YIM or YAN below 90 "
+                "deg; r_sensor defaults to 18 mm."
+            )
 
         print(f"\n{'=' * 60}")
         print(f"   Done! Created {len(self.surfaces)} objects")

@@ -968,6 +968,32 @@ class TestSEQIO:
         with pytest.raises(NotImplementedError, match=f"Code V command '{cir}'"):
             GeoLens(filename=str(path))
 
+    @pytest.mark.parametrize(
+        ("field", "expected"),
+        [("YAN 0 10", "yan"), ("YIM 0 3 4", 4.0), ("YAN 0", 18.0)],
+    )
+    def test_sensor_radius_without_image_cir(self, field, expected, test_output_dir):
+        """Without a CIR under SI, the field sets the sensor radius.
+
+        Regression: the radius defaulted to 18 mm whatever the field, as in
+        every Code V export (Code V writes a bare ``SI 0.0 0.0``), so a lens
+        with f 49.2 and YAN 10 loaded with an effective FoV of 20.1 deg. A
+        YIM is the image height itself; with no off-axis field, 18 mm stays.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace("YAN 0 10\n", f"{field}\n").replace(
+            "SI 0.0 0.0\n  CIR 5.0\n", "SI 0.0 0.0\n"
+        )
+        assert field in text and "  CIR 5.0\nGO" not in text
+        path = Path(test_output_dir) / "seq_sensor_from_field.seq"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+        if expected == "yan":
+            assert lens.rfov_eff == pytest.approx(math.radians(10.0))
+            expected = float(lens.foclen) * math.tan(math.radians(10.0))
+        assert lens.r_sensor == pytest.approx(expected)
+
     def test_epd_after_surfaces_sets_default_semi_aperture(self, test_output_dir):
         """A surface without CIR takes EPD / 2 when EPD follows the surfaces.
 
