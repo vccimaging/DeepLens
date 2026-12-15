@@ -934,6 +934,29 @@ class TestSEQIO:
         ]
         assert float(lens.foclen) == pytest.approx(49.21, abs=0.01)
 
+    def test_epd_after_surfaces_sets_default_semi_aperture(self, test_output_dir):
+        """A surface without CIR takes EPD / 2 when EPD follows the surfaces.
+
+        Regression: the default was taken when each S line was read, so an
+        EPD given after the surfaces (as in hand-written files) left the
+        surface without one, and the reader said the file had no EPD.
+        """
+        from deeplens import GeoLens
+
+        def load(name, text):
+            path = Path(test_output_dir) / name
+            path.write_text(text, encoding="utf-8")
+            return GeoLens(filename=str(path))
+
+        reference = self._CASE_REFERENCE.replace("  CIR 5.5\n", "")
+        moved = reference.replace("EPD 10.0\n", "").replace("GO\n", "EPD 10.0\nGO\n")
+        assert moved != reference
+        lens = load("seq_epd_after.seq", moved)
+        expected = load("seq_epd_before.seq", reference)
+        assert float(lens.surfaces[2].r) == float(expected.surfaces[2].r) == 5.0
+        assert lens.enpd == expected.enpd == 10.0
+        assert lens.float_enpd is expected.float_enpd is False
+
     def test_unclosed_private_catalog_is_reported(self, test_output_dir):
         """A PRV block without END raises an error that names the PRV line.
 

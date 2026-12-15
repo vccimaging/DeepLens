@@ -454,7 +454,8 @@ SURF 0
         STOP is STO), any whitespace separates their words, and lines ending
         in `&` continue on the next line. A private glass catalog (PRV ...
         END) is skipped, so a surface that uses one of its glasses fails as
-        an unknown glass. A file without EPD (e.g. one that
+        an unknown glass. A surface without CIR takes half the EPD, wherever
+        the file gives it. A file without EPD (e.g. one that
         gives FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
         `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
@@ -504,7 +505,6 @@ SURF 0
         surfaces = []
         current_surface = {}
         surface_index = 0
-        global_diameter = None
         asph_keys = ("A", "B", "C", "D", "E", "F", "G", "H", "J")
         # Without EPD (e.g. an FNO aperture), the stop sets the pupil.
         self.enpd = None
@@ -572,9 +572,8 @@ SURF 0
             if command == "EPD":
                 self.enpd = float(values[0])
                 self.float_enpd = False
-                global_diameter = self.enpd / 2.0
                 print(
-                    f"[Line {line_num}] EPD={self.enpd} -> default radius={global_diameter}"
+                    f"[Line {line_num}] EPD={self.enpd} -> default radius={self.enpd / 2.0}"
                 )
                 continue
             # Read field of view angle
@@ -629,7 +628,7 @@ SURF 0
                     "thickness": thickness,
                     "material": material,
                     "index": surface_index,
-                    "diameter": global_diameter,
+                    "diameter": None,  # CIR, else EPD / 2 once the file is read
                     "conic": 0.0,
                     "asph_coeffs": {},
                     "is_stop": False,
@@ -840,7 +839,11 @@ SURF 0
                 )
 
             c = surf.get("curvature", 0.0)
+            # A surface without CIR takes half the EPD, wherever in the file
+            # the EPD is given (Code V reads it as a system setting).
             r = surf.get("diameter")
+            if r is None and self.enpd is not None:
+                r = self.enpd / 2.0
             d_next = surf.get("thickness", 0.0)
             is_stop = surf.get("is_stop", False)
             if r is None:
