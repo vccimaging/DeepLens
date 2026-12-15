@@ -934,6 +934,40 @@ class TestSEQIO:
         ]
         assert float(lens.foclen) == pytest.approx(49.21, abs=0.01)
 
+    @pytest.mark.parametrize(
+        ("cir", "radius"),
+        [
+            ("  CIR 6.0\n  CIR EDG 7.0\n", 6.0),
+            ("  CIR EDG 7.0\n  CIR 6.0\n", 6.0),
+            ("  CIR CLR 6.5\n", 6.5),
+        ],
+    )
+    def test_clear_and_edge_apertures(self, cir, radius, test_output_dir):
+        """CIR CLR sets the semi-aperture, and CIR EDG (the edge) is skipped.
+
+        Regression: the qualifier was read as the radius, so Code V's own
+        ``CIR EDG 6.0`` (written next to the plain CIR) raised a bare
+        ``could not convert string to float: 'EDG'``.
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace("  CIR 6.0\n", cir)
+        path = Path(test_output_dir) / "seq_cir_qualifier.seq"
+        path.write_text(text, encoding="utf-8")
+        lens = GeoLens(filename=str(path))
+        assert float(lens.surfaces[1].r) == radius
+
+    @pytest.mark.parametrize("cir", ["CIR OBS 1.0", "CIR HOL 1.0", "CIR S3 6.0"])
+    def test_obscuration_and_qualified_aperture_are_refused(self, cir, test_output_dir):
+        """CIR OBS, CIR HOL or a surface qualifier raises a clear error."""
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace("  CIR 6.0\n", f"  CIR 6.0\n  {cir}\n")
+        path = Path(test_output_dir) / "seq_cir_refused.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(NotImplementedError, match=f"Code V command '{cir}'"):
+            GeoLens(filename=str(path))
+
     def test_epd_after_surfaces_sets_default_semi_aperture(self, test_output_dir):
         """A surface without CIR takes EPD / 2 when EPD follows the surfaces.
 

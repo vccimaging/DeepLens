@@ -454,8 +454,9 @@ SURF 0
         STOP is STO), any whitespace separates their words, and lines ending
         in `&` continue on the next line. A private glass catalog (PRV ...
         END) is skipped, so a surface that uses one of its glasses fails as
-        an unknown glass. A surface without CIR takes half the EPD, wherever
-        the file gives it. A file without EPD (e.g. one that
+        an unknown glass. `CIR CLR r` is read as `CIR r`, and `CIR EDG r`
+        (the mechanical edge) is skipped. A surface without CIR takes half
+        the EPD, wherever the file gives it. A file without EPD (e.g. one that
         gives FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
         `self.float_enpd`, and, from an off-axis YAN, `self.rfov_eff` [rad].
@@ -479,7 +480,9 @@ SURF 0
                 the file is in curvature mode (`RDM NO`), STO carries a
                 qualifier (`STO S3`) or does not follow a lens surface's S
                 line, RDY, CUY, THI or GLA carries a qualifier (`THI S3 5`)
-                or does not follow an SO or S line, SI carries ASP or an
+                or does not follow an SO or S line, a CIR under a surface
+                carries a qualifier other than CLR or EDG (`CIR OBS 1`,
+                `CIR HOL 1`, `CIR S3 6`), SI carries ASP or an
                 A-J coefficient, or the file anywhere holds a shape or
                 position no DeepLens surface here holds: a mirror (REFL
                 glass, or a REFL or TIR mode in RMD or after the S-line
@@ -728,8 +731,25 @@ SURF 0
                         "supported; the image surface (SI) cannot be aspheric."
                     )
 
+                # CIR [CLR | EDG | OBS | HOL] r. CLR is the clear aperture, as
+                # a bare CIR is. EDG is the lens's mechanical edge, which
+                # clips no rays, so it is skipped (ray-optics keeps it apart
+                # from the clear aperture). An obscuration or hole (OBS, HOL),
+                # or a surface or zoom qualifier, has no DeepLens equivalent.
                 if command == "CIR":
-                    current_surface["diameter"] = float(values[0])
+                    qualifier = values[:-1]
+                    if qualifier == ["EDG"]:
+                        continue
+                    try:
+                        radius = float(values[-1])
+                    except (IndexError, ValueError):
+                        radius = None
+                    if radius is None or qualifier not in ([], ["CLR"]):
+                        raise NotImplementedError(
+                            f"Code V command {line!r} (line {line_num}) is not "
+                            "supported; only CIR r, CIR CLR r and CIR EDG r are."
+                        )
+                    current_surface["diameter"] = radius
                     print(f"[Line {line_num}]   → CIR={current_surface['diameter']}")
 
                 elif command == "STO":
