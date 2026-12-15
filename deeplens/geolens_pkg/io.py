@@ -468,7 +468,8 @@ SURF 0
             self (GeoLens): The updated lens (for chaining).
 
         Raises:
-            ValueError: If the file has no image surface (SI), a surface has
+            ValueError: If a private glass catalog (PRV) is not closed by END,
+                the file has no image surface (SI), a surface has
                 no CIR semi-aperture and the file no EPD to default it to, an
                 aspheric command is not A-H, J letters each followed by a
                 number, or the length unit is not millimetres (`DIM I`,
@@ -529,7 +530,7 @@ SURF 0
             commands += [
                 (line_num, command.strip().upper()) for command in line.split(";")
             ]
-        in_private_catalog = False
+        private_catalog_line = None  # the line of a PRV block not yet closed
         for line_num, line in commands:
             words = line.split()
             if not words:
@@ -541,8 +542,11 @@ SURF 0
             # Optiland's reader; a surface that uses one fails as an unknown
             # glass. PRV and END are whole words, so a glass named ENDURA
             # does not close the block.
-            if in_private_catalog or words[0] == "PRV":
-                in_private_catalog = words[0] != "END"
+            if private_catalog_line is not None or words[0] == "PRV":
+                if words[0] == "END":
+                    private_catalog_line = None
+                elif private_catalog_line is None:
+                    private_catalog_line = line_num
                 continue
             # DeepLens lengths are millimetres, and the S lines below are read
             # as radii. A file in inches or centimetres (DIM I, DIM C), or in
@@ -768,6 +772,13 @@ SURF 0
         if current_surface:
             surfaces.append(current_surface)
 
+        # Without END the block swallowed every command after PRV, so the
+        # missing SI or EPD that would be reported next is not the cause.
+        if private_catalog_line is not None:
+            raise ValueError(
+                f"Code V private glass catalog (PRV, line {private_catalog_line}) "
+                "is not closed by END."
+            )
         if not any(surface["type"] == "IMAGE" for surface in surfaces):
             raise ValueError("Code V lens file is missing its image surface (SI).")
 

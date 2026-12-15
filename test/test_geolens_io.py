@@ -934,6 +934,22 @@ class TestSEQIO:
         ]
         assert float(lens.foclen) == pytest.approx(49.21, abs=0.01)
 
+    def test_unclosed_private_catalog_is_reported(self, test_output_dir):
+        """A PRV block without END raises an error that names the PRV line.
+
+        Regression: the block swallowed every later command, and the reader
+        reported that the file was missing its image surface (SI).
+        """
+        from deeplens import GeoLens
+
+        text = self._CASE_REFERENCE.replace(
+            "YAN 0 10\n", "YAN 0 10\nPRV\nPWL 587.6\n'G1' 1.5\n"
+        )
+        path = Path(test_output_dir) / "seq_unclosed_private_catalog.seq"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError, match=r"PRV, line 5\) is not closed by END"):
+            GeoLens(filename=str(path))
+
     @pytest.mark.parametrize("s_line", ["S 50.0 5.0\n", "S 50.0 5.0 N-SF11\n"])
     def test_glass_command_overrides_s_line_glass(self, s_line, test_output_dir):
         """GLA after an S line sets that surface's glass.
