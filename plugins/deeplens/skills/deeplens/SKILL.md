@@ -171,7 +171,9 @@ say what is missing.
   n' / (2 `fnum`).
 - File type is chosen by extension: `GeoLens(filename="x.json" | "x.zmx" | "x.seq")`;
   add `ray_aiming=True` for a wide-angle lens with a small stop (else its FoV shrinks);
-  the MCP tools, recipe A, and recipe D take `ray_aiming` / `--ray-aiming`.
+  MCP accepts `ray_aiming`. The optimization, analysis and design-check scripts
+  accept `--ray-aiming`. Aiming applies to collimated bundles, including
+  geometric PSFs and MTF at infinity. Finite object points use point-source rays.
 
 ## 4. Recipes
 
@@ -190,7 +192,9 @@ phone 6P plastic aspheres, and camera primes from 16 to 100 mm).
 scales the best one to the target focal length, sets the F-number, the
 wavelengths (`--wvln-rgb`, `--primary-wvln`, in µm), and the sensor for the
 target field, refocuses, and writes `start.json` with its spot sizes and
-notes (for example an F-number the example cannot reach). `--list` shows the
+notes (for example an F-number the example cannot reach). Scaling supports
+Aperture, Spheric, Aspheric and Plane surfaces. The script checks the scaled
+focal length and rejects unsupported types such as ThinLens. `--list` shows the
 ranking; `--pick NAME` takes another example:
 
 Run: `python "$SKILL_DIR/scripts/start_from_example.py" --foclen 9 --fov 40 --fnum 4 --out results/start`.
@@ -239,7 +243,8 @@ over its first 100 iterations, then decays it on a cosine schedule. Expect:
 `scripts/analyze_lens.py` reports spot diagrams, spot size by field and by
 sensor region (center, edge midpoints, corners, worst), MTF curves with values
 at 1/4 and 1/2 of the sensor Nyquist frequency, and PSF maps, as PNGs plus a
-JSON summary.
+JSON summary. Use `mtf_fields` to look up the angle in degrees for each
+`mtf_tan_sag` row. Field 1.0 is the half-diagonal angle used in the plot.
 
 
 Run: `python "$SKILL_DIR/scripts/analyze_lens.py" lens.json results/analysis-01`, and show the
@@ -265,6 +270,10 @@ spot RMS (um and pixels) and throughput at 0, 0.5, and 1.0 field, maximum
 distortion, edge chief-ray angle, the sensor's offset from best focus, and
 with `--mtf-freq` the MTF at that frequency (null past the sensor Nyquist),
 per RGB wavelength and with diffraction (`mtf_worst_with_diffraction`).
+Treat a null measurement as unavailable. If any required RGB field is missing,
+the worst MTF is null. If `distortion_complete` is false, report
+`missing_distortion_angles_deg` and describe `max_abs_measured_distortion_pct`
+as a partial result. The full-field maximum remains null.
 Geometric MTF ignores diffraction: judge an MTF spec by the with-diffraction
 values here or MCP `*_with_diffraction`, never by geometric MTF alone.
 It measures for an object at infinity unless `--object-distance MM` is given,
@@ -352,7 +361,9 @@ check, then loosen a bound or change the lens, and repeat.
    weights are fixed inside `optimize`. Defaults come from a preset chosen by
    sensor size (cellphone if the sensor half-diagonal is under 12 mm, camera
    otherwise). In Python set them with `lens.init_constraints({name: value})`;
-   they then persist through `post_computation()` and `refocus`. A preset
+   they then persist through `post_computation()`, `refocus` and prescription
+   reloads. Set `distortion_max` to a positive fraction. A zero limit cannot
+   normalize the optimization loss. A preset
    maximum the loaded lens already exceeds (for example a 12 mm BFL against
    the cellphone 5 mm cap) is widened to fit it, with a printed note and
    `lens.widened_constraints`; minimums are never loosened.

@@ -21,6 +21,7 @@ from .config import (
     DEFAULT_WAVE,
     DEPTH,
     EPSILON,
+    INFINITY_DISTANCE,
     SPP_CALC,
     SPP_PSF,
     WAVE_RGB,
@@ -175,7 +176,9 @@ class GeoLens(
             primary_wvln=self.primary_wvln,
             wvln_rgb=self.wvln_rgb,
             obj_depth=self.obj_depth,
+            ray_aiming=self.ray_aiming,
         )
+        candidate.constraint_overrides = dict(getattr(self, "constraint_overrides", {}))
         parser(candidate, filename)
         candidate.create_dummy_sensor()
         # JSON already supplies the complete sensor geometry. Sequential files
@@ -470,8 +473,8 @@ class GeoLens(
         Args:
             fov_x (float or list): Field angle(s) in the xz plane (degrees).
             fov_y (float or list): Field angle(s) in the yz plane (degrees).
-            depth (float): Object distance in mm. ``float('inf')`` for
-                collimated rays, finite for point-source rays.
+            depth (float): Object depth in mm. Infinity or a depth at or
+                beyond -1e9 mm gives collimated rays.
             num_rays (int): Number of rays per field point.
             wvln (float): Wavelength in µm. When ``None`` (default), falls
                 back to ``self.primary_wvln``.
@@ -507,56 +510,66 @@ class GeoLens(
         )
         fov_x_grid, fov_y_grid = torch.meshgrid(fov_x_rad, fov_y_rad, indexing="xy")
 
-        if depth == float("inf"):
-            # Collimated rays: origins on pupil, uniform direction per field
-            if entrance_pupil:
-                pupilz, pupilr = self.get_entrance_pupil()
-            else:
-                pupilz, pupilr = self.surf_d(0).item(), self.surfaces[0].r
-            pupilr *= scale_pupil
-            ray_o = self.sample_circle(
-                r=pupilr, z=pupilz, shape=[len(fov_y), len(fov_x), num_rays]
+        if x_scalar:
+            fov_x_grid, fov_y_grid = fov_x_grid.squeeze(1), fov_y_grid.squeeze(1)
+        if y_scalar:
+            fov_x_grid, fov_y_grid = fov_x_grid.squeeze(0), fov_y_grid.squeeze(0)
+        if depth == float("inf") or depth <= -INFINITY_DISTANCE:
+            return self._sample_collimated(
+                fov_x_grid,
+                fov_y_grid,
+                num_rays,
+                wvln,
+                entrance_pupil,
+                scale_pupil,
+                ray_aiming,
             )
-            if ray_aiming is None:
-                ray_aiming = getattr(self, "ray_aiming", False)
-            if ray_aiming and entrance_pupil:
-                offset = self._chief_ray_pupil_offset(fov_x_grid, fov_y_grid, pupilz)
-                ray_o[..., :2] += offset.unsqueeze(-2)
-            dx = torch.tan(fov_x_grid).unsqueeze(-1).expand_as(ray_o[..., 0])
-            dy = torch.tan(fov_y_grid).unsqueeze(-1).expand_as(ray_o[..., 1])
-            dz = torch.ones_like(ray_o[..., 2])
-            ray_d = torch.stack((dx, dy, dz), dim=-1)
 
-            if x_scalar:
-                ray_o = ray_o.squeeze(1)
-                ray_d = ray_d.squeeze(1)
-            if y_scalar:
-                ray_o = ray_o.squeeze(0)
-                ray_d = ray_d.squeeze(0)
+        x = torch.tan(fov_x_grid) * depth
+        y = torch.tan(fov_y_grid) * depth
+        return self.sample_from_points(
+            points=torch.stack((x, y, torch.full_like(x, depth)), dim=-1),
+            num_rays=num_rays,
+            wvln=wvln,
+            entrance_pupil=entrance_pupil,
+            scale_pupil=scale_pupil,
+        )
 
-            rays = Ray(ray_o, ray_d, wvln, device=self.device)
-            rays.prop_to(-1.0)
+    @torch.no_grad()
+    def _sample_collimated(
+        self,
+        fov_x,
+        fov_y,
+        num_rays,
+        wvln,
+        entrance_pupil=True,
+        scale_pupil=1.0,
+        ray_aiming=None,
+    ):
+        """Trace paired field angles in radians to the launch plane at z=-1 mm.
 
+        Each pair yields a parallel bundle with shape `(*fov_x.shape, num_rays, 3)`.
+        Starting at the pupil avoids subtracting large object-space coordinates.
+        """
+        if entrance_pupil:
+            pupilz, pupilr = self.get_entrance_pupil()
         else:
-            # Point-source rays: origin at object point, fan toward pupil
-            x = torch.tan(fov_x_grid) * depth
-            y = torch.tan(fov_y_grid) * depth
-            z = torch.full_like(x, depth)
-            points = torch.stack((x, y, z), dim=-1)
-
-            if x_scalar:
-                points = points.squeeze(-2)
-            if y_scalar:
-                points = points.squeeze(0)
-
-            rays = self.sample_from_points(
-                points=points,
-                num_rays=num_rays,
-                wvln=wvln,
-                entrance_pupil=entrance_pupil,
-                scale_pupil=scale_pupil,
-            )
-
+            pupilz, pupilr = self.surf_d(0).item(), self.surfaces[0].r
+        ray_o = self.sample_circle(
+            r=pupilr * scale_pupil, z=pupilz, shape=(*fov_x.shape, num_rays)
+        )
+        if ray_aiming is None:
+            ray_aiming = self.ray_aiming
+        if ray_aiming and entrance_pupil:
+            offset = self._chief_ray_pupil_offset(fov_x, fov_y, pupilz)
+            ray_o[..., :2] += offset.unsqueeze(-2)
+        direction = torch.stack(
+            (fov_x.tan(), fov_y.tan(), torch.ones_like(fov_x)), dim=-1
+        )
+        rays = Ray(
+            ray_o, direction.unsqueeze(-2).expand_as(ray_o), wvln, device=self.device
+        )
+        rays.prop_to(-1.0)
         return rays
 
     @torch.no_grad()

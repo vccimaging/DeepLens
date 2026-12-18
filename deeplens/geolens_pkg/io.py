@@ -1374,10 +1374,9 @@ SURF 0
 
         Saves lens info, focal length [mm], F-number, entrance pupil diameter,
         sensor radius/size [mm] and resolution, and all surfaces (each via
-        `surf_dict`) with their per-surface spacing `d_next` [mm]. Numeric
-        values are rounded to 4 decimal places. The focal length and F-number
-        are the lens's actual paraxial values, not a design target held in
-        `self.foclen`; loading ignores them.
+        `surf_dict`) with their per-surface spacing `d_next` [mm]. The header
+        uses the paraxial focal length and the measured entrance pupil. Validate
+        all numbers before opening the destination to protect prior checkpoints.
 
         Args:
             filename (str, optional): Path for the output JSON file. Defaults to './test.json'.
@@ -1413,6 +1412,7 @@ SURF 0
 
             data["surfaces"].append(surf_dict)
 
-        with open(filename, "w") as f:
-            json.dump(data, f, indent=4)
+        payload = json.dumps(data, indent=4, allow_nan=False)
+        with open(filename, "w", encoding="utf-8") as f:
+            f.write(payload)
         print(f"Lens written to {filename}")

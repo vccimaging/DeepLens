@@ -124,11 +124,8 @@ class Surface(DeepObj):
         )
 
         self.mat2 = Material(mat2)
-        self.r = float(r)
         self.is_square = is_square
-        if is_square:
-            self.w = self.r * float(np.sqrt(2))
-            self.h = self.r * float(np.sqrt(2))
+        self.r = r
 
         self.device = device if device is not None else torch.device("cpu")
         self.to(self.device)
@@ -841,6 +838,17 @@ class Surface(DeepObj):
         """
         params = self.get_optimizer_params(lrs, optim_mat=optim_mat)
         return torch.optim.Adam(params)
+
+    @property
+    def r(self):
+        """Clear radius in mm, or half the diagonal of a square aperture."""
+        return self._r
+
+    @r.setter
+    def r(self, radius):
+        self._r = float(radius)
+        if self.is_square:
+            self.w = self.h = math.sqrt(2) * self._r
 
     def update_r(self, r):
         """Update the aperture radius, clamped to `max_height`.

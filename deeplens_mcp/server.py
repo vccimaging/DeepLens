@@ -85,10 +85,9 @@ RayAiming = Annotated[
     bool,
     Field(
         strict=True,
-        description="Aim collimated bundles at the real stop: fixes the field of view "
-        "of wide-angle lenses with a small stop, and applies to compute_distortion and "
-        "to analyze_spots at infinity (object_distance_mm=1e9). PSF/MTF point "
-        "sources are not aimed.",
+        description="Aim collimated bundles at the real stop for the field of view, "
+        "distortion and infinity spot, PSF and MTF calculations (object_distance_mm=1e9). "
+        "Finite point sources are not aimed.",
     ),
 ]
 FieldAngle = Annotated[
@@ -297,6 +296,7 @@ def create_server(
         import torch
 
         from deeplens import GeoLens
+        from deeplens.config import INFINITY_DISTANCE
 
         from .camera import camera_tile, trace_camera_bundle
 
@@ -471,38 +471,27 @@ def create_server(
                     "primary_wavelength_nm": lens.primary_wvln * 1000,
                     "rgb_wavelengths_nm": [w * 1000 for w in lens.wvln_rgb],
                     "pixel_size_mm": lens.pixel_size,
-                    "ray_aiming": ray_aiming,
+                    "ray_aiming": lens.ray_aiming,
                     **settings,
                 }
                 artifacts = {}
-                # Report sensor geometry the file did not specify, from the final values
-                # (the loader's own size message predates the radius-based resize).
-                # The JSON reader fills a missing sensor_res silently, so also check
-                # the file's own keys; a given sensor_res fixes the size's aspect.
-                # Camera rays take the renderer's sensor instead.
+                # Sequential files provide an image radius. Only JSON supplies
+                # a sensor resolution, which also fixes the aspect ratio.
                 warnings = []
-                log = loader_log.getvalue()
-                keys = set(json.loads(raw)) if suffix == ".json" else None
-
-                def assumed(message, *names):
-                    if operation == "generate_camera_rays":
-                        return False
-                    return message in log or (
-                        keys is not None and not keys & set(names)
-                    )
-
-                if assumed(
-                    "Sensor_size not found",
-                    "sensor_size",
-                    "(sensor_size)",
-                    "sensor_res",
-                ):
+                keys = set(json.loads(raw)) if suffix == ".json" else set()
+                assumed = []
+                if operation != "generate_camera_rays" and "sensor_res" not in keys:
+                    if not keys.intersection(("sensor_size", "(sensor_size)")):
+                        assumed.append("sensor_size")
+                    assumed.append("sensor_res")
+                metadata["assumed_sensor_fields"] = assumed
+                if "sensor_size" in assumed:
                     warnings.append(
                         "The lens file gives no sensor size; DeepLens assumed a "
                         f"{lens.sensor_size[0]:.3g} x {lens.sensor_size[1]:.3g} mm sensor "
                         f"from its image height (r_sensor {lens.r_sensor:.3g} mm)."
                     )
-                if assumed("Sensor_res not found", "sensor_res"):
+                if "sensor_res" in assumed:
                     warnings.append(
                         "The lens file gives no sensor resolution; DeepLens assumed "
                         f"{lens.sensor_res[0]} x {lens.sensor_res[1]} pixels "
@@ -538,7 +527,9 @@ def create_server(
 
                 def field_mtf(target, relative, wavelength_nm):
                     """Geometric MTF curves at a relative field; None without PSF energy."""
-                    sensor_y = target.relative_field_to_sensor_y(relative)
+                    # The saved lens defines the angular grid for both sensor
+                    # positions. Refocus changes rfov but not focal length or pitch.
+                    sensor_y = lens.relative_field_to_sensor_y(relative)
                     psf = target.psf(
                         [0.0, -sensor_y, target.obj_depth],
                         wvln=wavelength_nm / 1000,
@@ -609,7 +600,7 @@ def create_server(
                     if focus is not None and abs(offset_um) > depth_of_focus_um:
                         where = (
                             "at infinity"
-                            if distance >= 1e9
+                            if distance >= INFINITY_DISTANCE
                             else f"{distance:g} mm away"
                         )
                         side = "behind" if offset_um > 0 else "in front of"
@@ -680,7 +671,7 @@ def create_server(
                     spots = lens.analysis_spot(
                         num_field=settings["num_fields"],
                         depth=float("inf")
-                        if -lens.obj_depth >= 1e9
+                        if -lens.obj_depth >= INFINITY_DISTANCE
                         else lens.obj_depth,
                     )
                     data = {"fields": {}}
@@ -781,7 +772,10 @@ def create_server(
                         lateral_um = lateral * 1000
                         fields = []
                         for i, angle in enumerate(angles.tolist()):
-                            valid = bool(np.isfinite(lateral_um[:, i]).all())
+                            valid = bool(
+                                np.isfinite(distortion[i])
+                                and np.isfinite(lateral_um[:, i]).all()
+                            )
                             if not valid:
                                 warnings.append(
                                     f"{state}, {angle:.4g} deg: a chief ray is "
@@ -878,7 +872,7 @@ def create_server(
                     with torch.random.fork_rng(devices=rng_devices):
                         torch.manual_seed(seed)
                         refocused.refocus(foc_dist=float("inf"))
-                    moved, _, moved_lateral = measure_distortion(
+                    moved, moved_angles, moved_lateral = measure_distortion(
                         refocused, "refocused for infinity"
                     )
                     moved["sensor_shift_um"] = (
@@ -926,7 +920,7 @@ def create_server(
                     ):
                         left.plot(
                             [field["distortion_percent"] for field in block["fields"]],
-                            angles,
+                            [field["object_angle_deg"] for field in block["fields"]],
                             linestyle=style,
                             color="tab:gray",
                             label=label,
@@ -938,16 +932,16 @@ def create_server(
                         title="Distortion vs f tan(theta)",
                     )
                     left.legend()
-                    for lateral_um, style, suffix in (
-                        (saved_lateral, "-", ""),
-                        (moved_lateral, "--", ", refocused"),
+                    for field_angles, lateral_um, style, suffix in (
+                        (angles, saved_lateral, "-", ""),
+                        (moved_angles, moved_lateral, "--", ", refocused"),
                     ):
                         for j, w in enumerate(wavelengths):
                             color = {short: "tab:blue", long: "tab:red"}.get(
                                 j, "tab:green"
                             )
                             right.plot(
-                                angles,
+                                field_angles,
                                 lateral_um[j],
                                 color=color,
                                 linestyle=style,
@@ -979,7 +973,7 @@ def create_server(
                         "the axis), for an object at infinity. Quote each number "
                         "with its state, as_saved or refocused_for_infinity; each "
                         "state's *_range_* fields give the minimum and maximum over "
-                        "all fields and where they occur."
+                        "valid fields and where they occur."
                     )
                 elif operation == "compute_mtf_fields":
                     rfov_deg = math.degrees(float(lens.rfov))
@@ -1124,9 +1118,8 @@ def create_server(
                         "Geometric tangential and sagittal MTF at each relative field "
                         "and wavelength (rows), and its values with diffraction. "
                         "bounds gives, at each frequency, the minimum and maximum "
-                        "over every field, wavelength and orientation and where each "
-                        "occurs: quote them for any statement across fields or "
-                        "wavelengths."
+                        "over measured fields, wavelengths and orientations. "
+                        "Check invalid rows before claiming full field coverage."
                     )
                 elif operation == "compare_refocus":
                     # The file as saved and an in-memory copy refocused for the
@@ -1144,7 +1137,7 @@ def create_server(
                         nyquist / 2,
                         nyquist,
                     ]
-                    infinite = -lens.obj_depth >= 1e9
+                    infinite = -lens.obj_depth >= INFINITY_DISTANCE
                     depth = float("inf") if infinite else lens.obj_depth
                     where = "infinity" if infinite else f"{-lens.obj_depth:g} mm"
                     # Smaller changes are sampling noise, reported as unchanged.
@@ -1155,9 +1148,8 @@ def create_server(
                         frequencies_cycles_per_mm=requested,
                         unchanged_within="1% of the spot radius, 0.01 MTF",
                         field_convention=(
-                            "Evenly spaced relative fields from the axis to the "
-                            "sensor corner (1 = full field), the same for spots "
-                            "and MTF, as in analyze_spots and compute_mtf_fields."
+                            "Fixed object angles from the axis to the saved lens's "
+                            "half-diagonal field, shared by both states for spots and MTF."
                         ),
                     )
                     refocused = lens.clone()
@@ -1171,6 +1163,19 @@ def create_server(
                                 "before the last surface; this lens cannot be "
                                 "refocused there."
                             ) from None
+
+                    moved_edge = math.degrees(float(refocused.rfov))
+                    outside = [
+                        r * rfov_deg
+                        for r in relatives
+                        if r * rfov_deg > moved_edge + 1e-6
+                    ]
+                    if outside:
+                        warnings.append(
+                            f"Angles {', '.join(f'{a:.4g}' for a in outside)} deg are outside "
+                            f"the refocused sensor field ({moved_edge:.4g} deg). "
+                            "The comparison traces the same angles on the image plane."
+                        )
 
                     # Both states replay the random stream as it stood after loading,
                     # where analyze_spots and compute_mtf_fields start: the saved
@@ -1190,9 +1195,13 @@ def create_server(
                     def measure_state(target):
                         """Polychromatic spot RMS and MTF curves for one sensor position."""
                         replay()
-                        spots = target.analysis_spot(num_field=num_fields, depth=depth)
+                        spots = target.analysis_spot(
+                            num_field=num_fields, depth=depth, fov_max=lens.rfov
+                        )
                         rms = [
-                            value["rms"] if value["throughput"] > 0 else None
+                            value["rms"]
+                            if value["throughput"] > 0 and math.isfinite(value["rms"])
+                            else None
                             for value in spots.values()
                         ]
                         replay()
@@ -1318,6 +1327,7 @@ def create_server(
                         else -lens.obj_depth,
                         "sensor_shift_um": shift_um,
                         "refocused_lens_path": copy_path,
+                        "refocused_full_field_deg": moved_edge,
                         "counts": {
                             "spot_rms": spot_count,
                             "mtf_with_diffraction": mtf_count,
@@ -1544,7 +1554,10 @@ def create_server(
                 if operation != "generate_camera_rays":
                     if operation == "inspect_lens":
                         state = focus
-                    elif operation == "compute_distortion" or -lens.obj_depth >= 1e9:
+                    elif (
+                        operation == "compute_distortion"
+                        or -lens.obj_depth >= INFINITY_DISTANCE
+                    ):
                         state = measure_focus(float("inf"))
                     else:
                         state = measure_focus(lens.obj_depth)
@@ -1563,7 +1576,7 @@ def create_server(
                         distance = state["object_distance_mm"]
                         where = (
                             "infinity"
-                            if distance == "infinity" or distance >= 1e9
+                            if distance == "infinity" or distance >= INFINITY_DISTANCE
                             else f"{distance:g} mm"
                         )
                         state_prefix += (

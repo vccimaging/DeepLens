@@ -20,6 +20,7 @@ from pathlib import Path
 import torch
 
 from deeplens import GeoLens
+from deeplens.config import INFINITY_DISTANCE
 from deeplens.geometric_surface import Aperture, Aspheric, Plane, Spheric
 
 EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
@@ -50,6 +51,14 @@ parser.add_argument(
     "--sensor-res", type=int, nargs=2, metavar=("W", "H"), help="pixels"
 )
 args = parser.parse_args()
+if not math.isfinite(args.foclen) or args.foclen <= 0:
+    parser.error("--foclen must be a finite positive focal length in mm")
+if not math.isfinite(args.fnum) or args.fnum <= 0:
+    parser.error("--fnum must be finite and positive")
+if not 0 < args.fov < 180:
+    parser.error("--fov must be between 0 and 180 degrees")
+if not args.object_distance > 0:
+    parser.error("--object-distance must be positive in mm")
 torch.set_grad_enabled(False)
 
 
@@ -96,12 +105,18 @@ def misfit(spec):
 
 
 def scale(lens, s):
-    """Scale every length by s; curvatures and aspheric terms follow."""
+    """Scale the prescription by a uniform positive length factor."""
+    if not math.isfinite(s) or s <= 0:
+        raise SystemExit("The starting lens must have a finite positive focal length.")
     for surf in lens.surfaces:
-        if not isinstance(surf, (Aperture, Aspheric, Plane, Spheric)):
+        # A ThinLens inherits Plane but also has a focal length of its own.
+        if type(surf) not in (Aperture, Aspheric, Plane, Spheric):
             raise SystemExit(f"Cannot scale a {type(surf).__name__} surface.")
+    for surf in lens.surfaces:
         surf.d_next.mul_(s)
-        surf.r = surf.r * s
+        surf.pos_x.mul_(s)
+        surf.pos_y.mul_(s)
+        surf.r *= s
         if isinstance(surf, (Aspheric, Spheric)):
             surf.c = surf.c / s
         if isinstance(surf, Aspheric):
@@ -115,6 +130,8 @@ def scale(lens, s):
                     [getattr(surf, f"ai{2 * (i + 2)}") for i in range(surf.ai_degree)]
                 )
     lens.r_sensor = lens.r_sensor * s
+    if not lens.float_enpd:
+        lens.enpd *= s
     lens.set_sensor_res(lens.sensor_res)  # sensor size follows r_sensor
 
 
@@ -155,6 +172,11 @@ if args.primary_wvln or args.wvln_rgb:
 factor = args.foclen / float(lens.foclen)
 scale(lens, factor)
 lens.post_computation()
+if not math.isclose(float(lens.foclen), args.foclen, rel_tol=1e-7):
+    raise SystemExit(
+        f"Scaling produced a focal length of {lens.foclen:g} mm, "
+        f"outside the target of {args.foclen:g} mm."
+    )
 
 # Size the sensor so its corner sees the target half field: the real image
 # height of a narrow bundle at that angle, or the paraxial f tan(theta).
@@ -187,9 +209,11 @@ if source["full_fov_deg"] < 0.95 * args.fov:
         f"The example covers {source['full_fov_deg']} deg, less than the target; "
         "the edge field may vignette or blur."
     )
-infinite = math.isinf(args.object_distance)
-lens.obj_depth = -1e9 if infinite else -args.object_distance
+infinite = args.object_distance >= INFINITY_DISTANCE
+lens.obj_depth = -INFINITY_DISTANCE if infinite else -args.object_distance
 lens.refocus(foc_dist=float("inf") if infinite else -args.object_distance)
+if not lens.float_enpd:
+    lens.enpd = 2 * float(lens.entr_pupilr_parax)
 lens.lens_info = (
     f"Start scaled by {factor:.4g} from {'' if args.start else 'example '}{pick} "
     f"(f {source['foclen_mm']} mm, F/{source['fnum']}) by start_from_example.py"
@@ -210,7 +234,12 @@ print(
             "scale": round(factor, 4),
             "source": source,
             "start_lens": describe(lens),
-            "spot_rms_um": {k: round(v["rms"], 2) for k, v in spots.items()},
+            "spot_rms_um": {
+                k: round(v["rms"], 2)
+                if v["throughput"] > 0 and math.isfinite(v["rms"])
+                else None
+                for k, v in spots.items()
+            },
             "notes": notes,
             "next_best": [
                 row["example"] for row in ranking[:4] if row["example"] != pick

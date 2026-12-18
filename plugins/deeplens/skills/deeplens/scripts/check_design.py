@@ -9,6 +9,8 @@ MTF and their product (`mtf_with_diffraction_by_wavelength_nm`,
 `mtf_worst_with_diffraction`), the estimate to check MTF specs against; rows
 are relative fields 0, 0.7 and 1.0 of the target half-diagonal FoV (1 is the
 full field at the sensor corner), each with its object angle.
+Unmeasured fields yield null values. The maximum over measured distortion
+samples remains available when the full-field maximum cannot be graded.
 """
 
 import argparse
@@ -19,6 +21,7 @@ import numpy as np
 import torch
 
 from deeplens import GeoLens
+from deeplens.config import INFINITY_DISTANCE
 
 parser = argparse.ArgumentParser()
 parser.add_argument("lens")
@@ -43,15 +46,20 @@ parser.add_argument(
 args = parser.parse_args()
 if not args.object_distance > 0:
     parser.error("--object-distance must be positive (mm)")
+if not 0 < args.fov < 180:
+    parser.error("--fov must be between 0 and 180 degrees")
+if not math.isfinite(args.foclen) or args.foclen <= 0:
+    parser.error("--foclen must be a finite positive focal length in mm")
+if not math.isfinite(args.fnum) or args.fnum <= 0:
+    parser.error("--fnum must be finite and positive")
+if args.mtf_freq is not None and not 0 < args.mtf_freq < math.inf:
+    parser.error("--mtf-freq must be finite and positive")
 
 torch.set_grad_enabled(False)
-# float64 keeps the 1e9 mm PSF stand-in for infinity exact.
 lens = GeoLens(filename=args.lens, dtype=torch.float64, ray_aiming=args.ray_aiming)
-# Samplers take +inf for an object at infinity and negative finite depths;
-# the PSF needs a finite object point, so 1e9 mm stands in for infinity.
-infinite = math.isinf(args.object_distance)
+infinite = args.object_distance >= INFINITY_DISTANCE
 depth = float("inf") if infinite else -args.object_distance
-psf_depth = -1e9 if infinite else depth
+psf_depth = -INFINITY_DISTANCE if infinite else depth
 lens.obj_depth = psf_depth
 actual = {
     "foclen_mm": float(lens.foclen),
@@ -78,7 +86,17 @@ lens.rfov = math.radians(args.fov / 2)  # grade at the target field
 _, terms = lens.loss_reg()  # a term above 0 names a violated group of bounds
 spots = lens.analysis_spot(num_field=3, depth=depth)
 pixel_um = lens.pixel_size * 1000
-_, distortion = lens.calc_distortion_radial()
+for spot in spots.values():
+    if not spot["throughput"] or not math.isfinite(spot["rms"]):
+        spot["rms"] = None
+angles, distortion = lens.calc_distortion_radial()
+measured = np.isfinite(distortion)
+missing_angles = angles[~measured].tolist()
+max_measured = (
+    round(100 * float(np.abs(distortion[measured]).max()), 2)
+    if measured.any()
+    else None
+)
 edge = lens.sample_from_fov(
     fov_x=0.0, fov_y=[args.fov / 2], depth=depth, num_rays=64, scale_pupil=0.2
 )
@@ -91,7 +109,7 @@ cra = (
 )
 mtf, mtf_rgb, mtf_fields, mtf_limit = {}, {}, {}, {}
 nyquist = 0.5 / lens.pixel_size
-if args.mtf_freq:  # tangential, sagittal at sensor heights y (y=1 is half-height)
+if args.mtf_freq:
     for wvln in lens.wvln_rgb:
         # Aberration-free MTF of the same F-number pupil at this wavelength.
         nu = min(args.mtf_freq * wvln * 1e-3 * float(lens.fnum), 1.0)
@@ -113,16 +131,31 @@ if args.mtf_freq:  # tangential, sagittal at sensor heights y (y=1 is half-heigh
             psf = lens.psf(
                 points=[0.0, -y, psf_depth], wvln=wvln, ks=128, recenter=True
             )
+            if not torch.isfinite(psf).all() or float(psf.sum()) <= 0:
+                pairs[wvln] = None
+                continue
             f, tan, sag = lens.psf2mtf(psf, pixel_size=lens.pixel_size)
             # Past the last computed frequency (the sensor Nyquist) MTF is unknown.
             pairs[wvln] = (
-                [round(float(np.interp(args.mtf_freq, f, c)), 3) for c in (tan, sag)]
+                [
+                    round(float(np.interp(args.mtf_freq, np.r_[0, f], np.r_[1, c])), 3)
+                    for c in (tan, sag)
+                ]
                 if args.mtf_freq <= f.max() * (1 + 1e-9)
                 else None
             )
         mtf[key] = pairs[lens.primary_wvln]
         mtf_rgb[key] = {f"{w * 1000:.0f}": pairs[w] for w in lens.wvln_rgb}
-values = [v for pairs in mtf_rgb.values() for p in pairs.values() if p for v in p]
+
+
+def worst_mtf(rows):
+    """Do not grade an incomplete set of RGB fields."""
+    pairs = [pair for row in rows.values() for pair in row.values()]
+    if not pairs or None in pairs:
+        return None
+    return min(min(pair) for pair in pairs)
+
+
 # Geometric MTF ignores diffraction; times the diffraction-limited MTF it
 # estimates the real MTF, which MTF specs should be checked against.
 mtf_real = {
@@ -132,35 +165,37 @@ mtf_real = {
     }
     for key, pairs in mtf_rgb.items()
 }
-real = [v for pairs in mtf_real.values() for p in pairs.values() if p for v in p]
 
 print(
     json.dumps(
         {
-            "object_distance_mm": args.object_distance
-            if math.isfinite(args.object_distance)
-            else "infinity",
-            "ray_aiming": args.ray_aiming,
+            "object_distance_mm": "infinity" if infinite else args.object_distance,
+            "ray_aiming": lens.ray_aiming,
             "actual": actual,
             "sensor_offset_from_best_focus_um": round(
                 1000 * float(lens.d_sensor - lens.calc_sensor_plane(depth=depth)), 1
             ),
             "error_pct": {k: round(v, 2) for k, v in error_pct.items()},
             "bound_terms": terms,
-            "max_abs_distortion_pct": round(100 * float(np.abs(distortion).max()), 2),
+            "max_abs_distortion_pct": None if missing_angles else max_measured,
+            "max_abs_measured_distortion_pct": max_measured,
+            "distortion_complete": not missing_angles,
+            "missing_distortion_angles_deg": missing_angles,
             "edge_chief_ray_angle_deg": cra,
             "sensor_nyquist_lp_mm": round(nyquist, 1),
             "mtf_tan_sag": mtf,
             "mtf_fields": mtf_fields,
             "mtf_tan_sag_by_wavelength_nm": mtf_rgb,
-            "mtf_worst_over_rgb": min(values) if values else None,
+            "mtf_worst_over_rgb": worst_mtf(mtf_rgb),
             "mtf_diffraction_limited_by_wavelength_nm": mtf_limit,
             "mtf_with_diffraction_by_wavelength_nm": mtf_real,
-            "mtf_worst_with_diffraction": min(real) if real else None,
+            "mtf_worst_with_diffraction": worst_mtf(mtf_real),
             "spot_at_target_fields": {
                 field: {
                     "rms_um": v["rms"],
-                    "rms_px": round(v["rms"] / pixel_um, 2),
+                    "rms_px": round(v["rms"] / pixel_um, 2)
+                    if v["rms"] is not None
+                    else None,
                     "throughput": v["throughput"],
                 }
                 for field, v in spots.items()

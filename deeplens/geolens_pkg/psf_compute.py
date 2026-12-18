@@ -30,7 +30,9 @@ import torch
 import torch.nn.functional as F
 
 from ..config import (
+    DEPTH,
     EPSILON,
+    INFINITY_DISTANCE,
     PSF_KS,
     SPP_CALC,
     SPP_COHERENT,
@@ -119,7 +121,9 @@ class GeoLensPSF:
 
         Samples rays from each object point, traces them incoherently to the
         sensor, and bins the hit positions into a `ks × ks` intensity kernel.
-        This model is fast and differentiable.
+        At infinity (depth at or beyond `-INFINITY_DISTANCE`), rays are
+        collimated and use the lens's ray-aiming setting. This model is
+        fast and differentiable.
 
         Args:
             points (torch.Tensor): Normalized point source positions. Shape [N, 3]
@@ -155,13 +159,30 @@ class GeoLensPSF:
         else:
             single_point = False
 
-        # Sample rays. Ray position in the object space by perspective projection
         depth = points[:, 2]
+        infinite = (depth <= -INFINITY_DISTANCE) | torch.isinf(depth)
+        collimated = bool(infinite.any())
+        if collimated and not infinite.all():
+            # Split a mixed batch once and scatter the kernels back in field order.
+            psf = points.new_empty((len(points), ks, ks), dtype=torch.float32)
+            for mask in (infinite, ~infinite):
+                psf[mask] = self.psf_geometric(points[mask], ks, wvln, spp, recenter)
+            return psf
+
+        if collimated:
+            # The pinhole fallback only uses x/z and y/z, so represent its
+            # direction on the default finite plane even for literal infinity.
+            depth = torch.full_like(depth, DEPTH)
         scale = self.calc_scale(depth)
         point_obj_x = points[..., 0] * scale * sensor_w / 2
         point_obj_y = points[..., 1] * scale * sensor_h / 2
-        point_obj = torch.stack([point_obj_x, point_obj_y, points[..., 2]], dim=-1)
-        ray = self.sample_from_points(points=point_obj, num_rays=spp, wvln=wvln)
+        point_obj = torch.stack([point_obj_x, point_obj_y, depth], dim=-1)
+        if collimated:
+            fov_x = torch.atan(-points[:, 0] * sensor_w / (2 * self.foclen))
+            fov_y = torch.atan(-points[:, 1] * sensor_h / (2 * self.foclen))
+            ray = self._sample_collimated(fov_x, fov_y, spp, wvln)
+        else:
+            ray = self.sample_from_points(points=point_obj, num_rays=spp, wvln=wvln)
 
         # Trace rays to sensor plane (incoherent)
         ray.is_coherent = False
@@ -175,6 +196,13 @@ class GeoLensPSF:
         # as 1/sqrt(spp).
         if recenter:
             reuse_ray = ray if wvln == self.primary_wvln and spp >= SPP_CALC else None
+            if collimated and reuse_ray is None and self.aper_idx is not None:
+                with torch.no_grad():
+                    reuse_ray = self.trace2sensor(
+                        self._sample_collimated(
+                            fov_x, fov_y, SPP_PSF, self.primary_wvln
+                        )
+                    )
             pointc = self.psf_center(point_obj, method="chief_ray", ray=reuse_ray)
         else:
             pointc = self.psf_center(point_obj, method="pinhole")

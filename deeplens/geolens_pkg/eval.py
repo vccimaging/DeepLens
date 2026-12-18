@@ -98,6 +98,7 @@ from PIL import Image
 from ..config import (
     EPSILON,
     GEO_GRID,
+    INFINITY_DISTANCE,
     SPP_CALC,
     SPP_PSF,
     SPP_RENDER,
@@ -783,7 +784,8 @@ class GeoLensEval:
                 ``[num_points]``.
             distortions (np.ndarray): Fractional distortion at each angle, shape
                 ``[num_points]``.  Dimensionless (multiply by 100 for
-                percent).
+                percent). Clipped chief rays have NaN distortion. The on-axis
+                estimate is unavailable if either helper ray is clipped.
         """
         wvln = self.primary_wvln if wvln is None else wvln
         rfov_deg = self.rfov * 180 / torch.pi
@@ -816,6 +818,8 @@ class GeoLensEval:
         )
         actual_imgh = chief_ray.o[..., 0, axis].abs().cpu().numpy()
         computed = (actual_imgh - ideal_imgh) / ideal_imgh
+        valid = chief_ray.is_valid[..., 0].cpu().numpy() > 0
+        computed[~valid | ~np.isfinite(computed)] = np.nan
 
         # Distortion is even in theta, D(theta) ~ D0 + a theta^2: extrapolate
         # the on-axis limit from the two helper angles.
@@ -865,8 +869,8 @@ class GeoLensEval:
             num_points=num_points, wvln=wvln, plane=plane
         )
 
-        # Convert to percentage and handle NaN
-        values = np.nan_to_num(distortions * 100, nan=0.0).tolist()
+        # Missing measurements leave gaps in the plotted curve.
+        values = distortions * 100
 
         # Create figure
         fig, ax = plt.subplots(figsize=(8, 8))
@@ -882,7 +886,7 @@ class GeoLensEval:
         ax.grid(True, color="gray", linestyle="-", linewidth=0.5, alpha=1)
 
         # Dynamically adjust x-axis range
-        value = max(abs(v) for v in values)
+        value = np.abs(values[np.isfinite(values)]).max(initial=0.0)
         margin = value * 0.2  # 20% margin
         x_min, x_max = -max(0.2, value + margin), max(0.2, value + margin)
 
@@ -1380,10 +1384,8 @@ class GeoLensEval:
                 ``[0, 1]`` as fractions of the half-diagonal FoV, where 0 =
                 on-axis and 1 = full field at the sensor corner.
                 Defaults to ``[0.0, 0.7, 1.0]``.
-            depth_list (list[float]): Object distances in mm.
-                ``float('inf')`` is automatically replaced by
-                ``self.obj_depth``.  When ``None`` (default), uses
-                ``[self.obj_depth]``.
+            depth_list (list[float]): Object depths in mm. Infinity uses
+                collimated bundles. Defaults to ``[self.obj_depth]``.
             psf_ks (int): PSF kernel size in pixels (controls frequency
                 resolution of the resulting MTF). Defaults to 128.
             show (bool): If ``True``, display interactively. Defaults to ``False``.
@@ -1393,10 +1395,6 @@ class GeoLensEval:
         pixel_size = self.pixel_size
         nyquist_freq = 0.5 / pixel_size
         num_fovs = len(relative_fov_list)
-        if float("inf") in depth_list:
-            depth_list = [
-                self.obj_depth if x == float("inf") else x for x in depth_list
-            ]
         num_depths = len(depth_list)
 
         # Create figure and subplots (num_depths * num_fovs subplots)
@@ -1410,15 +1408,23 @@ class GeoLensEval:
                 # Calculate rgb PSF
                 point = [0, -self.relative_field_to_sensor_y(fov_relative), depth]
                 psf_rgb = self.psf_rgb(points=point, ks=psf_ks, recenter=True)
+                ax = axs[depth_idx, fov_idx]
 
                 # Calculate MTF curves for rgb wavelengths
                 for wvln_idx, wvln in enumerate(self.wvln_rgb):
                     # Calculate tangential + sagittal MTF curves from PSF
                     psf = psf_rgb[wvln_idx]
+                    if not torch.isfinite(psf).all() or psf.sum() <= 0:
+                        ax.plot(
+                            [],
+                            [],
+                            color=RGB_COLORS[wvln_idx],
+                            label=f"{wvln * 1000:g} nm unavailable",
+                        )
+                        continue
                     freq, mtf_tan, mtf_sag = self.psf2mtf(psf, pixel_size)
 
                     # Plot MTF curves (tangential solid, sagittal dashed)
-                    ax = axs[depth_idx, fov_idx]
                     color = RGB_COLORS[wvln_idx % len(RGB_COLORS)]
                     wvln_label = RGB_LABELS[wvln_idx % len(RGB_LABELS)]
                     wvln_nm = int(wvln * 1000)
@@ -1448,8 +1454,12 @@ class GeoLensEval:
 
                 # Set title and label for subplot
                 fov_deg = round(fov_relative * self.rfov * 180 / np.pi, 1)
-                depth_str = "inf" if depth == float("inf") else f"{depth}"
-                ax.set_title(f"FOV: {fov_deg}deg, Depth: {depth_str}mm", fontsize=8)
+                depth_str = (
+                    "infinity"
+                    if math.isinf(depth) or depth <= -INFINITY_DISTANCE
+                    else f"{depth} mm"
+                )
+                ax.set_title(f"FOV: {fov_deg}deg, Depth: {depth_str}", fontsize=8)
                 ax.set_xlabel("Spatial Frequency [cycles/mm]", fontsize=8)
                 ax.set_ylabel("MTF", fontsize=8)
                 ax.legend(fontsize=6)
@@ -1689,7 +1699,7 @@ class GeoLensEval:
         return img_render
 
     @torch.no_grad()
-    def analysis_spot(self, num_field=3, depth=float("inf")):
+    def analysis_spot(self, num_field=3, depth=float("inf"), *, fov_max=None):
         """Compute RGB spot radii and ray throughput at multiple field positions.
 
         Traces rays at ``num_field`` evenly-spaced field positions along the
@@ -1715,6 +1725,9 @@ class GeoLensEval:
                 to full-field. Defaults to 3.
             depth (float): Object distance in mm.  Use ``float('inf')`` for
                 collimated light. Defaults to ``float('inf')``.
+            fov_max (float, optional): Maximum object angle in radians. Defaults
+                to the lens's current half-diagonal FoV. Supply a fixed angle
+                to compare sensor positions at the same physical fields.
 
         Returns:
             rms_results (dict[str, dict[str, float]]): Spot analysis results
@@ -1734,7 +1747,7 @@ class GeoLensEval:
                 depth=depth,
                 num_rays=SPP_PSF,
                 wvln=wvln,
-                fov_max=self.rfov,
+                fov_max=self.rfov if fov_max is None else fov_max,
             )
             ray = self.trace2sensor(ray)
             xy_list.append(ray.o[..., :2])
