@@ -612,6 +612,16 @@ class Material(DeepObj):
 
         return n
 
+    def covers_wavelength(self, wvln):
+        """Return whether a wavelength in µm lies in the known dispersion range."""
+        value = float(wvln)
+        if not 0.1 < value < 10:
+            return False
+        if self.wvln_range is None:
+            return True
+        lower, upper = self.wvln_range
+        return lower <= value <= upper
+
     def _validate_wavelength(self, wvln):
         """Reject wavelengths outside the selected material's measured domain."""
         if wvln.numel() == 1 and not wvln.requires_grad:
@@ -637,7 +647,14 @@ class Material(DeepObj):
 
         if self.wvln_range is not None:
             wmin, wmax = (float(value) for value in self.wvln_range)
-            if values[0] < wmin or values[-1] > wmax:
+            # Compare at the wavelength's own precision. For example, the
+            # float32 representation of 0.21 lies just below the decimal bound.
+            bounds = (
+                torch.as_tensor([wmin, wmax], dtype=wvln.dtype, device="cpu").tolist()
+                if wvln.is_floating_point()
+                else (wmin, wmax)
+            )
+            if values[0] < bounds[0] or values[-1] > bounds[1]:
                 wider = WIDER_BAND.get(self.name)
                 hint = (
                     f" {wider!r} covers {list(Material(wider).wvln_range)} µm."

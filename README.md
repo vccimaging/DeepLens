@@ -33,6 +33,8 @@ Commercial optical design software (Zemax, Code V, etc.) is built for a human de
 | **Agent-scriptable**   | Plain Python, no GUI in the loop            | GUI-centric                |
 | **License**            | Free, Apache-2.0                            | Commercial                 |
 
+See the [GeoLens design guide](deeplens/geolens_pkg/README.md) for spectral designs, pupil sampling, off-axis diffraction, MTF and expanded Levenberg-Marquardt optimization.
+
 ## Applications
 
 #### 1. Lens Analysis and Image Simulation

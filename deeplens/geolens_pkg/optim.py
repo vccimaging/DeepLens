@@ -25,6 +25,11 @@ Functions:
     - loss_cra: Penalize chief ray angle at sensor exceeding chief_ray_angle_max
     - loss_ray_bend: Penalize accumulated per-surface bend angles exceeding bend_angle_max
     - loss_mat: Penalize refractive index and Abbe number outside manufacturable ranges
+    - loss_mtf: Geometric MTF on a ring-arm grid
+    - loss_mtf_from_rays: Geometric polychromatic MTF deficit
+    - loss_mtf_pupil: Diffraction MTF deficit from pupil overlap
+    - loss_wavefront_rms: Piston-free optical path error in waves
+    - optimize_lm: Expanded Levenberg-Marquardt refinement
     - loss_rms: RGB spot RMS relative to the pinhole image
     - sample_ring_arm_rays: Sample rays from object space using a ring-arm pattern
     - optimize: Optimize the lens by minimizing rms errors
@@ -51,6 +56,9 @@ from ..config import (
 )
 from ..geometric_surface import Aperture, Aspheric, Plane, Spheric, ThinLens
 from ..phase_surface import Phase
+from ..projection import ideal_image_xy
+from .objectives import GeoLensObjectives
+from .optim_lm import GeoLensLM, optimize_image
 
 # Per-bound defaults for cellphone and camera lenses, respectively.
 _CONSTRAINT_PRESETS = {
@@ -131,7 +139,7 @@ def get_cosine_schedule_with_warmup(optimizer, num_warmup_steps, num_training_st
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-class GeoLensOptim:
+class GeoLensOptim(GeoLensObjectives, GeoLensLM):
     """Mixin providing differentiable optimisation for ``GeoLens``.
 
     Implements gradient-based lens design using PyTorch autograd:
@@ -617,6 +625,9 @@ class GeoLensOptim:
             # All rays of a collimated field have the same direction. Their
             # origins are random pupil samples, unrelated to object height.
             direction = rays.d[..., 0, :]
+            if self.projection == "ftheta":
+                tx, ty = (direction[..., :2] / direction[..., 2:]).unbind(-1)
+                return ideal_image_xy(tx, ty, self.foclen, self.projection)
             return self.foclen * direction[..., :2] / direction[..., 2:]
         return -self.psf_center(points_obj=rays.o[..., 0, :], method="pinhole")
 
@@ -703,6 +714,9 @@ class GeoLensOptim:
         wvln=None,
         scale_pupil=1.0,
         sample_more_off_axis=True,
+        *,
+        pupil_sampling=None,
+        generator=None,
     ):
         """Sample rays from object space using a ring-arm pattern.
 
@@ -720,6 +734,8 @@ class GeoLensOptim:
                 Defaults to 2.
             spp (int, optional): Number of rays sampled per field point.
                 Defaults to 2048.
+            pupil_sampling (str, optional): Per-call pupil sampling override.
+            generator (torch.Generator, optional): Local sampling generator.
             depth (float, optional): Depth of the object plane in mm. Positive
                 infinity or a depth of -1e9 mm or farther denotes collimated
                 light. Defaults to `self.obj_depth`.
@@ -749,14 +765,25 @@ class GeoLensOptim:
         ty = slope * arm_angles.sin()
         if depth == float("inf") or depth <= -INFINITY_DISTANCE:
             return self._sample_collimated(
-                tx.atan(), ty.atan(), spp, wvln, scale_pupil=scale_pupil
+                tx.atan(),
+                ty.atan(),
+                spp,
+                wvln,
+                scale_pupil=scale_pupil,
+                pupil_sampling=pupil_sampling,
+                generator=generator,
             )
 
         points = torch.stack(
             (depth * tx, depth * ty, torch.full_like(tx, depth)), dim=-1
         )
         return self.sample_from_points(
-            points=points, num_rays=spp, wvln=wvln, scale_pupil=scale_pupil
+            points=points,
+            num_rays=spp,
+            wvln=wvln,
+            scale_pupil=scale_pupil,
+            pupil_sampling=pupil_sampling,
+            generator=generator,
         )
 
     def optimize(
@@ -768,8 +795,21 @@ class GeoLensOptim:
         shape_control=True,
         sample_more_off_axis=False,
         result_dir=None,
+        *,
+        image_quality_loss="rms",
+        mtf_freqs=None,
+        mtf_rms_weight=0.25,
+        num_ring=None,
+        num_arm=None,
+        spp=None,
+        num_pupil=64,
+        wvln_list=None,
+        w_reg=0.1,
+        optim_surf_range=None,
+        pupil_sampling=None,
+        progress_callback=None,
     ):
-        """Optimise the lens by minimising RGB RMS spot errors.
+        """Optimize the lens with Adam and an image-quality objective.
 
         Runs a curriculum-learning training loop with Adam optimiser and cosine
         annealing. Periodically evaluates the lens, saves intermediate results,
@@ -791,6 +831,25 @@ class GeoLensOptim:
             result_dir (str, optional): Directory to save results. If None,
                 auto-generates a timestamped directory. Defaults to None.
 
+            image_quality_loss (str): "rms", "mtf", "mtf_pupil", or "wavefront".
+            mtf_freqs (sequence, optional): Positive frequencies in cycles/mm.
+            mtf_rms_weight (float): Weight of RMS in mm accompanying geometric MTF.
+            num_ring (int, optional): Number of field rings.
+            num_arm (int, optional): Azimuths per ring.
+            spp (int, optional): Pupil rays per field and wavelength.
+            num_pupil (int): Grid width for diffraction MTF.
+            wvln_list (sequence, optional): Override design wavelengths [µm].
+            w_reg (float): Physical regularization weight.
+            optim_surf_range (sequence, optional): Surfaces allowed to change.
+            pupil_sampling (str, optional): Pupil sampler for geometric losses.
+            progress_callback (callable, optional): Receives (update, metrics).
+
+        Returns:
+            dict or None: The default RGB RMS path keeps its original schedule
+            and returns None. Explicit objectives, custom bands or sampling
+            options use a fixed pupil between checkpoints and return pre-step
+            metrics indexed by update. They write JSON only when result_dir is set.
+
         Raises:
             ValueError: If a learning rate is negative or nonfinite.
             FloatingPointError: If a loss, gradient or trainable parameter
@@ -806,6 +865,45 @@ class GeoLensOptim:
         """
         if not all(math.isfinite(lr) and lr >= 0 for lr in lrs):
             raise ValueError("Learning rates must be finite and nonnegative.")
+        if (
+            image_quality_loss != "rms"
+            or any(
+                v is not None
+                for v in (
+                    mtf_freqs,
+                    num_ring,
+                    num_arm,
+                    spp,
+                    wvln_list,
+                    optim_surf_range,
+                    pupil_sampling,
+                )
+            )
+            or w_reg != 0.1
+            or self.design_wavelengths != tuple(self.wvln_rgb)
+        ):
+            return optimize_image(
+                self,
+                lrs=lrs,
+                iterations=iterations,
+                test_per_iter=test_per_iter,
+                optim_mat=optim_mat,
+                shape_control=shape_control,
+                sample_more_off_axis=sample_more_off_axis,
+                result_dir=result_dir,
+                image_quality_loss=image_quality_loss,
+                mtf_freqs=mtf_freqs,
+                mtf_rms_weight=mtf_rms_weight,
+                num_ring=8 if num_ring is None else num_ring,
+                num_arm=1 if num_arm is None else num_arm,
+                spp=1024 if spp is None else spp,
+                num_pupil=num_pupil,
+                wvln_list=wvln_list,
+                w_reg=w_reg,
+                optim_surf_range=optim_surf_range,
+                pupil_sampling=pupil_sampling,
+                progress_callback=progress_callback,
+            )
         # Experiment settings
         depth = self.obj_depth
         num_ring = 32
@@ -960,6 +1058,16 @@ class GeoLensOptim:
             _require_finite(parameters, "parameter", i + 1)
             scheduler.step()
 
+            if progress_callback is not None:
+                progress_callback(
+                    i,
+                    dict(
+                        loss_total=L_total.item(),
+                        loss_rms=loss_rms.item(),
+                        loss_dist=loss_distortion.item(),
+                        **loss_dict,
+                    ),
+                )
             pbar.set_postfix(
                 loss_rms=loss_rms.item(),
                 loss_dist=loss_distortion.item(),
@@ -1009,6 +1117,7 @@ class GeoLensOptim:
             lrs (list, optional): Learning rates for the [d_next, c, k, a] parameter
                 groups. Defaults to [1e-4, 1e-4, 1e-2, 1e-4].
             optim_mat (bool, optional): Whether to optimize material parameters.
+                Measured tables and out-of-visible-band designs stay fixed.
                 Defaults to False.
             optim_surf_range (list or None, optional): Surface indices to
                 optimize. When None, all surfaces are used. Defaults to None.
@@ -1028,12 +1137,17 @@ class GeoLensOptim:
         params = []
         for surf_idx in optim_surf_range:
             surf = self.surfaces[surf_idx]
+            train_glass = (
+                optim_mat
+                and surf.mat2.dispersion != "interp"
+                and all(0.38 <= w <= 0.78 for w in self.design_wavelengths)
+            )
 
             if isinstance(surf, Aperture):
                 params += surf.get_optimizer_params(lrs=[lrs[0]])
 
             elif isinstance(surf, Aspheric):
-                params += surf.get_optimizer_params(lrs=lrs[:4], optim_mat=optim_mat)
+                params += surf.get_optimizer_params(lrs=lrs[:4], optim_mat=train_glass)
 
             elif isinstance(surf, Phase):
                 # Phase surfaces take [d_lr, coeff_lr]. Use a dedicated 5th lr
@@ -1049,19 +1163,19 @@ class GeoLensOptim:
             #     params += surf.get_optimizer_params(lrs=lr, optim_mat=optim_mat)
 
             elif isinstance(surf, Plane):
-                params += surf.get_optimizer_params(lrs=[lrs[0]], optim_mat=optim_mat)
+                params += surf.get_optimizer_params(lrs=[lrs[0]], optim_mat=train_glass)
 
             # elif isinstance(surf, PolyEven):
             #     params += surf.get_optimizer_params(lrs=lr, optim_mat=optim_mat)
 
             elif isinstance(surf, Spheric):
                 params += surf.get_optimizer_params(
-                    lrs=[lrs[0], lrs[1]], optim_mat=optim_mat
+                    lrs=[lrs[0], lrs[1]], optim_mat=train_glass
                 )
 
             elif isinstance(surf, ThinLens):
                 params += surf.get_optimizer_params(
-                    lrs=[lrs[0], lrs[1]], optim_mat=optim_mat
+                    lrs=[lrs[0], lrs[1]], optim_mat=train_glass
                 )
 
             else:

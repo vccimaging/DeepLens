@@ -386,6 +386,16 @@ class GeoLensRender:
 
         # Scale object image physical size to get 1:1 pixel-pixel alignment with sensor image
         ray = ray.prop_to(depth)
+        if self.projection == "ftheta":
+            from ..projection import ideal_image_xy
+
+            xy = ideal_image_xy(
+                -ray.o[..., 0] / depth,
+                -ray.o[..., 1] / depth,
+                self.foclen,
+                self.projection,
+            )
+            ray.o = torch.cat((xy * scale, ray.o[..., 2:]), dim=-1)
         p = ray.o[..., :2]
         pixel_size = scale * self.pixel_size
         ray.is_valid = (

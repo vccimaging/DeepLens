@@ -42,6 +42,7 @@ dependencies = [
     "torchvision>=0.25",
     "matplotlib>=3.7.0",
     "scikit-image>=0.20.0",
+    "scipy>=1.11",
     "lpips>=0.1.4",
     "einops>=0.7.0",
 

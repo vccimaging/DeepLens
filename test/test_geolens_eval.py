@@ -619,14 +619,17 @@ def test_lateral_color_is_the_chief_ray_shift_from_the_primary(tmp_path):
     primary = lens.wvln_rgb.index(lens.primary_wvln)
     assert np.all(lateral[primary] == 0) and np.abs(lateral[:, 0]).max() < 1e-4
 
-    # Independent dense sampling gives the same shift; blue images nearer the
-    # axis than green at the corner (about -4.6 um on this lens).
+    # This lens has a front stop. Use the exact center of a dense grid as
+    # the reference so random offsets cannot masquerade as lateral color.
+    lens.pupil_sampling = "uniform"
     fov = torch.tensor(angles, dtype=torch.float64)
     dense = [
         lens.calc_chief_ray(fov=fov, wvln=wvln, num_rays=65536).o[..., 0, 1].abs()
         for wvln in (lens.primary_wvln, 0.486)
     ]
-    np.testing.assert_allclose(lateral[2], (dense[1] - dense[0]).numpy(), atol=2e-4)
+    np.testing.assert_allclose(
+        lateral[2], (dense[1] - dense[0]).cpu().numpy(), atol=2e-4
+    )
     assert lateral[2, -1] < -0.004
 
     # Without dispersion every wavelength traces the same shared pupil samples.

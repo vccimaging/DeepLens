@@ -11,6 +11,7 @@ torchvision==0.25.0; sys_platform == "darwin"
 
 # Computer Vision & Image Processing
 scikit-image>=0.20.0
+scipy>=1.11
 
 # Visualization
 matplotlib>=3.7.0
