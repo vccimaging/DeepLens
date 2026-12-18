@@ -32,6 +32,36 @@ class TestJSONIO:
         with pytest.raises(ValueError, match="mat2_data"):
             lens.read_lens_json(path)
 
+    @pytest.mark.parametrize(
+        "material, equivalent, conflict",
+        [
+            ("vacuum", "air", {"name": "vacuum", "nd": 1.53}),
+            ("air", "VACUUM", {"name": "n-bk7"}),
+            ("occluder", "Air", {"nd": 1.53}),
+            ("1.5/30", "1.500/30.0", {"name": "1.5/31"}),
+            ("n-bk7", "N-BK7", {"name": "unlisted-glass"}),
+        ],
+    )
+    def test_material_metadata_uses_resolved_glass(
+        self, tmp_path, material, equivalent, conflict
+    ):
+        """Equivalent names load, while a conflicting reload keeps the lens."""
+        from deeplens import GeoLens, Material
+
+        path = tmp_path / "material.json"
+        surface = dict(type="Spheric", c=0.02, r=4, d_next=5, mat2=material)
+        surface["mat2_data"] = {"name": equivalent}
+        path.write_text(json.dumps(dict(r_sensor=5, surfaces=[surface])))
+        lens = GeoLens(device="cpu")
+        lens.read_lens_json(path)
+        loaded = lens.surfaces[0].mat2
+        assert loaded.name == Material(material).name
+        surface["mat2_data"] = conflict
+        path.write_text(json.dumps(dict(r_sensor=5, surfaces=[surface])))
+        with pytest.raises(ValueError, match="mat2_data"):
+            lens.read_lens_json(path)
+        assert lens.surfaces[0].mat2 is loaded
+
     def test_read_write_json_roundtrip(self, sample_singlet_lens, test_output_dir):
         """Write JSON then read back — surface count and foclen should be preserved."""
         lens = sample_singlet_lens

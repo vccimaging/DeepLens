@@ -36,6 +36,32 @@ def _square_radius(x_half, y_half):
     return math.hypot(x_half, y_half)
 
 
+def _material_metadata_agrees(material, metadata):
+    """Check a redundant JSON material record against the loaded medium."""
+    if not isinstance(metadata, dict):
+        return True
+    nd = metadata.get("nd")
+    if material.name == "air" and type(nd) in (int, float):
+        if not math.isclose(nd, 1.0, abs_tol=1e-6):
+            return False
+
+    name = metadata.get("name")
+    if not isinstance(name, str) or name.strip().lower() == material.name:
+        return True
+    # Only differing spellings need alias or inline n/V resolution.
+    try:
+        other = Material(name.strip())
+    except (NotImplementedError, ValueError):
+        return False
+    if material.name == other.name:
+        return True
+    return (
+        material.name.count("/") == other.name.count("/") == 1
+        and material.dispersion == other.dispersion == "cauchy"
+        and (material.n, material.V) == (other.n, other.V)
+    )
+
+
 def _seq_commands(lines):
     """Yield line numbers and Code V commands, keeping quoted text intact."""
     continued = ""
@@ -1236,18 +1262,6 @@ SURF 0
             data = json.load(f)
             for idx, surf_dict in enumerate(data["surfaces"]):
                 surf_dict = dict(surf_dict)
-                # Some writers repeat the material in mat2_data. We construct
-                # the surface from mat2 alone, so a disagreement loses glass.
-                metadata = surf_dict.get("mat2_data")
-                if isinstance(metadata, dict):
-                    material = str(surf_dict.get("mat2") or "air").strip().lower()
-                    name, nd = metadata.get("name"), metadata.get("nd")
-                    if (isinstance(name, str) and name.strip().lower() != material) or (
-                        material == "air"
-                        and type(nd) in (int, float)
-                        and not math.isclose(nd, 1.0, abs_tol=1e-6)
-                    ):
-                        raise ValueError(f"Surface {idx}: mat2 and mat2_data disagree.")
                 # Absolute `d`/`(d)` values are informational compatibility
                 # metadata only. Runtime geometry comes solely from d_next.
                 surf_dict["surf_idx"] = idx
@@ -1296,6 +1310,8 @@ SURF 0
                         f"Surface type {surf_dict['type']} is not implemented in GeoLens.read_lens_json()."
                     )
 
+                if not _material_metadata_agrees(s.mat2, surf_dict.get("mat2_data")):
+                    raise ValueError(f"Surface {idx}: mat2 and mat2_data disagree.")
                 s.is_aperture = bool(surf_dict.get("is_aperture", False))
                 self.surfaces.append(s)
 
