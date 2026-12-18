@@ -270,6 +270,6 @@ class Plane(Surface):
     TYPE STANDARD
     CURV 0.0
     DISZ {d_next.item()}
-{glas_str}    DIAM {self.r} 1 0 0 1 ""
+{glas_str}{self._zmx_aperture(surf_idx)}
 """
         return zmx_str

@@ -144,23 +144,40 @@ class GeoLens(
             filename (str): Path to the lens file.
 
         Note:
-            Sensor size and resolution will usually be overwritten by values from the file.
+            CODE V and Zemax files set the sensor radius. The current pixel
+            resolution determines the aspect ratio. A failed import leaves
+            the previous prescription and its optical properties intact.
         """
-        # Load lens file
-        if filename[-5:] == ".json":
-            self.read_lens_json(filename)
-        elif filename[-4:] == ".zmx":
-            self.read_lens_zmx(filename)
-        elif filename[-4:] == ".seq":
-            self.read_lens_seq(filename)
+        if filename.endswith(".json"):
+            parser = type(self)._parse_lens_json
+        elif filename.endswith(".zmx"):
+            parser = type(self)._parse_lens_zmx
+        elif filename.endswith(".seq"):
+            parser = type(self)._parse_lens_seq
         else:
             raise ValueError(f"File format {filename[-4:]} not supported.")
+        self._load_prescription(filename, parser, initialize=True)
 
-        # After loading lens, compute foclen, fov and fnum
-        self.create_dummy_sensor()
-        self.to(self.device)
-        self.astype(self.dtype)
-        self.post_computation()
+    def _load_prescription(self, filename, parser, *, initialize=False):
+        """Parse on a fresh lens and publish only a complete prescription."""
+        candidate = type(self)(
+            device=self.device,
+            dtype=self.dtype,
+            primary_wvln=self.primary_wvln,
+            wvln_rgb=self.wvln_rgb,
+            obj_depth=self.obj_depth,
+        )
+        parser(candidate, filename)
+        candidate.create_dummy_sensor()
+        # JSON already supplies the complete sensor geometry. Sequential files
+        # only supply its radius, so derive the size and pitch before tracing.
+        if not hasattr(candidate, "pixel_size"):
+            candidate.set_sensor_res(getattr(self, "sensor_res", candidate.sensor_res))
+        candidate.to(self.device)
+        candidate.astype(self.dtype)
+        if initialize:
+            candidate.post_computation()
+        self.__dict__ = vars(candidate)
 
     def post_computation(self):
         """Compute derived optical properties after loading or modifying lens.

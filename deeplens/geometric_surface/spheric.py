@@ -402,7 +402,7 @@ class Spheric(Surface):
     TYPE STANDARD 
     CURV {self.c.item()} 
     DISZ {d_next.item()} 
-    DIAM {self.r} 1 0 0 1 ""
+{self._zmx_aperture(surf_idx)}
 """
         else:
             zmx_str = f"""SURF {surf_idx} 
@@ -410,6 +410,6 @@ class Spheric(Surface):
     CURV {self.c.item()} 
     DISZ {d_next.item()} 
     GLAS {self.mat2.zmx_glass()}
-    DIAM {self.r} 1 0 0 1 ""
+{self._zmx_aperture(surf_idx)}
 """
         return zmx_str

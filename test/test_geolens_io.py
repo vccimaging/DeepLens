@@ -607,6 +607,84 @@ class TestSEQIO:
         "S -50.0 45.0\n  CIR 5.5\nSI 0.0 0.0\n  CIR 5.0\nGO\n"
     )
 
+    @pytest.mark.parametrize("quote", ["'", '"'])
+    def test_quoted_delimiters_are_title_text(self, quote, tmp_path):
+        """Only separators outside the title start commands or comments."""
+        from deeplens import GeoLens
+
+        path = tmp_path / "title.seq"
+        title = f"TITLE {quote}Demo; glass A ! phase & B{quote}; EPD 8 ! EPD 2"
+        path.write_text(self._CASE_REFERENCE.replace("EPD 10.0", title))
+        lens = GeoLens(str(path))
+        assert lens.enpd == 8.0
+        assert lens.surfaces[1].mat2.name == "n-bk7"
+
+    @pytest.mark.parametrize("glass", ["N-BK7", "N-SF11\n  GLA n-bk7"])
+    def test_referenced_private_glass_cannot_fall_back_to_catalog(
+        self, glass, tmp_path
+    ):
+        """A PRV definition shadows even a known glass name."""
+        from deeplens import GeoLens
+
+        catalog = "PRV\nPWL 656.3 587.6 486.1\n'N-BK7' 1.70 1.71 1.72\nEND\n"
+        path = tmp_path / "private.seq"
+        path.write_text(catalog + self._CASE_REFERENCE.replace("N-BK7", glass))
+        with pytest.raises(
+            NotImplementedError, match=r"(?i)private.*n-bk7|n-bk7.*private"
+        ):
+            GeoLens(str(path))
+
+    def test_reloading_field_updates_sensor_geometry(self, tmp_path):
+        """Keep the existing resolution and scale physical size to the new radius."""
+        from deeplens import GeoLens
+
+        path = tmp_path / "reload.seq"
+        body = self._CASE_REFERENCE.replace("  CIR 5.0\n", "")
+        path.write_text(body)
+        lens = GeoLens(str(path))
+        lens.set_sensor_res((1600, 1200))
+        path.write_text(body.replace("YAN 0 10", "YAN 0 25"))
+        lens.read_lens(str(path))
+        radius = lens.foclen * math.tan(math.radians(25))
+        assert lens.r_sensor == pytest.approx(radius)
+        assert lens.sensor_res == (1600, 1200)
+        assert lens.sensor_size == pytest.approx((1.6 * radius, 1.2 * radius))
+        assert lens.pixel_size == pytest.approx(radius / 1000)
+
+    @pytest.mark.parametrize("reader", ["read_lens", "read_lens_seq"])
+    def test_failed_import_keeps_existing_lens(
+        self, reader, tmp_path, sample_singlet_lens
+    ):
+        """A bad second glass must leave the entire previous prescription usable."""
+        lens = sample_singlet_lens
+        surfaces = tuple(lens.surfaces)
+        before = (lens.enpd, lens.float_enpd, lens.foclen, lens.obj_depth)
+        path = tmp_path / "bad.seq"
+        path.write_text(
+            self._CASE_REFERENCE.replace("1e10", "300").replace("N-BK7", "NOT-A-GLASS")
+        )
+        with pytest.raises(NotImplementedError, match="not-a-glass"):
+            getattr(lens, reader)(str(path))
+        assert tuple(lens.surfaces) == surfaces
+        assert (lens.enpd, lens.float_enpd, lens.foclen, lens.obj_depth) == before
+
+    def test_afocal_reload_keeps_existing_lens(self, tmp_path, sample_singlet_lens):
+        """Errors during optical initialization must leave the old lens intact."""
+        lens = sample_singlet_lens
+        before = (tuple(lens.surfaces), lens.r_sensor, lens.foclen, lens.pixel_size)
+        path = tmp_path / "afocal.seq"
+        path.write_text(
+            "RDM\nEPD 10\nSO 0 1e10\nS 0 1 N-BK7\nS 0 10\nSI 0 0\nCIR 8\nGO\n"
+        )
+        with pytest.raises(ValueError, match="afocal"):
+            lens.read_lens(str(path))
+        assert (
+            tuple(lens.surfaces),
+            lens.r_sensor,
+            lens.foclen,
+            lens.pixel_size,
+        ) == before
+
     @pytest.mark.parametrize(
         "variant",
         [
@@ -745,8 +823,7 @@ class TestSEQIO:
         assert int(lens.aper_idx) == 0
         asph = lens.surfaces[1]
         assert float(asph.r) == pytest.approx(6.0)
-        # Without ASP the surface is a conic with no ai4 attribute.
-        assert float(getattr(asph, "ai4", 0.0)) == pytest.approx(1e-5, rel=1e-6)
+        assert float(asph.ai4) == pytest.approx(1e-5, rel=1e-6)
 
     @pytest.mark.parametrize(
         "variant",
@@ -1197,6 +1274,7 @@ class TestCrossFormat:
         missing ``c``, so no bundled pancake lens could be saved as either.
         """
         from deeplens import GeoLens
+        from deeplens.light import Ray
 
         lens = GeoLens(filename=os.path.join(lenses_dir, "pancake/pancake.json"))
         assert "Plane" in [type(s).__name__ for s in lens.surfaces]
@@ -1206,6 +1284,83 @@ class TestCrossFormat:
         lens2 = GeoLens(filename=str(path))
         assert len(lens2.surfaces) == len(lens.surfaces)
         assert float(lens2.foclen) == pytest.approx(float(lens.foclen), rel=1e-4)
+        # A square with half-diagonal 14 mm clips x=11, even inside the circle.
+        for plane in (lens.surfaces[2], lens2.surfaces[2]):
+            ray = Ray(
+                torch.tensor(
+                    [[9.0, 9.0, -1.0], [11.0, 0.0, -1.0]], device=plane.device
+                ),
+                torch.tensor([[0.0, 0.0, 1.0]] * 2, device=plane.device),
+                wvln=0.55,
+                device=plane.device,
+            )
+            assert plane.intersect(ray).is_valid.tolist() == [1, 0]
+            assert plane.is_square
+            assert plane.r == pytest.approx(14)
+        records = {
+            line.split()[0]: line.split()[1:]
+            for line in path.read_text().splitlines()
+            if line.strip()
+        }
+        half_width = 14 / math.sqrt(2)
+        if suffix == ".zmx":
+            assert list(map(float, records["SQAP"][:2])) == pytest.approx(
+                [half_width] * 2
+            )
+        else:
+            assert float(records["REX"][0]) == pytest.approx(half_width)
+            assert float(records["REY"][0]) == pytest.approx(half_width)
+
+    @pytest.mark.parametrize("fmt", ["seq", "zmx"])
+    @pytest.mark.parametrize("pose", [{"pos_xy": [1, 0]}, {"vec_local": [0.1, 0, 1]}])
+    def test_off_axis_plane_export_refused(
+        self, fmt, pose, tmp_path, sample_singlet_lens
+    ):
+        """Writers must not silently recenter the plane or overwrite an existing file."""
+        from deeplens.geometric_surface import Plane
+
+        lens = sample_singlet_lens
+        lens.surfaces[0] = Plane(r=5, d_next=3, mat2="bk7", **pose)
+        path = tmp_path / f"plane.{fmt}"
+        path.write_text("original")
+        with pytest.raises(
+            NotImplementedError, match=r"(?i)tilt|decenter|offset|off-axis"
+        ):
+            getattr(lens, f"write_lens_{fmt}")(str(path))
+        assert path.read_text() == "original"
+
+    @pytest.mark.parametrize("fmt", ["seq", "zmx"])
+    def test_square_air_plane_is_not_a_dummy_gap(
+        self, fmt, tmp_path, sample_singlet_lens
+    ):
+        """A plane can clip the beam even when both media are air."""
+        from deeplens import GeoLens
+        from deeplens.geometric_surface import Plane
+
+        lens = sample_singlet_lens
+        lens.surfaces.append(Plane(5, 1, "air", is_square=True))
+        path = tmp_path / f"square.{fmt}"
+        getattr(lens, f"write_lens_{fmt}")(str(path))
+        copy = GeoLens(str(path))
+        assert len(copy.surfaces) == len(lens.surfaces)
+        assert copy.surfaces[-1].is_square
+        assert copy.surfaces[-1].r == pytest.approx(5)
+
+    @pytest.mark.parametrize("fmt", ["seq", "zmx"])
+    def test_unequal_aperture_widths_are_refused(
+        self, fmt, tmp_path, sample_singlet_lens
+    ):
+        """DeepLens has no rectangular aperture with unequal side lengths."""
+        path = tmp_path / f"rectangle.{fmt}"
+        getattr(sample_singlet_lens, f"write_lens_{fmt}")(str(path))
+        body = path.read_text()
+        if fmt == "zmx":
+            body = body.replace("    DIAM ", "    SQAP 2 3 0\n    DIAM ", 1)
+        else:
+            body = body.replace("  CIR 5.0", "  REX 2\n  REY 3", 1)
+        path.write_text(body)
+        with pytest.raises(NotImplementedError, match="square"):
+            sample_singlet_lens.read_lens(str(path))
 
     @pytest.mark.parametrize(
         "suffix, order, edge_sag, writable",
