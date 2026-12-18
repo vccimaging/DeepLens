@@ -130,3 +130,14 @@ def test_spherical_seed_recovers_strongly_curved_aspheric_intersection():
 
     assert valid.item()
     assert residual.item() < surface.newton_convergence
+
+
+def test_single_crossing_keeps_plane_seed_with_opposing_asphere_terms():
+    """The signed surface slope is below the ray slope over the whole pupil."""
+    # Sag = -0.1 r^4 (1 - r^2)^3. On [0, 1], its two derivative terms
+    # have opposite signs and magnitudes bounded by 0.4 and 0.6.
+    surface = Aspheric(
+        c=0.0, k=-1.0, ai=[-0.1, 0.3, -0.3, 0.1], r=1.0, d_next=2.0, mat2="air"
+    )
+    ray = _make_ray([[0.0, 0.0, -0.8]], [[1.0, 0.0, 1.0]])
+    torch.testing.assert_close(surface.newton_initial_t(ray), _plane_guess(ray))

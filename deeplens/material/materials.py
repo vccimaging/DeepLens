@@ -199,6 +199,8 @@ class Material(DeepObj):
 
         Raises:
             NotImplementedError: If *name* is not found in any catalog.
+            ValueError: If an inline glass has nonfinite values, a nonpositive
+                refractive index or a zero Abbe number.
 
         Example:
             ```python
@@ -240,9 +242,12 @@ class Material(DeepObj):
         glass. nd/Vd are always included so readers can fall back to them.
         """
         # .item() on optimizable (requires_grad) tensors; float() would warn.
-        n = round(self.n.item() if torch.is_tensor(self.n) else self.n, 6)
-        V = round(self.V.item() if torch.is_tensor(self.V) else self.V, 6)
+        n = self.n.item() if torch.is_tensor(self.n) else self.n
+        V = self.V.item() if torch.is_tensor(self.V) else self.V
         if self.zmx_catalog() is None:
+            # Match the non-dispersive sentinel even after float32 storage.
+            if math.isclose(V, 1e38, rel_tol=1e-6):
+                V = 0.0
             return f"___BLANK 1 0 {n} {V}"
         return f"{self.name.upper()} 0 0 {n} {V}"
 
@@ -280,6 +285,15 @@ class Material(DeepObj):
             self.dispersion = "cauchy"
             self.n = float(self.name.split("/")[0])
             self.V = float(self.name.split("/")[1])
+            if (
+                not math.isfinite(self.n)
+                or self.n <= 0
+                or not math.isfinite(self.V)
+                or self.V == 0
+            ):
+                raise ValueError(
+                    "Inline glass requires finite n > 0 and finite V != 0."
+                )
             self.A, self.B = self.nV_to_AB(self.n, self.V)
 
         # Material found in custom JSON file

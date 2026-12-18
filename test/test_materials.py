@@ -15,6 +15,20 @@ WVLN_D, WVLN_F, WVLN_C = 0.5875618, 0.4861327, 0.6562725
 class TestMaterialInit:
     """Test Material initialization."""
 
+    @pytest.mark.parametrize("name", ["1.5/0", "nan/55", "1.5/inf", "0/55", "-1/55"])
+    def test_invalid_inline_glass(self, name):
+        with pytest.raises(ValueError):
+            Material(name)
+
+    def test_negative_abbe_inline_glass(self):
+        glass = Material("1.5/-30")
+        assert float(glass.ior(WVLN_F)) < float(glass.ior(WVLN_C))
+
+    def test_constant_index_zmx_export(self):
+        fields = Material("1.55/1e38").zmx_glass().split()
+        assert fields[:3] == ["___BLANK", "1", "0"]
+        assert [float(value) for value in fields[3:]] == [1.55, 0.0]
+
     def test_material_vacuum(self, device_auto):
         """Vacuum should have n=1."""
         mat = Material(name="vacuum", device=device_auto)

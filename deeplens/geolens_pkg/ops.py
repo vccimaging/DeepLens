@@ -54,12 +54,21 @@ class GeoLensOps:
                 to None.
         """
         surface_range = self.find_diff_surf()
-        num_surfs = len(self.surfaces)
+        saved = [(self.surfaces[i], self.surfaces[i].r) for i in surface_range]
+        extents = [(s, s.w, s.h) for s, _ in saved if hasattr(s, "w")]
+        try:
+            self._prune_surf(surface_range, mounting_margin)
+        except BaseException:
+            # A failed trace or partial update must not leave the sizing apertures.
+            for surface, radius in saved:
+                surface.r = radius
+            for surface, width, height in extents:
+                surface.w, surface.h = width, height
+            raise
 
-        # ------------------------------------------------------------------
-        # 1. Temporarily remove radius limits so the trace is unclipped
-        # ------------------------------------------------------------------
-        saved_radii = [self.surfaces[i].r for i in range(num_surfs)]
+    def _prune_surf(self, surface_range, mounting_margin):
+        """Open the selected surfaces and fit their radii to the traced bundle."""
+        num_surfs = len(self.surfaces)
         for i in surface_range:
             self.surfaces[i].r = self.surfaces[i].max_height()
 

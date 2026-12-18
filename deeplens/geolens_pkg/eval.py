@@ -70,7 +70,7 @@ Functions:
 
     Vignetting:
         vignetting: Fractional ray-throughput map across the field.
-        draw_vignetting: Grayscale image of relative illumination.
+        draw_vignetting: Grayscale image of the transmitted ray fraction.
 
     Chief Ray:
         calc_chief_ray: Extract the real sampled ray closest to the physical
@@ -793,13 +793,13 @@ class GeoLensEval:
         # Sample field angles uniformly from 0 to rfov_deg.
         # For the on-axis point (FOV=0), distortion is 0/0. Its limit may be
         # non-zero when the sensor is not at the paraxial focus.
-        rfov_samples = torch.linspace(0, rfov_deg, num_points)
+        rfov_samples = torch.linspace(0, rfov_deg, num_points, dtype=self.dtype)
         on_axis = rfov_samples == 0
         if float(rfov_deg) <= 0:
             return rfov_samples.numpy(), np.zeros(num_points)
         # Two helper angles near the axis (5% and 10% of the field) for the
         # on-axis limit, traced together with the requested off-axis samples.
-        helpers = torch.tensor([0.05, 0.1]) * float(rfov_deg)
+        helpers = rfov_samples.new_tensor([0.05, 0.1]) * float(rfov_deg)
         rfov_compute = torch.cat((rfov_samples[~on_axis], helpers))
 
         # Ideal image height: h_ideal = f * tan(theta)
@@ -1003,8 +1003,12 @@ class GeoLensEval:
         # Convert grid_sample output coordinates to physical sensor positions.
         # Distortion maps use negated sensor positions as image coordinates.
         x, y = torch.meshgrid(
-            torch.linspace(sensor_w / 2, -sensor_w / 2, grid_w, device=device),
-            torch.linspace(sensor_h / 2, -sensor_h / 2, grid_h, device=device),
+            torch.linspace(
+                sensor_w / 2, -sensor_w / 2, grid_w, device=device, dtype=self.dtype
+            ),
+            torch.linspace(
+                sensor_h / 2, -sensor_h / 2, grid_h, device=device, dtype=self.dtype
+            ),
             indexing="xy",
         )
         z = torch.full_like(x, self.d_sensor.item())
@@ -1200,7 +1204,9 @@ class GeoLensEval:
             axis = 1
         else:
             raise ValueError(f"Invalid plane: {plane}")
-        rfov_samples = torch.linspace(0, float(self.rfov) * 180 / math.pi, num_points)
+        rfov_samples = torch.linspace(
+            0, float(self.rfov) * 180 / math.pi, num_points, dtype=self.dtype
+        )
 
         devices = (
             list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
@@ -1480,24 +1486,12 @@ class GeoLensEval:
     # ================================================================
     @torch.no_grad()
     def vignetting(self, depth=None, num_grid=32, num_rays=512):
-        """Compute the relative-illumination (vignetting) map across the field.
+        """Compute the fraction of rays transmitted at each field position.
 
-        Vignetting measures how much light is lost at each field position due to
-        rays being clipped by lens apertures or barrel edges.  It is computed as
-        the fraction of traced rays that remain valid (not vignetted) at each
-        grid cell, normalized by the total number of launched rays.
-
-        A value of 1.0 means all rays reach the sensor (no vignetting); 0.0
-        means complete light blockage.  Real lenses typically show 1.0 on-axis
-        and fall off toward the field edges due to mechanical vignetting and the
-        cos⁴ illumination law.
-
-        Algorithm:
-            1. ``self.sample_grid_rays()`` with ``uniform_fov=False`` (uniform
-               image-space sampling) to ensure correct sensor-plane mapping.
-            2. ``self.trace2sensor()`` propagates rays and marks clipped ones as
-               invalid.
-            3. Per-cell throughput = ``count(valid) / num_rays``.
+        Each cell counts the valid rays at the sensor plane and divides by
+        the number launched. A value of 1 means every ray passed through the
+        lens. This fraction excludes the angular weighting needed to measure
+        relative illumination.
 
         Args:
             depth (float): Object distance in mm. When ``None`` (default),
@@ -1554,7 +1548,7 @@ class GeoLensEval:
         ).squeeze()
 
         fig, ax = plt.subplots()
-        ax.set_title("Relative Illumination (Vignetting)")
+        ax.set_title("Vignetting (fraction of rays transmitted)")
         im = ax.imshow(vignetting.cpu().numpy(), cmap="gray", vmin=0.0, vmax=1.0)
         fig.colorbar(im, ax=ax, ticks=[0.0, 0.25, 0.5, 0.75, 1.0])
 

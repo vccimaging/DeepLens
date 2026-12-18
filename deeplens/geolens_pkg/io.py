@@ -96,10 +96,38 @@ def _square_radius(x_half, y_half):
     return math.hypot(x_half, y_half)
 
 
+def _material_metadata_agrees(material, metadata):
+    """Check a redundant JSON material record against the loaded medium."""
+    if not isinstance(metadata, dict):
+        return True
+    nd = metadata.get("nd")
+    if material.name == "air" and type(nd) in (int, float):
+        if not math.isclose(nd, 1.0, abs_tol=1e-6):
+            return False
+
+    name = metadata.get("name")
+    if not isinstance(name, str) or name.strip().lower() == material.name:
+        return True
+    # Only differing spellings need alias or inline n/V resolution.
+    try:
+        other = Material(name.strip())
+    except (NotImplementedError, ValueError):
+        return False
+    if material.name == other.name:
+        return True
+    return (
+        material.name.count("/") == other.name.count("/") == 1
+        and material.dispersion == other.dispersion == "cauchy"
+        and (material.n, material.V) == (other.n, other.V)
+    )
+
+
 def _seq_commands(lines):
     """Yield line numbers and Code V commands, keeping quoted text intact."""
     continued = ""
     for line_num, line in enumerate(lines, 1):
+        if continued and (not line.strip() or line.lstrip().startswith("!")):
+            continue
         line = continued + line
         continued = ""
         quote = None
@@ -122,6 +150,8 @@ def _seq_commands(lines):
             continued = tail[:-1] + " "
         elif tail:
             yield line_num, tail.upper()
+    if continued:
+        raise ValueError("Incomplete Code V continuation at end of file.")
 
 
 class GeoLensIO:
@@ -141,7 +171,14 @@ class GeoLensIO:
         """Resolve a Zemax GLAS record, using embedded model values as fallback."""
         parts = glass_record.split()
         name = parts[0]
-        if name == "___BLANK":
+        if name.upper() == "___BLANK":
+            # Constant index requires both Vd and the partial dispersion to vanish.
+            if float(parts[4]) == 0:
+                if len(parts) > 5 and float(parts[5]) != 0:
+                    raise NotImplementedError(
+                        "Zemax glass with zero Vd and nonzero partial dispersion."
+                    )
+                return f"{parts[3]}/1e38"
             return f"{parts[3]}/{parts[4]}"
 
         normalized_name = name.lower()
@@ -220,7 +257,8 @@ class GeoLensIO:
         (ENPD/FLOA; any other aperture type, e.g. FNUM, floats the pupil on
         the stop). Populates `self.surfaces`, `self.d_sensor` [mm],
         `self.r_sensor` [mm], `self.enpd`, `self.float_enpd`, and
-        `self.rfov_eff` [rad].
+        `self.rfov_eff` [rad]. A missing or zero surface DIAM uses a 1 mm
+        semi-diameter unless an explicit square aperture determines the size.
 
         Args:
             filename (str, optional): Path to the .zmx file. Both UTF-8 and
@@ -241,7 +279,7 @@ class GeoLensIO:
     def _parse_lens_zmx(self, filename):
         """Read the Zemax surface and field records into an empty lens."""
         try:
-            with open(filename, "r", encoding="utf-8") as file:
+            with open(filename, "r", encoding="utf-8-sig") as file:
                 lines = file.readlines()
         except UnicodeDecodeError:
             with open(filename, "r", encoding="utf-16") as file:
@@ -306,6 +344,11 @@ class GeoLensIO:
                     else:
                         surface[f"PARM{slot}"] = value
                 elif fields:
+                    if (
+                        key.upper() == "GLAS"
+                        and fields[0].split()[0].upper() == "MIRROR"
+                    ):
+                        raise NotImplementedError("Unsupported Zemax MIRROR surface.")
                     surface[key] = fields[0]
                 elif key == "STOP":
                     surface["STOP"] = True
@@ -380,9 +423,8 @@ class GeoLensIO:
                 else:
                     mat2_name = "air"
 
-                surf_r = (
-                    float(surf_dict["DIAM"].split()[0]) if "DIAM" in surf_dict else 1.0
-                )
+                # A zero DIAM is automatic, like an omitted semi-diameter.
+                surf_r = float(surf_dict.get("DIAM", "0").split()[0]) or 1.0
                 is_square = "SQAP" in surf_dict
                 if is_square:
                     x_half, y_half = map(float, surf_dict["SQAP"].split()[:2])
@@ -457,7 +499,15 @@ class GeoLensIO:
                 mat1_name = mat2_name
 
             elif surf_idx == current_surf:
-                # Image sensor
+                # A plain image can sit in glass. A terminal glass interface
+                # with thickness or a curved exit face is still a lens surface.
+                terminal_glass = surf_dict.get("GLAS", "AIR").split()[0].lower()
+                thickness = float(surf_dict.get("DISZ", "0").split()[0])
+                curvature = float(surf_dict.get("CURV", "0").split()[0])
+                if (mat1_name != "air" and curvature != 0) or (
+                    thickness != 0 and (mat1_name != "air" or terminal_glass != "air")
+                ):
+                    raise ValueError("Zemax prescription is missing its image surface.")
                 self.r_sensor = float(surf_dict["DIAM"].split()[0])
 
             else:
@@ -565,7 +615,7 @@ SURF 0
         under SO sets the object distance. Commands are
         case-insensitive and read by their first three letters (TITLE is TIT,
         STOP is STO), any whitespace separates their words, and lines ending
-        in `&` continue on the next line. Outside quoted text, `;` separates
+        in `&` continue on the next non-comment line. Outside quoted text, `;` separates
         commands and `!` starts a comment. A surface using a private glass
         (PRV ... END) is rejected even if a bundled glass shares its name.
         `CIR CLR r` is read as `CIR r`, and `CIR EDG r`
@@ -620,7 +670,7 @@ SURF 0
 
         # Read .seq file
         try:
-            with open(filename, "r", encoding="utf-8") as file:
+            with open(filename, "r", encoding="utf-8-sig") as file:
                 lines = file.readlines()
             print(f"File read successfully (UTF-8)")
         except UnicodeDecodeError:
@@ -663,12 +713,12 @@ SURF 0
             # DeepLens lengths are millimetres, and the S lines below are read
             # as radii. A file in inches or centimetres (DIM I, DIM C), or in
             # curvature mode (RDM NO), would be misread length by length.
-            if command == "DIM":
+            if command in ("DIM", "DDM"):
                 unit = values[0] if values else "<missing>"
                 if unit not in ("M", "MM"):
                     raise ValueError(
-                        f"Unsupported Code V length unit DIM {unit} on line "
-                        f"{line_num}; only DIM M (millimetres) is supported."
+                        f"Unsupported Code V length unit {command} {unit} on line "
+                        f"{line_num}; only millimetres are supported."
                     )
                 continue
             if command == "RDM":
@@ -1335,6 +1385,8 @@ SURF 0
                         f"Surface type {surf_dict['type']} is not implemented in GeoLens.read_lens_json()."
                     )
 
+                if not _material_metadata_agrees(s.mat2, surf_dict.get("mat2_data")):
+                    raise ValueError(f"Surface {idx}: mat2 and mat2_data disagree.")
                 s.is_aperture = bool(surf_dict.get("is_aperture", False))
                 self.surfaces.append(s)
 
