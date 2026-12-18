@@ -1,4 +1,4 @@
-"""Regression tests for prescription fidelity (salvaged from cbd47b8)."""
+"""Regression tests for JSON and Zemax optical prescription fidelity."""
 
 import json
 
@@ -104,13 +104,185 @@ def test_extended_asphere_sag_and_export_roundtrip(tmp_path):
     for original, actual in zip(lens.surfaces, restored.surfaces, strict=True):
         assert torch.equal(original.c, actual.c)
         assert torch.equal(original.d_next, actual.d_next)
+    assert torch.equal(restored.surfaces[0].ai, surface.ai)
+    assert torch.equal(restored.surfaces[0].ai2, surface.ai2)
+
+
+@pytest.mark.parametrize("count, norm", [(16, 30.0), (20, 0.05)])
+def test_extended_asphere_dtype_limits_preserve_sag_or_refuse(tmp_path, count, norm):
+    """Converting the outer term to float32 would produce zero or infinity."""
+    text, _ = extended_zmx(count, norm)
+    text = text.replace("CURV 0.02", "CURV 0").replace("DIAM 2", f"DIAM {norm}")
+    path = tmp_path / "normalized.zmx"
+    path.write_text(
+        text[: text.index("XDAT 3 ")]
+        + f"XDAT {count + 2} 0.1\n"
+        + text[text.index("SURF 2") :]
+    )
+    with pytest.raises(ValueError, match=r"float32.*float64"):
+        GeoLens(str(path), device="cpu")
+
+    lens = GeoLens(str(path), device="cpu", dtype=torch.float64)
+    x = torch.tensor([norm * 0.99, norm], dtype=torch.float64)
+    target = 0.1 * (x / norm) ** (2 * count)
+    for fmt in ("json", "zmx"):
+        output = tmp_path / f"saved.{fmt}"
+        getattr(lens, f"write_lens_{fmt}")(str(output))
+        restored = GeoLens(str(output), device="cpu", dtype=torch.float64)
+        torch.testing.assert_close(
+            restored.surfaces[0].sag(x, torch.zeros_like(x)),
+            target,
+            rtol=1e-12,
+            atol=1e-15,
+        )
+        with pytest.raises(ValueError, match=r"float32.*float64"):
+            GeoLens(str(output), device="cpu")
+
+
+@pytest.mark.parametrize("count", [8, 9, 10])
+def test_zemax_asphere_keeps_square_clip_and_refuses_pose(tmp_path, count):
+    """Check both sides of the EVENASPH to XASPHERE transition."""
+    text, _ = extended_zmx(count)
+    path = tmp_path / "square.zmx"
+    text = text.replace("DIAM 2\nDISZ 1", "DIAM 2\nSQAP 1 1 0\nDISZ 1")
+    text = "\n".join(
+        line
+        for line in text.splitlines()
+        if not line.startswith("XDAT ") or int(line.split()[1]) <= count + 2
+    )
+    path.write_text(text)
+    lens = GeoLens(str(path), device="cpu", dtype=torch.float64)
+    output = tmp_path / "copy.zmx"
+    lens.write_lens_zmx(str(output))
+    saved = output.read_text()
+    assert ("TYPE XASPHERE" if count > 8 else "TYPE EVENASPH") in saved
+    assert "SQAP" in saved
+    restored = GeoLens(str(output), device="cpu", dtype=torch.float64)
+    for surface in (lens.surfaces[0], restored.surfaces[0]):
+        assert surface.is_square
+        assert surface.is_within_boundary(
+            torch.tensor([0.9, 1.1]), torch.tensor([0.9, 0.0])
+        ).tolist() == [True, False]
+    lens.surfaces[0].pos_x.fill_(1.0)
+    with pytest.raises(NotImplementedError, match="decentered"):
+        lens.write_lens_zmx(str(output))
+    assert output.read_text() == saved
 
 
 @pytest.mark.parametrize(
-    "count,norm", [(-1, 1), (1.5, 1), (10, 0), (10, -1), (10, "nan")]
+    "record",
+    [
+        "XDAT",
+        "XDAT 4",
+        "XDAT x 1",
+        "XDAT 0 1",
+        "XDAT 243 1",
+        "XDAT 1 10",
+        "XDAT 13 nan",
+        "XDAT 13 0.1",
+        "XDAT 13 invalid",
+    ],
+)
+def test_extended_asphere_rejects_bad_extra_data(tmp_path, record):
+    path = tmp_path / "bad.zmx"
+    text, _ = extended_zmx()
+    path.write_text(text.replace("SURF 2", f"{record}\nSURF 2"))
+    with pytest.raises(ValueError, match="XDAT|XASPHERE"):
+        GeoLens(str(path), device="cpu")
+
+
+@pytest.mark.parametrize("missing", ["XDAT 1 10\n", "XDAT 2 2.5\n"])
+def test_extended_asphere_requires_both_header_records(tmp_path, missing):
+    path = tmp_path / "bad.zmx"
+    text, _ = extended_zmx()
+    path.write_text(text.replace(missing, ""))
+    with pytest.raises(ValueError, match="XASPHERE"):
+        GeoLens(str(path), device="cpu")
+
+
+def test_extended_asphere_rejects_nonzero_parm(tmp_path):
+    path = tmp_path / "mixed.zmx"
+    text, _ = extended_zmx()
+    path.write_text(text.replace("SURF 2", "PARM 1 0.1\nSURF 2"))
+    with pytest.raises(NotImplementedError, match="PARM"):
+        GeoLens(str(path), device="cpu")
+
+
+def test_extended_asphere_upper_limit(tmp_path):
+    """Sparse files can declare the full range without overflowing norm**480."""
+    path = tmp_path / "limit.zmx"
+    text, _ = extended_zmx(240, 5)
+    path.write_text(text)
+    lens = GeoLens(device="cpu", dtype=torch.float64)
+    lens.read_lens_zmx(path)
+    assert lens.surfaces[0].ai480.item() == 0
+    lens.write_lens_zmx(path)
+    assert "XDAT 1 240\n" in path.read_text()
+    path.write_text(text.replace("SURF 2", "XDAT 242 0.1\nSURF 2"))
+    with pytest.raises(ValueError, match="a480"):
+        lens.read_lens_zmx(path)
+    too_many = Aspheric(1.0, 1.0, 0.0, 0.0, [0.0] * 240, "air")
+    with pytest.raises(ValueError, match="240"):
+        too_many.zmx_str(1, too_many.d_next)
+
+
+@pytest.mark.parametrize(
+    "count,norm", [(-1, 1), (1.5, 1), (241, 1), (10, 0), (10, -1), (10, "nan")]
 )
 def test_extended_asphere_rejects_invalid_normalization(tmp_path, count, norm):
     path = tmp_path / "bad.zmx"
     path.write_text(extended_zmx(count, norm)[0])
     with pytest.raises(ValueError, match="XASPHERE"):
         GeoLens(device="cpu").read_lens_zmx(path)
+
+
+def test_small_radius_edit_overrides_saved_curvature(tmp_path, lenses_dir):
+    """A sub-ppm edit to a saved radius still changes the optical surface."""
+    lens = GeoLens(
+        f"{lenses_dir}/singlet/example1.json", device="cpu", dtype=torch.float64
+    )
+    path = tmp_path / "edited.json"
+    lens.write_lens_json(path)
+    data = json.loads(path.read_text())
+    original = data["surfaces"][0]["roc"]
+    edited = original + 0.00003
+    data["surfaces"][0]["roc"] = edited
+    path.write_text(json.dumps(data))
+    lens.read_lens(str(path))
+    assert lens.surfaces[0].c.item() == 1 / edited
+
+
+@pytest.mark.parametrize("curvature", [0.0, 1e-13, C])
+def test_qtype_lens_json_roundtrip(curvature, tmp_path, lenses_dir):
+    """Full-lens JSON keeps Q surfaces and emits finite numbers for flat radii."""
+    lens = GeoLens(
+        f"{lenses_dir}/singlet/example1.json", device="cpu", dtype=torch.float64
+    )
+    surface = QTypeFreeform(
+        r=5.123456789,
+        d_next=torch.tensor(3.123456789, dtype=torch.float64),
+        c=curvature,
+        k=-0.123456789,
+        qm=[1.234567891e-4, -2.345678912e-5],
+        mat2="bk7",
+        r_norm=5.987654321,
+        pos_xy=[0.01, -0.02],
+        vec_local=[0.001, 0.0, 1.0],
+        is_square=True,
+    )
+    lens.surfaces[0] = surface
+    lens.post_computation()
+    path = tmp_path / "qtype.json"
+    lens.write_lens_json(path)
+    data = json.loads(path.read_text(), parse_constant=pytest.fail)
+    assert data["surfaces"][0]["roc"] == (1 / curvature if curvature else 0.0)
+    restored = GeoLens(str(path), device="cpu", dtype=torch.float64).surfaces[0]
+    assert isinstance(restored, QTypeFreeform)
+    assert restored.is_square and restored.r == surface.r
+    assert restored.r_norm == surface.r_norm
+    assert restored.mat2.get_name() == surface.mat2.get_name()
+    for attr in ("c", "k", "d_next", "q0", "q1", "pos_x", "pos_y"):
+        assert torch.equal(getattr(restored, attr), getattr(surface, attr))
+    torch.testing.assert_close(restored.vec_local, surface.vec_local)
+    x = torch.tensor([0.5, 1.0, 3.0], dtype=torch.float64)
+    assert torch.equal(restored.sag(x, x * 0), surface.sag(x, x * 0))
