@@ -19,10 +19,10 @@ from ..material import Material
 def curvature_from_dict(surf_dict):
     """Read a surface's curvature [1/mm] from its serialized dict.
 
-    Files store both the exact curvature `c` and the radius `roc` [mm], since
-    reciprocating a float radius can lose a bit. `c` wins when `roc` agrees
-    with it; a materially different `roc` is a manual edit and wins. A zero or
-    infinite `roc` is a flat surface.
+    Writers store the exact `c` and compute `roc` [mm] as its reciprocal.
+    Repeat that calculation to recognize an unchanged radius without losing
+    a bit to a second reciprocal. Any edited radius takes precedence. A zero
+    or infinite `roc` denotes a flat surface.
 
     Args:
         surf_dict (dict): Serialized surface with `c`, `roc`, or both.
@@ -30,14 +30,15 @@ def curvature_from_dict(surf_dict):
     Returns:
         c (float): Curvature [1/mm].
     """
-    c = surf_dict.get("c")
     if "roc" not in surf_dict:
-        return c
+        return surf_dict["c"]
     roc = surf_dict["roc"]
-    c_roc = 1 / roc if roc != 0 else 0.0
-    if c is not None and math.isclose(c, c_roc, rel_tol=1e-6, abs_tol=0.0):
+    if roc == 0 or math.isinf(roc):
+        return 0.0
+    c = surf_dict.get("c")
+    if c and roc == 1 / c:
         return c
-    return c_roc
+    return 1 / roc
 
 
 class Surface(DeepObj):
@@ -1049,7 +1050,7 @@ class Surface(DeepObj):
         Returns:
             surf_dict (dict): Surface parameters (type, `r`, `d_next`, `pos_xy`,
                 `vec_local`, `is_square`, `mat2`, plus informational
-                `(mat2_n)`/`(mat2_V)`), with numeric values rounded to 4 decimals.
+                `(mat2_n)`/`(mat2_V)`). Only the material hints are rounded.
         """
         surf_dict = {
             "type": self.__class__.__name__,

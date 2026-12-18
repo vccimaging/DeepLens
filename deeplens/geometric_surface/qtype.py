@@ -203,12 +203,13 @@ class QTypeFreeform(Surface):
         """Construct a `QTypeFreeform` from a surface specification dictionary.
 
         The curvature comes from `curvature_from_dict`: the exact `c` unless
-        `roc` was edited away from it (zero or infinite `roc` means flat). The keys `k`, `qm`, and `r_norm` are
-        optional and fall back to a conic with no Q departure.
+        `roc` was edited away from it (zero or infinite `roc` means flat).
+        Omitting `qm` gives a conic with no Q departure.
 
         Args:
-            surf_dict (dict): Surface specification with keys `r`, `d`, `mat2`,
-                and either `roc` or `c`; optional keys `k`, `qm`, `r_norm`.
+            surf_dict (dict): Surface specification with `r`, `d_next`, `mat2`,
+                and either `roc` or `c`. Optional fields include `k`, `qm`,
+                `r_norm`, `pos_xy`, `vec_local`, and `is_square`.
 
         Returns:
             surface (QTypeFreeform): The constructed surface instance.
@@ -223,6 +224,10 @@ class QTypeFreeform(Surface):
             qm=surf_dict.get("qm", []),
             mat2=surf_dict["mat2"],
             r_norm=surf_dict.get("r_norm", None),
+            pos_xy=surf_dict.get("pos_xy", [0.0, 0.0]),
+            vec_local=surf_dict.get("vec_local", [0.0, 0.0, 1.0]),
+            is_square=surf_dict.get("is_square", False),
+            device=surf_dict.get("device", "cpu"),
         )
 
     def paraxial_power(self, n1, n2, wvln=None):
@@ -510,32 +515,28 @@ class QTypeFreeform(Surface):
     def surf_dict(self):
         """Serialize the surface to a dictionary.
 
-        Includes the type tag, geometry (`r`, `d`, `c`, `roc`, `k`, `r_norm`),
+        Includes the type tag, geometry (`r`, `d_next`, `c`, `roc`, `k`, `r_norm`),
         the Q-coefficient list `qm`, and the exit material name. Display-only
         keys such as `(c)` and `(q0)` carry rounded scalar values.
 
         Returns:
             surf_dict (dict): Dictionary representation of the surface.
         """
+        c = self.c.item()
         surf_dict = {
-            "type": "QTypeFreeform",
-            "r": round(self.r, 4),
-            "d_next": round(self.d_next.item(), 4),
-            "(c)": round(self.c.item(), 6),
-            "c": self.c.item(),
-            "roc": 1 / self.c.item() if abs(self.c.item()) > EPSILON else float("inf"),
-            "k": round(self.k.item(), 6),
-            "r_norm": round(self.r_norm, 4),
+            **super().surf_dict(),
+            "(c)": round(c, 6),
+            "c": c,
+            "roc": 1 / c if c else 0.0,
+            "k": self.k.item(),
+            "r_norm": float(self.r_norm),
             "qm": [],
-            "mat2": self.mat2.get_name(),
-            "(mat2_n)": round(float(self.mat2.n), 4),
-            "(mat2_V)": round(float(self.mat2.V), 4),
         }
 
         for m in range(self.n_qterms):
-            qm = getattr(self, f"q{m}")
-            surf_dict["qm"].append(float(format(qm.item(), ".6e")))
-            surf_dict[f"(q{m})"] = float(format(qm.item(), ".6e"))
+            qm = getattr(self, f"q{m}").item()
+            surf_dict["qm"].append(qm)
+            surf_dict[f"(q{m})"] = float(format(qm, ".6e"))
 
         return surf_dict
 
