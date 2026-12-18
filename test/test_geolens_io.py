@@ -1477,6 +1477,40 @@ class TestCrossFormat:
             )
 
 
+def test_prescription_reload_keeps_aiming_and_user_constraints(lenses_dir):
+    """Atomic reloads retain the caller's optical settings."""
+    from deeplens import GeoLens
+
+    path = os.path.join(lenses_dir, "singlet/example1.json")
+    lens = GeoLens(path, device="cpu", ray_aiming=True)
+    lens.init_constraints({"bfl_max": 15.0})
+    lens.read_lens(path)
+    assert lens.ray_aiming and lens.bfl_max == 15.0
+    assert lens.constraint_overrides == {"bfl_max": 15.0}
+
+
+def test_bad_checkpoint_cannot_replace_existing_json(tmp_path, sample_singlet_lens):
+    path = tmp_path / "checkpoint.json"
+    lens = sample_singlet_lens
+    lens.write_lens_json(path)
+    before = path.read_bytes()
+    lens.surfaces[0].c.fill_(float("nan"))
+    with pytest.raises(ValueError):
+        lens.write_lens_json(path)
+    assert path.read_bytes() == before
+
+
+def test_square_plane_clipping_tracks_radius():
+    from deeplens.geometric_surface import Plane
+
+    plane = Plane(r=5, d_next=1, mat2="air", is_square=True)
+    plane.update_r(2.0)
+    assert plane.w == plane.h == pytest.approx(2.0 * math.sqrt(2))
+    assert not plane.is_within_boundary(torch.tensor(2.0), torch.tensor(0.0))
+    plane.r = 5.0
+    assert plane.w == plane.h == pytest.approx(5.0 * math.sqrt(2))
+
+
 def test_json_header_reports_actual_focal_length(sample_singlet_lens, tmp_path):
     """A design target held in lens.foclen must not leak into the saved header."""
     import json

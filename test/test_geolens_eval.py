@@ -543,6 +543,25 @@ def test_rms_map_at_infinity_matches_a_distant_grid():
     assert lens.rms_map_rgb(num_grid=3, depth=float("inf")).shape == (3, 3, 3)
 
 
+def test_distortion_masks_invalid_edge_and_axis_helpers(
+    sample_singlet_lens, monkeypatch
+):
+    """Ignore positions of chief rays that never reached the sensor."""
+    lens = sample_singlet_lens
+    trace = lens.calc_chief_ray
+
+    def clipped(**kwargs):
+        chief = trace(**kwargs)
+        # The last sampled field and first on-axis helper are lost.
+        chief.is_valid[-3:-1] = 0
+        return chief
+
+    monkeypatch.setattr(lens, "calc_chief_ray", clipped)
+    _, distortion = lens.calc_distortion_radial(num_points=5)
+    assert np.isnan(distortion[[0, -1]]).all()
+    assert np.isfinite(distortion[1:-1]).all()
+
+
 def test_distortion_on_axis_limit_is_stable():
     """The on-axis value is extrapolated, not measured at a noisy tiny angle."""
     from deeplens import GeoLens

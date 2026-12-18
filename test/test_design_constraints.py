@@ -241,3 +241,82 @@ def test_constraint_overrides_persist_and_presets_widen_to_the_lens(capsys):
     assert "bfl_max" not in lens.widened_constraints
     with pytest.raises(ValueError, match="Unknown constraint"):
         lens.init_constraints({"bfl_maximum": 1.0})
+
+
+@pytest.mark.parametrize("depth", [-1e9, float("inf")])
+def test_infinite_ring_sampler_keeps_aimed_edge_rays(depth):
+    """The optimizer must sample the same collimated fields as spot analysis."""
+    lens = GeoLens(
+        "datasets/lenses/camera/rf24mm_f1.8.json", device="cpu", dtype=torch.float32
+    )
+    lens.set_fnum(32.0)
+    lens.ray_aiming = True
+    lens.rfov = math.radians(42)
+    torch.manual_seed(0)
+    rays = lens.sample_ring_arm_rays(num_ring=3, num_arm=8, spp=256, depth=depth)
+    assert rays.o.shape == (3, 8, 256, 3)
+    slope = rays.d[..., :2] / rays.d[..., 2:]
+    torch.testing.assert_close(slope, slope[..., :1, :].expand_as(slope))
+    torch.testing.assert_close(
+        slope[-1].norm(dim=-1), torch.full((8, 256), math.tan(lens.rfov))
+    )
+    assert lens.trace2sensor(rays).is_valid[-1].float().mean(dim=-1).min() > 0.95
+
+
+def test_infinite_rms_uses_angles_and_finite_ring_sampling_keeps_object_plane(
+    sample_singlet_lens,
+):
+    lens = sample_singlet_lens
+    finite = lens.sample_ring_arm_rays(depth=-300.0, num_ring=3, num_arm=4, spp=64)
+    assert (finite.o[..., 2] == -300.0).all()
+    assert finite.d[-1, 0, :, 0].std() > 0
+    torch.manual_seed(0)
+    reference = lens.loss_rms(depth=float("inf"), num_grid=3, num_rays=256)
+    torch.manual_seed(0)
+    lens.obj_depth = -1e9
+    actual = lens.loss_rms(num_grid=3, num_rays=256)
+    torch.testing.assert_close(actual, reference)
+    assert 0 < actual < 1.0
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"distortion_max": 0},
+        {"distortion_max": -0.1},
+        {"sag2diam_max": 0},
+        {"surf_angle_max": 90},
+        {"bend_angle_max": float("nan")},
+        {"chief_ray_angle_max": 100},
+        {"bfl_max": float("inf")},
+        {"thick_center_min": -1},
+        {"air_edge_min": 0.2, "air_edge_max": 0.2},
+        {"ttl_min": 25},
+    ],
+)
+def test_invalid_constraint_does_not_replace_previous_limits(
+    sample_singlet_lens, invalid
+):
+    lens = sample_singlet_lens
+    lens.init_constraints({"ttl_max": 24.0, "distortion_max": 0.01})
+    with pytest.raises(ValueError):
+        lens.init_constraints(invalid)
+    assert lens.constraint_overrides == {"ttl_max": 24.0, "distortion_max": 0.01}
+    assert (lens.ttl_max, lens.distortion_max) == (24.0, 0.01)
+
+
+def test_nonfinite_gradient_cannot_update_or_write_a_bad_checkpoint(
+    tmp_path, monkeypatch, sample_singlet_lens
+):
+    lens = sample_singlet_lens
+    monkeypatch.setattr(lens, "analysis", lambda *args, **kwargs: None)
+    thickness = lens.surfaces[0].d_next.requires_grad_(True)
+    before = thickness.detach().clone()
+    thickness.register_hook(lambda grad: torch.full_like(grad, torch.nan))
+    with pytest.raises(FloatingPointError, match="gradient"):
+        lens.optimize(
+            iterations=1, test_per_iter=1, shape_control=False, result_dir=str(tmp_path)
+        )
+    torch.testing.assert_close(thickness, before)
+    assert (tmp_path / "iter0.json").is_file()
+    assert not (tmp_path / "iter1.json").exists()

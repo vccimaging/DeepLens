@@ -342,6 +342,20 @@ def test_load_errors_and_assumed_sensor_reach_the_agent(tmp_path):
     assert singlet == []
 
 
+def test_codev_assumptions_do_not_depend_on_loader_output(tmp_path):
+    """A bare image plane provides no resolution or aspect ratio."""
+    (tmp_path / "lens.seq").write_text(
+        "RDM\nEPD 10\nYAN 0 10\nSO 0 1e10\nS 50 5 N-BK7\nSTO\nS -50 45\nSI 0 0\nGO\n"
+    )
+    result = asyncio.run(create_server(tmp_path).call_tool("inspect_lens", {}))
+    payload = result.structured_content
+    assert payload["metadata"]["assumed_sensor_fields"] == ["sensor_size", "sensor_res"]
+    assert any(
+        "no sensor resolution" in w and "2000 x 2000" in w for w in payload["warnings"]
+    )
+    assert any("no sensor size" in w for w in payload["warnings"])
+
+
 def test_derived_quantities_are_reported(tmp_path):
     """BFL, track, Nyquist, diffraction limits, and MTF at chosen frequencies."""
     source = Path("datasets/lenses/cellphone/cellphone68deg.json")
@@ -531,6 +545,92 @@ def test_field_angles_and_ray_aiming(tmp_path):
         for aim in (False, True)
     }
     assert fov[True] == pytest.approx(90.0, abs=0.5) and fov[False] < 80.0
+    result = asyncio.run(
+        server.call_tool(
+            "compute_mtf_fields",
+            {
+                "lens_path": "f32.json",
+                "ray_aiming": True,
+                "relative_fields": [0.0, 1.0],
+                "object_distance_mm": 1e9,
+                "num_rays": 2048,
+                "kernel_size": 64,
+            },
+        )
+    ).structured_content
+    assert result["metadata"]["ray_aiming"]
+    edge = [row for row in result["data"]["rows"] if row["relative_field"] == 1.0]
+    assert len(edge) == 3 and all(row["valid"] for row in edge)
+    assert all(row["object_angle_deg"] == pytest.approx(45, abs=0.25) for row in edge)
+
+
+def test_refocus_compares_the_same_physical_fields(tmp_path, monkeypatch):
+    """The Cooke narrows by several degrees after refocusing at 200 mm."""
+    (tmp_path / "lens.json").write_bytes(
+        Path("datasets/lenses/cooke.json").read_bytes()
+    )
+    spot_angles, mtf_angles = [], []
+    sample, psf = GeoLens.sample_radial_rays, GeoLens.psf
+
+    def record_spots(self, *args, **kwargs):
+        spot_angles.append(math.degrees(kwargs["fov_max"]))
+        return sample(self, *args, **kwargs)
+
+    def record_psf(self, points, **kwargs):
+        y = abs(float(points[1])) * self.sensor_size[1] / 2
+        mtf_angles.append(math.degrees(math.atan(y / self.foclen)))
+        return psf(self, points, **kwargs)
+
+    monkeypatch.setattr(GeoLens, "sample_radial_rays", record_spots)
+    monkeypatch.setattr(GeoLens, "psf", record_psf)
+    result = asyncio.run(
+        create_server(tmp_path).call_tool(
+            "compare_refocus",
+            {
+                "object_distance_mm": 200,
+                "num_fields": 3,
+                "wavelengths_nm": [587],
+                "num_rays": 2048,
+                "frequencies_cycles_per_mm": [10],
+            },
+        )
+    ).structured_content
+    data = result["data"]
+    edge = data["full_field_deg"]
+    assert spot_angles == pytest.approx([edge] * 6)
+    assert mtf_angles == pytest.approx([0, edge / 2, edge] * 2)
+    assert data["refocused_full_field_deg"] < edge - 3
+    assert any("outside" in warning for warning in result["warnings"])
+
+
+def test_distortion_excludes_clipped_primary_chief_rays(tmp_path, monkeypatch):
+    """A finite RGB lateral shift cannot establish valid primary distortion."""
+    (tmp_path / "lens.json").write_bytes(
+        Path("datasets/lenses/cooke.json").read_bytes()
+    )
+    original = GeoLens.calc_distortion_radial
+
+    def clipped(self, **kwargs):
+        angles, distortion = original(self, **kwargs)
+        distortion[-1] = np.nan
+        return angles, distortion
+
+    monkeypatch.setattr(GeoLens, "calc_distortion_radial", clipped)
+    payload = asyncio.run(
+        create_server(tmp_path).call_tool("compute_distortion", {"num_fields": 5})
+    ).structured_content
+    for key in ("as_saved", "refocused_for_infinity"):
+        block = payload["data"][key]
+        assert not block["fields"][-1]["valid"]
+        assert block["fields"][-1]["distortion_percent"] is None
+        assert block["max_abs_distortion_percent"] == pytest.approx(
+            max(
+                abs(row["distortion_percent"])
+                for row in block["fields"]
+                if row["valid"]
+            )
+        )
+    json.dumps(payload, allow_nan=False)
 
 
 def test_distortion_and_lateral_colour(tmp_path):
