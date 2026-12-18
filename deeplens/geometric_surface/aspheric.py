@@ -325,7 +325,7 @@ class Aspheric(Surface):
     # =======================================
 
     def newton_initial_t(self, ray):
-        """Seed Newton's method with the base-sphere intersection.
+        """Seed Newton using the base sphere and an earlier crossing when found.
 
         The base sphere is defined by the asphere curvature ``c`` with
         conic constant and polynomial coefficients set to zero. Its vertex is
@@ -335,7 +335,9 @@ class Aspheric(Surface):
 
         A repeated root is handled explicitly. A flat base, a ray that misses
         the sphere, or a non-finite analytic result falls back safely to the
-        vertex-plane approximation supplied by :class:`Surface`.
+        vertex-plane approximation supplied by :class:`Surface`. A folded
+        asphere can have multiple roots before either seed. Search for an
+        earlier crossing when the surface slope permits one.
 
         Args:
             ray (Ray): Input ray bundle in local surface coordinates.
@@ -348,7 +350,7 @@ class Aspheric(Surface):
         c = self.c
 
         if c.abs() < EPSILON:
-            return t_plane
+            return self._first_crossing_seed(ray, t_plane)
 
         # Vertex-anchored base-sphere equation:
         #
@@ -384,7 +386,90 @@ class Aspheric(Surface):
         t_sphere = torch.where(z1.abs() < z2.abs(), t1, t2)
 
         has_real_finite_root = (discriminant >= 0) & torch.isfinite(t_sphere)
-        return torch.where(has_real_finite_root, t_sphere, t_plane)
+        seed = torch.where(has_real_finite_root, t_sphere, t_plane)
+        return self._first_crossing_seed(ray, seed)
+
+    @torch.no_grad()
+    def _first_crossing_seed(self, ray, seed):
+        """Bracket an earlier crossing or a hit near the rim of a bounded conic.
+
+        A finite scan can miss closely spaced roots. Keep the original Newton
+        seed where there is no bracket. The final Newton step differentiates
+        the intersection on the selected branch.
+        """
+        # If |dz| exceeds |dxy| times the maximum sag slope, sag - z is
+        # monotone along the ray. Bound the polynomial by its absolute terms.
+        c, k = self._get_curvature_params()
+        r = self.r
+        conic = (1 + k) * c.square()
+        slope = c.abs() * r / (1 - conic * r**2).clamp_min(0).sqrt()
+        if self.ai2 is not None:
+            slope = slope + 2 * self.ai2.abs() * r
+        for i in range(self.ai_degree):
+            order = 4 + 2 * i
+            slope = slope + order * getattr(self, f"ai{order}").abs() * r ** (order - 1)
+
+        o = ray.o.reshape(-1, 3)
+        d = ray.d.reshape(-1, 3)
+        t = seed.flatten()
+        transverse_sq = d[:, 0].square() + d[:, 1].square()
+        suspect = (t > 0) & torch.isfinite(t) & (ray.is_valid.flatten() > 0)
+        suspect &= (transverse_sq > 0) & (
+            transverse_sq * slope.square() >= d[:, 2].square()
+        )
+        indices = suspect.nonzero().flatten()
+        if not indices.numel():
+            return seed
+
+        # Clip each scan to the intersection of the aperture and conic domain.
+        radius_sq = conic.clamp_min(0).reciprocal().clamp_max(r**2)
+        fraction = torch.linspace(0, 1, 13, device=d.device, dtype=d.dtype)
+        result = t.clone()
+        # Limit the temporary sample grid to about 213k points per chunk.
+        for idx in indices.split(16384):
+            origin = o[idx]
+            direction = d[idx]
+            a = transverse_sq[idx]
+            b = (origin[:, :2] * direction[:, :2]).sum(-1)
+            c0 = origin[:, :2].square().sum(-1) - radius_sq
+            delta = (b.square() - a * c0).clamp_min(0).sqrt()
+            lo = ((-b - delta) / a).clamp_min(0)
+            exit_t = (-b + delta) / a
+            # When a Newton step can overshoot the real conic, include its
+            # rim in the bracket even if the sphere seed falls short of it.
+            near_rim = (conic > 0) & (exit_t <= t[idx] + self.newton_step_bound)
+            hi = torch.where(near_rim, exit_t, torch.minimum(t[idx], exit_t))
+            ts = lo[:, None] + (hi - lo)[:, None] * fraction
+            x, y, z = (origin[:, None] + ts[..., None] * direction[:, None]).unbind(-1)
+            f = self._sag(x, y) - z
+            left, right = f[:, :-1], f[:, 1:]
+            crossing = (
+                (left * right <= 0) & torch.isfinite(left) & torch.isfinite(right)
+            )
+            if self.is_square:
+                inside = self.is_within_boundary(x, y)
+                crossing &= inside[:, :-1] & inside[:, 1:]
+            j = crossing.int().argmax(dim=1, keepdim=True)
+            f0 = left.gather(1, j)
+            f1 = right.gather(1, j)
+            lower = ts.gather(1, j)
+            upper = ts.gather(1, j + 1)
+            # A secant across a steep rim can seed Newton past a turning point.
+            # Narrow the first bracket before interpolating its crossing.
+            for _ in range(2):
+                mid = (lower + upper) * 0.5
+                x, y, z = (origin + mid * direction).unbind(-1)
+                fm = (self._sag(x, y) - z).unsqueeze(-1)
+                first_half = f0 * fm <= 0
+                upper = torch.where(first_half, mid, upper)
+                lower = torch.where(first_half, lower, mid)
+                f1 = torch.where(first_half, fm, f1)
+                f0 = torch.where(first_half, f0, fm)
+            weight = torch.where(f0 == f1, 0.0, f0 / (f0 - f1))
+            root = torch.lerp(lower, upper, weight)
+            found = (hi > lo) & crossing.any(dim=1)
+            result[idx] = torch.where(found, root[:, 0], t[idx])
+        return result.reshape_as(seed)
 
     # =======================================
     # Optimization

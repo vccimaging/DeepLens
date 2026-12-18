@@ -268,8 +268,9 @@ class GeoLensPSF:
         Returns:
             torch.Tensor: Intensity PSF normalized to sum to 1, or an
                 energy-normalized complex field when ``return_field=True``.
-                Shape [ks, ks] when `ks` is given, or [1, 1, 2H, 2H] when
-                `ks` is None (twice the exit-pupil grid after zero-padding).
+                Shape [ks, ks] for a patch. Samples beyond the propagated
+                grid are zero. With `ks=None`, returns [1, 1, N, N], where
+                N is the padded pupil size `H + 2 * (H // 2)`.
 
         Reference:
             [1] "End-to-End Hybrid Refractive-Diffractive Lens Design with Differentiable Ray-Wave Model", SIGGRAPH Asia 2024.
@@ -298,65 +299,34 @@ class GeoLensPSF:
             mode="constant",
             value=0,
         )
-        # Free-space propagation using Angular Spectrum Method (ASM)
+        # Propagate from the exit pupil through the image medium.
         sensor_field = AngularSpectrumMethod(
             wavefront,
             z=self.d_sensor - pupilz,
             wvln=wvln,
             ps=self.pixel_size,
+            n=self._image_ior(wvln),
             padding=False,
         )
-        # Get intensity
-        psf_inten = sensor_field.abs() ** 2
-
-        # Calculate PSF center
-        h, w = psf_inten.shape[-2:]
-        # consider both interplation and padding
-        psfc_idx_i = ((2 - psfc[1]) * h / 4).round().long()
-        psfc_idx_j = ((2 + psfc[0]) * w / 4).round().long()
-
-        if return_field:
-            field = sensor_field
-            if ks is not None:
-                field = (
-                    F.pad(
-                        field,
-                        [ks // 2, ks // 2, ks // 2, ks // 2],
-                        mode="constant",
-                        value=0,
-                    )
-                    .squeeze(0)
-                    .squeeze(0)
-                )
-                field = field[
-                    psfc_idx_i : psfc_idx_i + ks,
-                    psfc_idx_j : psfc_idx_j + ks,
-                ]
-            energy = field.abs().square().sum(dim=(-2, -1), keepdim=True)
-            return field / torch.sqrt(energy + EPSILON)
-
-        # Crop valid PSF region and normalize
         if ks is not None:
-            psf_inten_pad = (
-                F.pad(
-                    psf_inten,
-                    [ks // 2, ks // 2, ks // 2, ks // 2],
-                    mode="constant",
-                    value=0,
-                )
-                .squeeze(0)
-                .squeeze(0)
-            )
-            psf = psf_inten_pad[
-                psfc_idx_i : psfc_idx_i + ks, psfc_idx_j : psfc_idx_j + ks
-            ]
-        else:
-            psf = psf_inten
+            # The pupil grid is square, but the displacements are normalized
+            # by each sensor dimension. Anchor the center at patch index ks // 2.
+            h, w = sensor_field.shape[-2:]
+            sensor_w, sensor_h = self.sensor_res
+            center_row = h // 2 - (psfc[1] * sensor_h / 2).round().long()
+            center_col = w // 2 + (psfc[0] * sensor_w / 2).round().long()
+            offsets = torch.arange(ks, device=sensor_field.device) - ks // 2
+            rows = center_row + offsets[:, None]
+            cols = center_col + offsets
+            inside = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+            patch = sensor_field[0, 0, rows.clamp(0, h - 1), cols.clamp(0, w - 1)]
+            sensor_field = torch.where(inside, patch, 0)
 
-        # Intensity normalization, shape of [ks, ks] or [h, w]
-        psf = psf / (torch.sum(psf, dim=(-2, -1), keepdim=True) + EPSILON)
-
-        return diff_float(psf)
+        intensity = sensor_field.abs().square()
+        energy = intensity.sum(dim=(-2, -1), keepdim=True)
+        if return_field:
+            return sensor_field / torch.sqrt(energy + EPSILON)
+        return diff_float(intensity / (energy + EPSILON))
 
     def pupil_field(self, points, wvln=None, spp=SPP_COHERENT, recenter=True):
         """Compute the complex wavefront at the exit-pupil plane by coherent ray tracing.
@@ -431,7 +401,7 @@ class GeoLensPSF:
         ray.is_coherent = True
         ray = self.trace2exit_pupil(ray)
 
-        # Calculate complex field (same physical size and resolution as the sensor)
+        # The square pupil grid uses the sensor height and pixel pitch.
         # Complex field is flipped here for further PSF calculation
         pointc_ref = torch.zeros_like(points[:, :2])  # [N, 2]
         wavefront = forward_integral(
@@ -570,7 +540,8 @@ class GeoLensPSF:
         valid_opl = ray.opl[valid_mask]  # [num_valid]
         num_valid = valid_pos.shape[0]
 
-        # Huygens integration: sum spherical waves from each secondary source
+        # Sum spherical waves from the exit pupil in the image medium.
+        image_ior = self._image_ior(wvln)
         psf_complex = torch.zeros(ks, ks, dtype=torch.complex128, device=device)
         opl_min = valid_opl.min()
 
@@ -598,8 +569,7 @@ class GeoLensPSF:
             obliq = torch.abs(batch_dir[:, 2])  # [batch]
             amp = 0.5 * (1.0 + obliq)  # Huygens–Fresnel obliquity factor
 
-            # Total optical path = OPL through lens + distance to pixel
-            total_opl = batch_opl + r  # [ks, ks, batch]
+            total_opl = batch_opl + image_ior * r  # [ks, ks, batch]
 
             # Phase relative to reference
             phase = torch.fmod((total_opl - opl_min) / wvln_mm, 1.0) * (

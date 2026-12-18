@@ -76,12 +76,12 @@ class Binary2Phase(Phase):
         )
 
         # Initialize polynomial coefficients
-        self.order2 = torch.tensor(order2)
-        self.order4 = torch.tensor(order4)
-        self.order6 = torch.tensor(order6)
-        self.order8 = torch.tensor(order8)
-        self.order10 = torch.tensor(order10)
-        self.order12 = torch.tensor(order12)
+        self.order2 = self.d_next.new_tensor(order2)
+        self.order4 = self.d_next.new_tensor(order4)
+        self.order6 = self.d_next.new_tensor(order6)
+        self.order8 = self.d_next.new_tensor(order8)
+        self.order10 = self.d_next.new_tensor(order10)
+        self.order12 = self.d_next.new_tensor(order12)
 
         self.param_model = "binary2"
         self.to(device)
@@ -292,11 +292,16 @@ class Binary2Phase(Phase):
         for j, coeff in enumerate(coeffs, start=3):
             xdat_str += f"    XDAT {j} {coeff} 0 0\n"
 
+        glass = ""
+        if self.mat2.name != "air":
+            glass = f"    GLAS {self.mat2.zmx_glass()}\n"
+
         zmx_str = f"""SURF {surf_idx}
     TYPE BINARY_2
     CURV 0.0
     DISZ {d_next.item()}
     DIAM {self.r} 1 0 0 1 ""
+{glass}    PARM 0 {self.diffraction_order}
     PARM 1 0
     PARM 2 0
     PARM 3 0

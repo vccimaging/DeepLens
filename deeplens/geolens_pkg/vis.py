@@ -76,49 +76,22 @@ class GeoLensVis:
         else:
             pupilz, pupilr = self.surf_d(0).item(), self.surfaces[0].r
 
-        # Sample ray origins, shape [num_rays, 3]
-        if plane == "sagittal":
-            ray_o = torch.stack(
-                (
-                    torch.linspace(-pupilr, pupilr, num_rays) * 0.99,
-                    torch.full((num_rays,), 0),
-                    torch.full((num_rays,), pupilz),
-                ),
-                axis=-1,
-            )
-        elif plane == "meridional":
-            ray_o = torch.stack(
-                (
-                    torch.full((num_rays,), 0),
-                    torch.linspace(-pupilr, pupilr, num_rays) * 0.99,
-                    torch.full((num_rays,), pupilz),
-                ),
-                axis=-1,
-            )
-        else:
+        if plane not in ("sagittal", "meridional"):
             raise ValueError(f"Invalid plane: {plane}")
+        axis = 0 if plane == "sagittal" else 1
+        ray_o = torch.zeros((num_rays, 3), device=self.device, dtype=self.dtype)
+        ray_o[:, axis] = (
+            torch.linspace(
+                -pupilr, pupilr, num_rays, device=self.device, dtype=self.dtype
+            )
+            * 0.99
+        )
+        ray_o[:, 2] = pupilz
 
-        # Sample ray directions, shape [num_rays, 3]
-        if plane == "sagittal":
-            ray_d = torch.stack(
-                (
-                    torch.full((num_rays,), float(np.sin(np.deg2rad(fov)))),
-                    torch.zeros((num_rays,)),
-                    torch.full((num_rays,), float(np.cos(np.deg2rad(fov)))),
-                ),
-                axis=-1,
-            )
-        elif plane == "meridional":
-            ray_d = torch.stack(
-                (
-                    torch.zeros((num_rays,)),
-                    torch.full((num_rays,), float(np.sin(np.deg2rad(fov)))),
-                    torch.full((num_rays,), float(np.cos(np.deg2rad(fov)))),
-                ),
-                axis=-1,
-            )
-        else:
-            raise ValueError(f"Invalid plane: {plane}")
+        angle = np.deg2rad(fov)
+        ray_d = torch.zeros_like(ray_o)
+        ray_d[:, axis] = float(np.sin(angle))
+        ray_d[:, 2] = float(np.cos(angle))
 
         # Form rays and propagate to the target depth
         rays = Ray(ray_o, ray_d, wvln, device=self.device)
@@ -154,7 +127,11 @@ class GeoLensVis:
         wvln = self.primary_wvln if wvln is None else wvln
         depth = self.obj_depth if depth is None else depth
         # Sample point on the object plane
-        ray_o = torch.tensor([depth * float(np.tan(np.deg2rad(fov))), 0.0, depth])
+        ray_o = torch.tensor(
+            [depth * float(np.tan(np.deg2rad(fov))), 0.0, depth],
+            device=self.device,
+            dtype=self.dtype,
+        )
         ray_o = ray_o.unsqueeze(0).repeat(num_rays, 1)
 
         # Sample points (second point) on the pupil
@@ -163,7 +140,12 @@ class GeoLensVis:
         else:
             pupilz, pupilr = self.surf_d(0).item(), self.surfaces[0].r
 
-        x2 = torch.linspace(-pupilr, pupilr, num_rays) * 0.99
+        x2 = (
+            torch.linspace(
+                -pupilr, pupilr, num_rays, device=self.device, dtype=self.dtype
+            )
+            * 0.99
+        )
         y2 = torch.zeros_like(x2)
         z2 = torch.full_like(x2, pupilz)
         ray_o2 = torch.stack((x2, y2, z2), axis=1)

@@ -326,7 +326,7 @@ class GeoLensRender:
         inv_distortion_map = self.calc_inv_distortion_map(
             depth=depth, num_grid=num_grid
         )
-        inv_distortion_map = inv_distortion_map.permute(2, 0, 1).unsqueeze(0)
+        inv_distortion_map = inv_distortion_map.to(img).permute(2, 0, 1).unsqueeze(0)
         inv_distortion_map = F.interpolate(
             inv_distortion_map, img.shape[-2:], mode="bilinear", align_corners=True
         )
@@ -355,7 +355,7 @@ class GeoLensRender:
         distortion_map = self.calc_distortion_map(depth=depth, num_grid=num_grid)
 
         # Interpolate distortion map to image resolution
-        distortion_map = distortion_map.permute(2, 0, 1).unsqueeze(1)
+        distortion_map = distortion_map.to(img).permute(2, 0, 1).unsqueeze(1)
         # distortion_map = torch.flip(distortion_map, [-2]) if flip else distortion_map
         distortion_map = F.interpolate(
             distortion_map, img.shape[-2:], mode="bilinear", align_corners=True
