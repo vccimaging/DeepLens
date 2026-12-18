@@ -8,7 +8,7 @@
 
 import torch
 
-from .base_surface import EPSILON, Surface
+from .base_surface import EPSILON, Surface, curvature_from_dict
 
 
 class Spheric(Surface):
@@ -70,9 +70,9 @@ class Spheric(Surface):
     def init_from_dict(cls, surf_dict):
         """Construct a `Spheric` surface from a parameter dictionary.
 
-        Accepts either a radius of curvature `roc` [mm] (converted to curvature
-        `c`, with `roc == 0` mapped to `c = 0`) or a curvature `c` [1/mm]
-        directly. The aperture radius `r` [mm], vertex position `d` [mm], and
+        The curvature comes from `curvature_from_dict`: the exact `c` [1/mm]
+        unless `roc` [mm] was edited away from it (`roc == 0` means flat).
+        The aperture radius `r` [mm], vertex position `d` [mm], and
         transmission material `mat2` are read from the dictionary.
 
         Args:
@@ -82,13 +82,7 @@ class Spheric(Surface):
         Returns:
             surface (Spheric): The constructed spherical surface.
         """
-        if "roc" in surf_dict:
-            if surf_dict["roc"] != 0:
-                c = 1 / surf_dict["roc"]
-            else:
-                c = 0.0
-        else:
-            c = surf_dict["c"]
+        c = curvature_from_dict(surf_dict)
 
         return cls(
             c=c,
@@ -365,8 +359,8 @@ class Spheric(Surface):
         Returns:
             surf_dict (dict): Surface parameters with keys `type`, `r`, `(c)`,
                 `roc`, `(d)`, `mat2`, plus informational `(mat2_n)`/`(mat2_V)`.
-                Lengths are in [mm], curvature in
-                [1/mm], rounded to 4 decimals.
+                Lengths are in [mm], curvature in [1/mm]; the exact `c` is
+                stored next to `roc`.
         """
         c_value = self.c.item()
         roc = 1 / c_value if c_value != 0 else 0.0
@@ -374,6 +368,7 @@ class Spheric(Surface):
             "type": "Spheric",
             "r": self.r,
             "(c)": c_value,
+            "c": c_value,
             "roc": roc,
             "d_next": self.d_next.item(),
             "pos_xy": [self.pos_x.item(), self.pos_y.item()],
