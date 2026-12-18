@@ -1475,3 +1475,22 @@ class TestCrossFormat:
             assert float(GeoLens(filename=str(out)).foclen) == pytest.approx(
                 float(lens.foclen), rel=1e-4
             )
+
+
+def test_json_header_reports_actual_focal_length(sample_singlet_lens, tmp_path):
+    """A design target held in lens.foclen must not leak into the saved header."""
+    import json
+    import math
+
+    lens = sample_singlet_lens
+    actual = float(lens.foclen)
+    lens.set_target_fov_fnum(rfov=lens.rfov * 1.5, fnum=float(lens.fnum))
+    target = float(lens.foclen)
+    assert abs(target - actual) > 0.1 * actual
+    lens.write_lens_json(str(tmp_path / "lens.json"))
+    header = json.loads((tmp_path / "lens.json").read_text())
+    assert math.isclose(header["foclen"], actual, rel_tol=1e-3)
+    assert math.isclose(
+        header["fnum"], actual / (2 * float(lens.entr_pupilr)), rel_tol=1e-3
+    )
+    assert float(lens.foclen) == target  # writing must not change the target

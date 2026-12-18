@@ -440,3 +440,23 @@ class TestCustomTableConsistency:
         )
         assert nd == pytest.approx(mat.n, abs=2e-3)
         assert (nd - 1) / (nf - nc) == pytest.approx(mat.V, abs=1.0)
+
+
+class TestMaterialLookupHelp:
+    """Unknown names and out-of-band wavelengths point to what exists."""
+
+    def test_unknown_name_suggests_close_catalog_names(self):
+        with pytest.raises(NotImplementedError, match="Close catalog names: h-lak7a"):
+            Material("h-lak7")
+        with pytest.raises(NotImplementedError) as error:
+            Material("zzzz")
+        assert "Close catalog names" not in str(error.value)
+
+    def test_water_points_to_the_wide_band_entry(self):
+        with pytest.raises(ValueError, match="'h2o' covers"):
+            Material("water").ior(0.9)
+        h2o = Material("h2o")
+        assert tuple(h2o.wvln_range) == (0.182, 1.129)
+        # Daimon & Masumura (2007), distilled water at 20 C.
+        assert float(h2o.ior(0.5876)) == pytest.approx(1.3334, abs=2e-4)
+        assert float(h2o.ior(0.9)) == pytest.approx(1.3270, abs=5e-4)

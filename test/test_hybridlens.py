@@ -132,3 +132,17 @@ class TestHybridLensVis:
         path = os.path.join(test_output_dir, "test_hybridlens_layout.png")
         lens.draw_layout(save_name=path, dpi=100)
         assert os.path.exists(path)
+
+    def test_draw_layout_colours_mark_fields(
+        self, sample_hybridlens, test_output_dir, assert_layout_colours_mark_fields
+    ):
+        """Each colour is one field, traced at every RGB wavelength."""
+        lens = sample_hybridlens
+        assert_layout_colours_mark_fields(
+            lens.geolens,
+            "sample_point_source_2D",
+            lambda: lens.draw_layout(
+                save_name=os.path.join(test_output_dir, "hybrid_fields.png"), dpi=50
+            ),
+            lens.wvln_rgb,
+        )

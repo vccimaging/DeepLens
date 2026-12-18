@@ -84,6 +84,9 @@ SUBSTRATES = [
     ("znse", "ZnSe/nk/Connolly.yml", [], (0.6328000, 2.5934, 0.02)),
     ("si", "Si/nk/Salzberg.yml", ["silicon"], (2.0000000, 3.4487, 0.02)),
     ("ge", "Ge/nk/Burnett.yml", ["germanium"], (4.0000000, 4.0240, 0.05)),
+    # Distilled water at 20 C, 0.182-1.129 um (the MISC.AGF "water" fit stops
+    # at 0.7 um and keeps its name, since AGF entries take precedence).
+    ("h2o", "H2O/nk/Daimon-20.0C.yml", [], (0.5875618, 1.3330, 0.002)),
 ]
 
 SUPPORTED_FORMULAS = {1, 2, 3}

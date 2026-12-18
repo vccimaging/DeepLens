@@ -1,0 +1,6 @@
+{
+  "name": "deeplens",
+  "description": "Lens design, optimization and analysis with the DeepLens library, plus local MCP analysis tools.",
+  "homepage": "https://github.com/vccimaging/DeepLens",
+  "license": "Apache-2.0"
+}

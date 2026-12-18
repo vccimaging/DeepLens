@@ -1375,15 +1375,25 @@ SURF 0
         Saves lens info, focal length [mm], F-number, entrance pupil diameter,
         sensor radius/size [mm] and resolution, and all surfaces (each via
         `surf_dict`) with their per-surface spacing `d_next` [mm]. Numeric
-        values are rounded to 4 decimal places.
+        values are rounded to 4 decimal places. The focal length and F-number
+        are the lens's actual paraxial values, not a design target held in
+        `self.foclen`; loading ignores them.
 
         Args:
             filename (str, optional): Path for the output JSON file. Defaults to './test.json'.
         """
         data = {}
         data["info"] = self.lens_info if hasattr(self, "lens_info") else "None"
-        data["foclen"] = self.foclen
-        data["fnum"] = self.fnum
+        target = self.foclen
+        try:
+            self.calc_foclen()
+            foclen = self.efl
+        except ValueError:  # afocal: no paraxial focal length to report
+            foclen = target
+        finally:
+            self.foclen = target
+        data["foclen"] = foclen
+        data["fnum"] = foclen / (2 * float(self.entr_pupilr))
         data["primary_wvln"] = self.primary_wvln
         data["wvln_rgb"] = list(self.wvln_rgb)
         data["obj_depth"] = self.obj_depth

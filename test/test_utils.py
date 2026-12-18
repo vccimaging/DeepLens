@@ -2,6 +2,9 @@
 Tests for deeplens/utils.py - Utility functions.
 """
 
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 import torch
@@ -16,6 +19,31 @@ from deeplens.utils import (
     interp1d,
     normalize_ImageNet,
 )
+
+
+def test_opencv_is_only_required_when_exporting_video():
+    """Import DeepLens without OpenCV; video export still reports the missing import."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules['cv2'] = None
+from deeplens import GeoLens
+from deeplens.utils import create_video_from_images
+try:
+    create_video_from_images('unused', 'unused.mp4')
+except ModuleNotFoundError as error:
+    assert error.name == 'cv2'
+else:
+    raise AssertionError('Video export must require OpenCV')
+""",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 class TestInterp1d:

@@ -124,7 +124,7 @@ def test_fov_uses_first_crossing_or_last_surviving_field(
     lens.foclen, lens.r_sensor, lens.sensor_size = 10.0, 5.0, (8.0, 6.0)
     seen = {}
 
-    def sample(fov_x, fov_y, num_rays):
+    def sample(fov_x, fov_y, num_rays, **kwargs):
         fov = torch.tensor(fov_y, device=device_auto)
         seen["fov"] = fov
         t = (fov - fov[0]) / (fov[-1] - fov[0])
@@ -191,3 +191,53 @@ def test_spot_analysis_reports_lost_field_throughput(monkeypatch, device_auto):
     result = lens.analysis_spot()
     assert [field["throughput"] for field in result.values()] == [1.0, 0.5, 0.0]
     assert result["fov1.0"]["rms"] == 0.0
+
+
+def test_stopping_down_keeps_the_ray_traced_fov():
+    """With ray_aiming, wide fields of a stopped-down lens stay in the FoV."""
+    assert GeoLens().ray_aiming is False  # opt-in only
+    path = "datasets/lenses/camera/rf24mm_f1.8.json"
+    full = GeoLens(filename=path, device="cpu", dtype=torch.float64, ray_aiming=True)
+    lens = GeoLens(filename=path, device="cpu", dtype=torch.float64, ray_aiming=True)
+    lens.set_fnum(32.0)
+    lens.calc_fov()
+    # Without aiming, the paraxial bundles miss the stop and the FoV drops to ~70 deg.
+    assert math.degrees(2 * lens.rfov) == pytest.approx(
+        math.degrees(2 * full.rfov), abs=0.5
+    )
+
+    # The aimed full-field chief ray passes through the stop center.
+    fov_y = torch.tensor([[full.rfov]], dtype=torch.float64)
+    fov_x = torch.zeros_like(fov_y)
+    pupil_z = float(lens.entr_pupilz)
+    offset = lens._chief_ray_pupil_offset(fov_x, fov_y, pupil_z)
+    o = torch.cat((offset, torch.full_like(offset[..., :1], pupil_z)), -1)
+    d = torch.stack((torch.tan(fov_x), torch.tan(fov_y), torch.ones_like(fov_x)), -1)
+    ray = Ray(o, d, lens.primary_wvln, device="cpu")
+    ray.prop_to(-1.0)
+    ray, _ = lens.trace(ray, surf_range=range(0, lens.aper_idx))
+    ray.prop_to(lens.surf_d(lens.aper_idx))
+    assert ray.is_valid.all()
+    stop_r = lens.surfaces[lens.aper_idx].r
+    assert float(ray.o[..., :2].norm()) < 0.01 * stop_r
+
+
+def test_constraint_overrides_persist_and_presets_widen_to_the_lens(capsys):
+    """Overrides survive post_computation(); a preset maximum the lens exceeds widens."""
+    # The singlet's 3 mm sensor picks the cellphone preset (BFL <= 5 mm), but
+    # its BFL is about 38 mm.
+    lens = GeoLens("datasets/lenses/singlet/example1.json", dtype=torch.float64)
+    assert "bfl_max 5 ->" in capsys.readouterr().out
+    bfl_hi = lens.bound_extents()["bfl"][1]
+    assert lens.bfl_max == pytest.approx(1.1 * bfl_hi, rel=1e-3)
+    assert lens.widened_constraints["bfl_max"][0] == 5.0
+    _, envelope = lens.loss_bound()
+    assert float(envelope) == 0.0
+    assert lens.thick_center_min == 0.25  # minimums are never loosened
+
+    lens.init_constraints({"bfl_max": 50.0, "ttl_max": 60.0})
+    lens.refocus()
+    assert (lens.bfl_max, lens.ttl_max) == (50.0, 60.0)
+    assert "bfl_max" not in lens.widened_constraints
+    with pytest.raises(ValueError, match="Unknown constraint"):
+        lens.init_constraints({"bfl_maximum": 1.0})
