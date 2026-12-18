@@ -1365,7 +1365,7 @@ class TestCrossFormat:
     @pytest.mark.parametrize(
         "suffix, order, edge_sag, writable",
         [
-            (".zmx", 18, 1e-2, False),
+            (".zmx", 18, 1e-2, True),
             (".zmx", 18, 1e-9, True),
             (".seq", 18, 1e-2, True),
             (".seq", 22, 1e-2, False),
@@ -1374,7 +1374,7 @@ class TestCrossFormat:
     def test_high_order_term_is_written_or_refused(
         self, suffix, order, edge_sag, writable, lenses_dir, test_output_dir
     ):
-        """A term a format cannot hold raises unless it is round-off.
+        """Zemax uses XASPHERE beyond a16. CODE V cannot represent a22.
 
         Regression: Zemax EVENASPH stops at a16, and the writer dropped the
         a18 of every AutoLens asphere without a word, up to millimetres of
@@ -1407,7 +1407,10 @@ class TestCrossFormat:
                 write(str(path))
             return
         write(str(path))
+        if suffix == ".zmx":
+            assert "TYPE XASPHERE" in path.read_text()
         surf2 = GeoLens(filename=str(path)).surfaces[0]
+        assert torch.equal(getattr(surf2, f"ai{order}"), getattr(surf, f"ai{order}"))
         rho = torch.linspace(0.0, surf.r, 5).to(surf.c)
         assert torch.allclose(
             surf2.sag(rho, torch.zeros_like(rho)),

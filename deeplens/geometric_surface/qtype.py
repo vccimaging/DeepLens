@@ -32,7 +32,7 @@ Reference:
 import numpy as np
 import torch
 
-from .base_surface import EPSILON, Surface
+from .base_surface import EPSILON, Surface, curvature_from_dict
 
 
 def compute_qbfs_polynomials(u2, n_terms):
@@ -202,8 +202,8 @@ class QTypeFreeform(Surface):
     def init_from_dict(cls, surf_dict):
         """Construct a `QTypeFreeform` from a surface specification dictionary.
 
-        Accepts either `roc` (radius of curvature, converted to curvature
-        $c = 1 / roc$) or `c` directly. The keys `k`, `qm`, and `r_norm` are
+        The curvature comes from `curvature_from_dict`: the exact `c` unless
+        `roc` was edited away from it (zero or infinite `roc` means flat). The keys `k`, `qm`, and `r_norm` are
         optional and fall back to a conic with no Q departure.
 
         Args:
@@ -213,10 +213,7 @@ class QTypeFreeform(Surface):
         Returns:
             surface (QTypeFreeform): The constructed surface instance.
         """
-        if "roc" in surf_dict:
-            c = 1 / surf_dict["roc"]
-        else:
-            c = surf_dict["c"]
+        c = curvature_from_dict(surf_dict)
 
         return cls(
             r=surf_dict["r"],
@@ -525,9 +522,8 @@ class QTypeFreeform(Surface):
             "r": round(self.r, 4),
             "d_next": round(self.d_next.item(), 4),
             "(c)": round(self.c.item(), 6),
-            "roc": round(1 / self.c.item(), 4)
-            if abs(self.c.item()) > EPSILON
-            else float("inf"),
+            "c": self.c.item(),
+            "roc": 1 / self.c.item() if abs(self.c.item()) > EPSILON else float("inf"),
             "k": round(self.k.item(), 6),
             "r_norm": round(self.r_norm, 4),
             "qm": [],

@@ -21,7 +21,15 @@ import math
 
 import torch
 
-from ..geometric_surface import Aperture, Aspheric, Cubic, Plane, Spheric, ThinLens
+from ..geometric_surface import (
+    Aperture,
+    Aspheric,
+    Cubic,
+    Plane,
+    QTypeFreeform,
+    Spheric,
+    ThinLens,
+)
 from ..material import Material
 from ..phase_surface import Binary2Phase, Phase
 
@@ -155,7 +163,7 @@ class GeoLensIO:
     def read_lens_zmx(self, filename="./test.zmx"):
         """Load the lens from a Zemax .zmx sequential lens file.
 
-        Parses STANDARD and EVENASPH surfaces, square SQAP apertures, glasses,
+        Parses STANDARD, EVENASPH and XASPHERE surfaces, square SQAP apertures, glasses,
         field definitions (YFLN, in degrees), and entrance pupil settings
         (ENPD/FLOA; any other aperture type, e.g. FNUM, floats the pupil on
         the stop). Populates `self.surfaces`, `self.d_sensor` [mm],
@@ -217,8 +225,8 @@ class GeoLensIO:
                     continue
                 else:
                     key, value = stripped_line.split(maxsplit=1)
-                    if key == "PARM":
-                        new_key = "PARM" + value.split()[0]
+                    if key in {"PARM", "XDAT"}:
+                        new_key = key + value.split()[0]
                         new_value = value.split()[1]
                         surfs_dict[current_surf][new_key] = new_value
                     else:
@@ -259,7 +267,7 @@ class GeoLensIO:
         unsupported_surface_types = sorted(
             "<missing>" if surface_type is None else surface_type
             for surface_type in lens_surface_types
-            if surface_type not in {"STANDARD", "EVENASPH"}
+            if surface_type not in {"STANDARD", "EVENASPH", "XASPHERE"}
         )
         if unsupported_surface_types:
             raise NotImplementedError(
@@ -385,6 +393,35 @@ class GeoLensIO:
                         is_square=is_square,
                     )
 
+                elif surf_dict["TYPE"] == "XASPHERE":
+                    # XDAT: term count, normalization radius, then a2, a4, ...
+                    count = float(surf_dict.get("XDAT1", 0))
+                    norm = float(surf_dict.get("XDAT2", 1.0))
+                    if not math.isfinite(count) or count < 0 or not count.is_integer():
+                        raise ValueError(
+                            "XASPHERE term count must be a nonnegative integer."
+                        )
+                    if not math.isfinite(norm) or norm <= 0:
+                        raise ValueError(
+                            "XASPHERE normalization radius must be finite and positive."
+                        )
+                    terms = [
+                        float(surf_dict.get(f"XDAT{i + 3}", 0.0)) / norm ** (2 * i + 2)
+                        for i in range(int(count))
+                    ]
+                    if not all(math.isfinite(term) for term in terms):
+                        raise ValueError("XASPHERE coefficients must be finite.")
+                    s = Aspheric(
+                        c=surf_c,
+                        r=surf_r,
+                        d_next=d_next_tensor,
+                        k=surf_conic,
+                        ai=terms[1:],
+                        ai2=terms[0] if terms else None,
+                        mat2=mat2_name,
+                        is_square=is_square,
+                    )
+
                 else:
                     print(f"Surface type {surf_dict['TYPE']} not implemented.")
                     continue
@@ -403,7 +440,7 @@ class GeoLensIO:
     def write_lens_zmx(self, filename="./test.zmx"):
         """Write the lens to a Zemax .zmx sequential lens file.
 
-        Exports surfaces (STANDARD or EVENASPH), materials, field definitions
+        Exports surfaces (STANDARD, EVENASPH or XASPHERE), materials, field definitions
         (YFLN at 0, 0.707, and 0.99 of the effective half-FoV, in degrees),
         RGB wavelengths, and entrance-pupil settings in Zemax OpticStudio
         format. An extra image (sensor) surface is appended.
@@ -413,8 +450,7 @@ class GeoLensIO:
 
         Raises:
             NotImplementedError: If a surface is tilted, decentered or has no
-                Zemax form, or if an aspheric term above a16 (EVENASPH stops
-                at PARM 8) adds more than 1e-6 mm of sag at its semi-aperture.
+                Zemax form.
         """
         lens_zmx_str = ""
         if self.float_enpd:
@@ -1245,6 +1281,9 @@ SURF 0
 
                 elif surf_dict["type"] == "Plane":
                     s = Plane.init_from_dict(surf_dict)
+
+                elif surf_dict["type"] == "QTypeFreeform":
+                    s = QTypeFreeform.init_from_dict(surf_dict)
 
                 # elif surf_dict["type"] == "PolyEven":
                 #     s = PolyEven.init_from_dict(surf_dict)

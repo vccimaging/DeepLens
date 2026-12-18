@@ -18,7 +18,7 @@ Reference:
 
 import torch
 
-from .base_surface import EPSILON, Surface
+from .base_surface import EPSILON, Surface, curvature_from_dict
 
 
 class Aspheric(Surface):
@@ -119,8 +119,8 @@ class Aspheric(Surface):
     def init_from_dict(cls, surf_dict):
         """Create an aspheric surface from a serialized dict.
 
-        The base curvature is read from `roc` (radius of curvature [mm],
-        converted to `c = 1/roc`) when present, otherwise from `c` [1/mm].
+        The base curvature comes from `curvature_from_dict`: the exact `c`
+        [1/mm] unless `roc` [mm] was edited away from it (`roc == 0` means flat).
         For legacy data where `use_ai2` is True (or absent), the first
         element of `ai` is interpreted as the 2nd-order coefficient `a2`
         and the rest as `[a4, a6, a8, ...]`.
@@ -133,13 +133,7 @@ class Aspheric(Surface):
         Returns:
             surface (Aspheric): The reconstructed aspheric surface.
         """
-        if "roc" in surf_dict:
-            if surf_dict["roc"] != 0:
-                c = 1 / surf_dict["roc"]
-            else:
-                c = 0.0
-        else:
-            c = surf_dict["c"]
+        c = curvature_from_dict(surf_dict)
 
         ai = surf_dict.get("ai", [])
         ai2_val = None
@@ -467,6 +461,7 @@ class Aspheric(Surface):
             "type": "Aspheric",
             "r": self.r,
             "(c)": c_value,
+            "c": c_value,
             "roc": 0.0 if c_value == 0.0 else 1.0 / c_value,
             "d_next": self.d_next.item(),
             "k": self.k.item(),
@@ -499,7 +494,7 @@ class Aspheric(Surface):
 
         Args:
             orders (Container[int]): The ρ orders the export can write, e.g.
-                `range(2, 18, 2)` for Zemax EVENASPH (a2 to a16).
+                `range(4, 22, 2)` for CODE V (a4 to a20).
             fmt (str): The export format, for the error message.
             where (str): The surface, for the error message.
 
@@ -522,15 +517,17 @@ class Aspheric(Surface):
                     f"a{order} = {a:.6g} of {where}: it adds {sag:.3g} mm of "
                     f"sag at r = {self.r} mm, above the 1e-6 mm that may be "
                     "dropped. JSON keeps every term, Code V .seq keeps a4 to "
-                    "a20, and Zemax .zmx keeps a2 to a16."
+                    "a20, and Zemax XASPHERE keeps a2 to a480."
                 )
 
     def zmx_str(self, surf_idx, d_next):
         """Return the Zemax (.zmx) text block for this surface.
 
-        Emits an `EVENASPH` surface. PARM 1 holds the legacy 2nd-order
-        coefficient `a2`, and PARM 2 onward hold `a4, a6, a8, ...`, padded
-        with zeros up to PARM 8 (a16), the last term EVENASPH has.
+        Emits `EVENASPH` when the series ends by a16: PARM 1 holds the legacy
+        2nd-order coefficient `a2`, and PARM 2 onward hold `a4, a6, a8, ...`,
+        padded with zeros up to PARM 8 (a16). A longer series is written as
+        `XASPHERE`: XDAT 1 is the term count, XDAT 2 a normalization radius
+        of 1, and XDAT 3 onward `a2, a4, ...`.
 
         Args:
             surf_idx (int): Surface index in the Zemax file.
@@ -540,53 +537,32 @@ class Aspheric(Surface):
             zmx_str (str): Multi-line Zemax surface description.
 
         Raises:
-            NotImplementedError: If a term above a16 (an AutoLens asphere has
-                a18) adds more than 1e-6 mm of sag at the semi-aperture.
+            NotImplementedError: If the surface is tilted or decentered.
         """
-        # EVENASPH holds any base curvature, a flat one included, with or
-        # without polynomial terms, but nothing above PARM 8.
-        self._check_export_orders(range(2, 18, 2), "Zemax", f"SURF {surf_idx}")
-
         # Collect absolute ai values, PARM 1 = a2, PARM 2+ = a4, a6, ...
         abs_ai = [self.ai2.item() if self.ai2 is not None else 0.0]
         for i in range(self.ai_degree):
             abs_ai.append(getattr(self, f"ai{2 * (i + 2)}").item())
 
-        # Pad with zeros for Zemax PARM format (needs 8 PARMs for a2–a16)
-        while len(abs_ai) < 8:
-            abs_ai.append(0.0)
-
-        if self.mat2.get_name() == "air":
-            zmx_str = f"""SURF {surf_idx}
-    TYPE EVENASPH
-    CURV {self.c.item()}
-    DISZ {d_next.item()}
-{self._zmx_aperture(surf_idx)}
-    CONI {self.k}
-    PARM 1 {abs_ai[0]}
-    PARM 2 {abs_ai[1]}
-    PARM 3 {abs_ai[2]}
-    PARM 4 {abs_ai[3]}
-    PARM 5 {abs_ai[4]}
-    PARM 6 {abs_ai[5]}
-    PARM 7 {abs_ai[6]}
-    PARM 8 {abs_ai[7]}
-"""
+        # EVENASPH has eight terms; preserve longer series with XASPHERE.
+        if len(abs_ai) > 8:
+            surface_type = "XASPHERE"
+            terms = [f"XDAT 1 {len(abs_ai)}", "XDAT 2 1.0"]
+            terms += [f"XDAT {i + 3} {a}" for i, a in enumerate(abs_ai)]
         else:
-            zmx_str = f"""SURF {surf_idx}
-    TYPE EVENASPH
+            surface_type = "EVENASPH"
+            abs_ai += [0.0] * (8 - len(abs_ai))
+            terms = [f"PARM {i + 1} {a}" for i, a in enumerate(abs_ai)]
+        terms = "".join(f"    {line}\n" for line in terms)
+        glass = (
+            ""
+            if self.mat2.get_name() == "air"
+            else f"    GLAS {self.mat2.zmx_glass()}\n"
+        )
+        return f"""SURF {surf_idx}
+    TYPE {surface_type}
     CURV {self.c.item()}
     DISZ {d_next.item()}
-    GLAS {self.mat2.zmx_glass()}
-{self._zmx_aperture(surf_idx)}
-    CONI {self.k}
-    PARM 1 {abs_ai[0]}
-    PARM 2 {abs_ai[1]}
-    PARM 3 {abs_ai[2]}
-    PARM 4 {abs_ai[3]}
-    PARM 5 {abs_ai[4]}
-    PARM 6 {abs_ai[5]}
-    PARM 7 {abs_ai[6]}
-    PARM 8 {abs_ai[7]}
-"""
-        return zmx_str
+{glass}{self._zmx_aperture(surf_idx)}
+    CONI {self.k.item()}
+{terms}"""
