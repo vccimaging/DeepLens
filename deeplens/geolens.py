@@ -21,6 +21,7 @@ from .config import (
     DEFAULT_WAVE,
     DEPTH,
     EPSILON,
+    INFINITY_DISTANCE,
     SPP_CALC,
     SPP_PSF,
     WAVE_RGB,
@@ -91,6 +92,7 @@ class GeoLens(
         primary_wvln=DEFAULT_WAVE,
         wvln_rgb=WAVE_RGB,
         obj_depth=DEPTH,
+        ray_aiming=False,
     ):
         """Initialize a refractive lens.
 
@@ -111,7 +113,15 @@ class GeoLens(
             obj_depth (float, optional): Default object depth [mm], used
                 when a method is called without an explicit ``depth``.
                 Defaults to ``DEPTH``.
+            ray_aiming (bool, optional): Aim collimated off-axis bundles at
+                each field's real chief ray in `sample_from_fov` and
+                `calc_fov`. Set it for wide-angle lenses with a small stop,
+                where pupil aberration otherwise makes wide fields miss the
+                stop and shrinks the reported FoV. After changing it on a
+                loaded lens, call `post_computation()`. Point-source sampling
+                (`sample_from_points`) is never aimed. Defaults to False.
         """
+        self.ray_aiming = ray_aiming
         super().__init__(
             device=device,
             dtype=dtype,
@@ -166,7 +176,9 @@ class GeoLens(
             primary_wvln=self.primary_wvln,
             wvln_rgb=self.wvln_rgb,
             obj_depth=self.obj_depth,
+            ray_aiming=self.ray_aiming,
         )
+        candidate.constraint_overrides = dict(getattr(self, "constraint_overrides", {}))
         parser(candidate, filename)
         candidate.create_dummy_sensor()
         # JSON already supplies the complete sensor geometry. Sequential files
@@ -456,6 +468,7 @@ class GeoLens(
         wvln=None,
         entrance_pupil=True,
         scale_pupil=1.0,
+        ray_aiming=None,
     ):
         """Sample rays from object space at given field angles.
 
@@ -470,14 +483,20 @@ class GeoLens(
         Args:
             fov_x (float or list): Field angle(s) in the xz plane (degrees).
             fov_y (float or list): Field angle(s) in the yz plane (degrees).
-            depth (float): Object distance in mm. ``float('inf')`` for
-                collimated rays, finite for point-source rays.
+            depth (float): Object depth in mm. Infinity or a depth at or
+                beyond -1e9 mm gives collimated rays.
             num_rays (int): Number of rays per field point.
             wvln (float): Wavelength in µm. When ``None`` (default), falls
                 back to ``self.primary_wvln``.
             entrance_pupil (bool): If True, sample on entrance pupil;
                 otherwise on surface 0. Default: True.
             scale_pupil (float): Scale factor for pupil radius.
+            ray_aiming (bool or None): For collimated rays on the entrance
+                pupil, center each field's bundle on its real chief ray (see
+                `_chief_ray_pupil_offset`) instead of on the on-axis pupil.
+                Pupil aberration otherwise makes wide-field bundles miss a
+                small stop. None (default) uses the lens's `ray_aiming`
+                setting, which is False unless the user sets it.
 
         Returns:
             rays (Ray): Rays with shape ``[..., num_rays, 3]``, where leading dims
@@ -501,52 +520,133 @@ class GeoLens(
         )
         fov_x_grid, fov_y_grid = torch.meshgrid(fov_x_rad, fov_y_rad, indexing="xy")
 
-        if depth == float("inf"):
-            # Collimated rays: origins on pupil, uniform direction per field
-            if entrance_pupil:
-                pupilz, pupilr = self.get_entrance_pupil()
-            else:
-                pupilz, pupilr = self.surf_d(0).item(), self.surfaces[0].r
-            pupilr *= scale_pupil
-            ray_o = self.sample_circle(
-                r=pupilr, z=pupilz, shape=[len(fov_y), len(fov_x), num_rays]
+        if x_scalar:
+            fov_x_grid, fov_y_grid = fov_x_grid.squeeze(1), fov_y_grid.squeeze(1)
+        if y_scalar:
+            fov_x_grid, fov_y_grid = fov_x_grid.squeeze(0), fov_y_grid.squeeze(0)
+        if depth == float("inf") or depth <= -INFINITY_DISTANCE:
+            return self._sample_collimated(
+                fov_x_grid,
+                fov_y_grid,
+                num_rays,
+                wvln,
+                entrance_pupil,
+                scale_pupil,
+                ray_aiming,
             )
-            dx = torch.tan(fov_x_grid).unsqueeze(-1).expand_as(ray_o[..., 0])
-            dy = torch.tan(fov_y_grid).unsqueeze(-1).expand_as(ray_o[..., 1])
-            dz = torch.ones_like(ray_o[..., 2])
-            ray_d = torch.stack((dx, dy, dz), dim=-1)
 
-            if x_scalar:
-                ray_o = ray_o.squeeze(1)
-                ray_d = ray_d.squeeze(1)
-            if y_scalar:
-                ray_o = ray_o.squeeze(0)
-                ray_d = ray_d.squeeze(0)
+        x = torch.tan(fov_x_grid) * depth
+        y = torch.tan(fov_y_grid) * depth
+        return self.sample_from_points(
+            points=torch.stack((x, y, torch.full_like(x, depth)), dim=-1),
+            num_rays=num_rays,
+            wvln=wvln,
+            entrance_pupil=entrance_pupil,
+            scale_pupil=scale_pupil,
+        )
 
-            rays = Ray(ray_o, ray_d, wvln, device=self.device)
-            rays.prop_to(-1.0)
+    @torch.no_grad()
+    def _sample_collimated(
+        self,
+        fov_x,
+        fov_y,
+        num_rays,
+        wvln,
+        entrance_pupil=True,
+        scale_pupil=1.0,
+        ray_aiming=None,
+    ):
+        """Trace paired field angles in radians to the launch plane at z=-1 mm.
 
+        Each pair yields a parallel bundle with shape `(*fov_x.shape, num_rays, 3)`.
+        Starting at the pupil avoids subtracting large object-space coordinates.
+        """
+        if entrance_pupil:
+            pupilz, pupilr = self.get_entrance_pupil()
         else:
-            # Point-source rays: origin at object point, fan toward pupil
-            x = torch.tan(fov_x_grid) * depth
-            y = torch.tan(fov_y_grid) * depth
-            z = torch.full_like(x, depth)
-            points = torch.stack((x, y, z), dim=-1)
-
-            if x_scalar:
-                points = points.squeeze(-2)
-            if y_scalar:
-                points = points.squeeze(0)
-
-            rays = self.sample_from_points(
-                points=points,
-                num_rays=num_rays,
-                wvln=wvln,
-                entrance_pupil=entrance_pupil,
-                scale_pupil=scale_pupil,
-            )
-
+            pupilz, pupilr = self.surf_d(0).item(), self.surfaces[0].r
+        ray_o = self.sample_circle(
+            r=pupilr * scale_pupil, z=pupilz, shape=(*fov_x.shape, num_rays)
+        )
+        if ray_aiming is None:
+            ray_aiming = self.ray_aiming
+        if ray_aiming and entrance_pupil:
+            offset = self._chief_ray_pupil_offset(fov_x, fov_y, pupilz)
+            ray_o[..., :2] += offset.unsqueeze(-2)
+        direction = torch.stack(
+            (fov_x.tan(), fov_y.tan(), torch.ones_like(fov_x)), dim=-1
+        )
+        rays = Ray(
+            ray_o, direction.unsqueeze(-2).expand_as(ray_o), wvln, device=self.device
+        )
+        rays.prop_to(-1.0)
         return rays
+
+    @torch.no_grad()
+    def _chief_ray_pupil_offset(self, fov_x, fov_y, pupilz, num_fan=257):
+        """Entrance-pupil-plane offset of the real chief ray for each field.
+
+        Paraxial sampling centers every collimated bundle on the on-axis
+        entrance pupil. Pupil aberration moves the real chief ray, so at wide
+        fields a small stop can block the whole bundle. For each field this
+        traces a fan of rays across surface 0, along the field direction, up
+        to the stop, and interpolates where the ray height at the stop crosses
+        zero; the crossing nearest the on-axis pupil center wins. Fields with
+        no crossing, and lenses whose stop is surface 0, keep a zero offset.
+
+        Args:
+            fov_x (torch.Tensor): Field angles in the xz plane [rad].
+            fov_y (torch.Tensor): Field angles in the yz plane [rad], same
+                shape as `fov_x`.
+            pupilz (float): Entrance pupil plane position [mm].
+            num_fan (int, optional): Fan rays per field. Defaults to 257.
+
+        Returns:
+            offset (torch.Tensor): xy offsets [mm] on the pupil plane, shape
+                ``fov_x.shape + (2,)``.
+        """
+        offset = torch.zeros(*fov_x.shape, 2, device=self.device, dtype=self.dtype)
+        if not self.aper_idx:
+            return offset
+        tx, ty = torch.tan(fov_x), torch.tan(fov_y)
+        t = torch.sqrt(tx**2 + ty**2)
+        on_axis = t <= EPSILON
+        ux = torch.where(on_axis, torch.ones_like(t), tx / t.clamp_min(EPSILON))
+        uy = torch.where(on_axis, torch.zeros_like(t), ty / t.clamp_min(EPSILON))
+
+        # Fan across surface 0 along the field direction; z = 0 is surface 0.
+        r0 = self.surfaces[0].r
+        a = torch.linspace(-r0, r0, num_fan, device=self.device, dtype=self.dtype)
+        a = a.expand(*t.shape, num_fan)
+        o = torch.stack((a * ux[..., None], a * uy[..., None], torch.zeros_like(a)), -1)
+        d = torch.stack((tx, ty, torch.ones_like(tx)), -1)[..., None, :].expand_as(o)
+        ray = Ray(o, d, self.primary_wvln, device=self.device)
+        ray.prop_to(-1.0)
+        ray, _ = self.trace(ray, surf_range=range(0, self.aper_idx))
+        ray.prop_to(self.surf_d(self.aper_idx))
+        height = ray.o[..., 0] * ux[..., None] + ray.o[..., 1] * uy[..., None]
+        # Each fan ray's position on the pupil plane, along the field direction.
+        pupil_pos = a + pupilz * t[..., None]
+
+        flat = offset.view(-1, 2)
+        for i, (h, s, valid) in enumerate(
+            zip(
+                height.reshape(-1, num_fan),
+                pupil_pos.reshape(-1, num_fan),
+                (ray.is_valid > 0).reshape(-1, num_fan),
+            )
+        ):
+            h, s = h[valid], s[valid]
+            if on_axis.reshape(-1)[i] or h.numel() < 2:
+                continue
+            k = torch.nonzero((h[:-1] <= 0) != (h[1:] <= 0)).flatten()
+            if k.numel() == 0:
+                continue
+            crossing = s[k] - h[k] * (s[k + 1] - s[k]) / (h[k + 1] - h[k])
+            best = crossing[crossing.abs().argmin()]
+            flat[i, 0] = best * ux.reshape(-1)[i]
+            flat[i, 1] = best * uy.reshape(-1)[i]
+        return offset
 
     def sample_circle(self, r, z, shape=[16, 16, 512]):
         """Sample points uniformly inside a circle on a constant-z plane.
@@ -1048,6 +1148,8 @@ class GeoLens(
             0.0, fov_hi, num_fov, device=self.device, dtype=self.dtype
         )
 
+        # With `self.ray_aiming`, each field is aimed at the stop; without it,
+        # wide fields of a stopped-down lens can miss the stop and shrink the FoV.
         ray = self.sample_from_fov(fov_x=0.0, fov_y=fov_samples.tolist(), num_rays=256)
         ray = self.trace2sensor(ray)
 

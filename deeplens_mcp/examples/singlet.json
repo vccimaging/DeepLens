@@ -1,0 +1,12 @@
+{
+  "info": "Synthetic biconvex BK7 singlet for learning DeepLens; not a manufactured lens",
+  "r_sensor": 3.0,
+  "sensor_res": [512, 512],
+  "primary_wvln": 0.587,
+  "wvln_rgb": [0.656, 0.587, 0.486],
+  "obj_depth": -20000.0,
+  "surfaces": [
+    {"type": "Spheric", "r": 5.0, "roc": 40.0, "d_next": 3.0, "mat2": "bk7"},
+    {"type": "Spheric", "r": 5.0, "roc": -40.0, "d_next": 37.7, "mat2": "air"}
+  ]
+}

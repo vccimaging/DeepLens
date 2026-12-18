@@ -531,7 +531,9 @@ class HybridLens(Lens):
         Renders the refractive elements via `GeoLens.draw_lens_2d`, traces rays
         at three field angles (on-axis, 0.707x, 0.99x full field), and overlays
         concentric arcs between the DOE and sensor to illustrate the
-        wave-propagation region.
+        wave-propagation region. Colours mark fields (red on-axis, green mid,
+        blue edge); each field is traced at every wavelength in `wvln_rgb`, and
+        its arcs follow the primary-wavelength rays.
 
         Args:
             save_name (str, optional): File path to save the figure (used only
@@ -575,22 +577,32 @@ class HybridLens(Lens):
         num_rays = 11
         arc_half_angle = 20
         for i, view in enumerate(views):
-            # Draw ray tracing
+            # Draw ray tracing: colours mark fields, as in GeoLens.draw_layout, and
+            # each field is traced at every RGB wavelength.
+            for wvln in self.wvln_rgb:
+                ray = geolens.sample_point_source_2D(
+                    depth=depth,
+                    fov=view,
+                    num_rays=num_rays,
+                    entrance_pupil=True,
+                    wvln=wvln,
+                )
+                ray.prop_to(-1.0)
+                _, ray_o_record = geolens.trace(ray=ray, record=True)
+                ax, fig = geolens.draw_ray_2d(
+                    ray_o_record, ax=ax, fig=fig, color=color_list[i]
+                )
+
+            # Draw wave propagation, centred on the primary-wavelength rays
             ray = geolens.sample_point_source_2D(
                 depth=depth,
                 fov=view,
                 num_rays=num_rays,
                 entrance_pupil=True,
-                wvln=self.wvln_rgb[2 - i],
+                wvln=self.primary_wvln,
             )
             ray.prop_to(-1.0)
-
-            ray, ray_o_record = geolens.trace(ray=ray, record=True)
-            ax, fig = geolens.draw_ray_2d(
-                ray_o_record, ax=ax, fig=fig, color=color_list[i]
-            )
-
-            # Draw wave propagation
+            ray, _ = geolens.trace(ray=ray)
             # Calculate ray center for wave propagation visualization
             ray_center_doe = (
                 ((ray.o * ray.is_valid.unsqueeze(-1)).sum(dim=0) / ray.is_valid.sum())

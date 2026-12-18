@@ -23,6 +23,7 @@ Functions:
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from matplotlib.lines import Line2D
 
 from ..light import Ray
 
@@ -177,13 +178,18 @@ class GeoLensVis:
         focal length, F-number, FoV, IMGH, RGB wavelengths, and a second line
         with per-FoV RMS spot radii from ``analysis_spot()``.
 
+        As in Zemax's default layout, ray colours mark fields, not wavelengths:
+        red is on-axis, green mid-field, and blue the edge (0.99 of the
+        half-diagonal FoV), with a legend giving each field's half-angle. Each
+        field is traced at every wavelength in ``wvln_rgb``.
+
         Args:
             filename (str): Output filename.
             depth (float, optional): Object distance for ray tracing [mm]. Use ``float('inf')``
                 for collimated input. Defaults to ``float('inf')``.
             zmx_format (bool, optional): If True, draw surfaces in Zemax style. Defaults to True.
-            multi_plot (bool, optional): If True, create one sub-plot per wavelength.
-                Defaults to False.
+            multi_plot (bool, optional): If True, create one sub-plot per wavelength,
+                titled with that wavelength. Defaults to False.
             lens_title (str or None, optional): Title string. If None, auto-generated. Defaults to None.
             show (bool, optional): If True, display the figure interactively instead of
                 saving. Defaults to False.
@@ -225,54 +231,38 @@ class GeoLensVis:
             line2 = f"RMS spot: 0.0FoV={rms0:.2f}\u03bcm  0.5FoV={rms5:.2f}\u03bcm  1.0FoV={rms10:.2f}\u03bcm"
             lens_title = f"{line1}\n{line2}"
 
-        # Draw lens layout
+        # Draw lens layout. As in Zemax's default layout, colours mark fields
+        # (on-axis, mid, edge) and every field is traced at each RGB wavelength.
         colors_list = ["#CC0000", "#006600", "#0066CC"]
         rfov_deg = float(np.rad2deg(self.rfov))
         fov_ls = np.linspace(0, rfov_deg * 0.99, num=num_views)
+        field_legend = [
+            Line2D([], [], color=color, linewidth=0.8, label=f"{fov:.1f}°")
+            for color, fov in zip(colors_list, fov_ls)
+        ]
 
         if not multi_plot:
             ax, fig = self.draw_lens_2d(zmx_format=zmx_format)
             fig.suptitle(lens_title, fontsize=10, fontfamily="Nimbus Sans")
-            for i, fov in enumerate(fov_ls):
-                # Sample rays, shape (num_rays, 3)
-                if depth == float("inf"):
-                    ray = self.sample_parallel_2D(
-                        fov=fov,
-                        wvln=self.wvln_rgb[2 - i],
-                        num_rays=num_rays,
-                        depth=-1.0,
-                        plane="sagittal",
-                    )
-                else:
-                    ray = self.sample_point_source_2D(
-                        fov=fov,
-                        depth=depth,
-                        num_rays=num_rays,
-                        wvln=self.wvln_rgb[2 - i],
-                    )
-                    ray.prop_to(-1.0)
-
-                # Trace rays to sensor and plot ray paths
-                _, ray_o_record = self.trace2sensor(ray=ray, record=True)
-                ax, fig = self.draw_ray_2d(
-                    ray_o_record, ax=ax, fig=fig, color=colors_list[i]
-                )
-
-            ax.axis("off")
-
+            panels = [(ax, self.wvln_rgb)]
         else:
             fig, axs = plt.subplots(1, 3, figsize=(15, 5))
             fig.suptitle(lens_title, fontsize=10, fontfamily="Nimbus Sans")
-            for i, wvln in enumerate(self.wvln_rgb):
-                ax = axs[i]
+            panels = [(ax, [wvln]) for ax, wvln in zip(axs, self.wvln_rgb)]
+
+        for ax, wvlns in panels:
+            if multi_plot:
                 ax, fig = self.draw_lens_2d(ax=ax, fig=fig, zmx_format=zmx_format)
-                for fov in fov_ls:
+                ax.set_title(f"{wvlns[0] * 1000:.0f} nm", fontsize=9)
+            for color, fov in zip(colors_list, fov_ls):
+                for wvln in wvlns:
                     # Sample rays, shape (num_rays, 3)
                     if depth == float("inf"):
                         ray = self.sample_parallel_2D(
                             fov=fov,
-                            num_rays=num_rays,
                             wvln=wvln,
+                            num_rays=num_rays,
+                            depth=-1.0,
                             plane="sagittal",
                         )
                     else:
@@ -282,13 +272,22 @@ class GeoLensVis:
                             num_rays=num_rays,
                             wvln=wvln,
                         )
+                        ray.prop_to(-1.0)
 
                     # Trace rays to sensor and plot ray paths
-                    ray_out, ray_o_record = self.trace2sensor(ray=ray, record=True)
+                    _, ray_o_record = self.trace2sensor(ray=ray, record=True)
                     ax, fig = self.draw_ray_2d(
-                        ray_o_record, ax=ax, fig=fig, color=colors_list[i]
+                        ray_o_record, ax=ax, fig=fig, color=color
                     )
-                    ax.axis("off")
+            ax.legend(
+                handles=field_legend,
+                title="Field",
+                loc="best",
+                fontsize=7,
+                title_fontsize=7,
+                frameon=False,
+            )
+            ax.axis("off")
 
         # Let an internal caller (e.g. create_barrier) keep drawing on the same
         # axes instead of saving and closing the figure here.
@@ -340,8 +339,9 @@ class GeoLensVis:
         for i, s in enumerate(self.surfaces):
             s.draw_widget(ax, d=self.surf_d(i).item())
 
-        # Connect two surfaces
-        for i in range(len(self.surfaces)):
+        # Connect two surfaces. The last surface's mat2 is the medium before
+        # the sensor (non-air for immersion), with no next surface to join.
+        for i in range(len(self.surfaces) - 1):
             if self.surfaces[i].mat2.n > 1.1:
                 s_prev = self.surfaces[i]
                 s = self.surfaces[i + 1]

@@ -12,6 +12,7 @@ n/V) for glasses, plastics and substrate crystals, plus readers for Zemax AGF
 and custom material files.
 """
 
+import difflib
 import json
 import math
 import os
@@ -135,6 +136,18 @@ RII_data.setdefault("INTERP", {})
 # A variant grade with its base grade's nd/Vd resolves to the base formula.
 for _alias, _base in CUSTOM_data.get("ALIAS_TABLE", {}).items():
     RII_data["FORMULA"][_alias] = RII_data["FORMULA"][_base]
+
+# Catalog names whose bundled fit covers a narrow band, and an entry measured
+# over a wider one (named in the out-of-range error, never substituted).
+WIDER_BAND = {"water": "h2o"}
+
+
+def known_material_names():
+    """Return every material name the catalogs define, lowercase."""
+    names = {"air", *MATERIAL_data, *RII_data["FORMULA"], *RII_data["INTERP"]}
+    for table in ("MATERIAL_TABLE", "SELLMEIER_TABLE", "SCHOTT_TABLE", "INTERP_TABLE"):
+        names.update(CUSTOM_data.get(table, {}))
+    return names
 
 
 # ===========================================
@@ -334,7 +347,11 @@ class Material(DeepObj):
             self.load_interp_table(RII_data["INTERP"][self.name])
 
         else:
-            raise NotImplementedError(f"Material {self.name} not implemented.")
+            close = difflib.get_close_matches(
+                self.name, sorted(known_material_names()), n=5, cutoff=0.7
+            )
+            hint = f" Close catalog names: {', '.join(close)}." if close else ""
+            raise NotImplementedError(f"Material {self.name} not implemented.{hint}")
 
     def load_interp_table(self, mat_data):
         """Set up a tabulated-index (`"interp"`) material from a data table.
@@ -621,9 +638,16 @@ class Material(DeepObj):
         if self.wvln_range is not None:
             wmin, wmax = (float(value) for value in self.wvln_range)
             if values[0] < wmin or values[-1] > wmax:
+                wider = WIDER_BAND.get(self.name)
+                hint = (
+                    f" {wider!r} covers {list(Material(wider).wvln_range)} µm."
+                    if wider
+                    else ""
+                )
                 raise ValueError(
                     f"Material {self.name!r} is valid only for wavelengths in "
                     f"[{wmin}, {wmax}] µm; received [{values[0]}, {values[-1]}] µm."
+                    + hint
                 )
 
         if wvln.numel() == 1 and not wvln.requires_grad:

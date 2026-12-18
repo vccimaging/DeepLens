@@ -621,6 +621,21 @@ class TestGeoLensVisualization:
 
         assert os.path.exists(save_path)
 
+    def test_geolens_draw_layout_colours_mark_fields(
+        self, sample_cellphone_lens, test_output_dir, assert_layout_colours_mark_fields
+    ):
+        """Each colour is one field, traced at every RGB wavelength (Zemax default)."""
+        lens = sample_cellphone_lens
+        assert_layout_colours_mark_fields(
+            lens,
+            "sample_parallel_2D",
+            lambda: lens.draw_layout(
+                filename=os.path.join(test_output_dir, "layout_fields.png"),
+                lens_title="fields",
+            ),
+            lens.wvln_rgb,
+        )
+
     def test_geolens_analysis(self, sample_cellphone_lens, test_output_dir):
         """Should run lens analysis."""
         lens = sample_cellphone_lens

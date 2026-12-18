@@ -1426,16 +1426,25 @@ SURF 0
 
         Saves lens info, focal length [mm], F-number, entrance pupil diameter,
         sensor radius/size [mm] and resolution, and all surfaces (each via
-        `surf_dict`) with their per-surface spacing `d_next` [mm]. Numeric
-        values are rounded to 4 decimal places.
+        `surf_dict`) with their per-surface spacing `d_next` [mm]. The header
+        uses the paraxial focal length and the measured entrance pupil. Validate
+        all numbers before opening the destination to protect prior checkpoints.
 
         Args:
             filename (str, optional): Path for the output JSON file. Defaults to './test.json'.
         """
         data = {}
         data["info"] = self.lens_info if hasattr(self, "lens_info") else "None"
-        data["foclen"] = self.foclen
-        data["fnum"] = self.fnum
+        target = self.foclen
+        try:
+            self.calc_foclen()
+            foclen = self.efl
+        except ValueError:  # afocal: no paraxial focal length to report
+            foclen = target
+        finally:
+            self.foclen = target
+        data["foclen"] = foclen
+        data["fnum"] = foclen / (2 * float(self.entr_pupilr))
         data["primary_wvln"] = self.primary_wvln
         data["wvln_rgb"] = list(self.wvln_rgb)
         data["obj_depth"] = self.obj_depth
@@ -1455,6 +1464,7 @@ SURF 0
 
             data["surfaces"].append(surf_dict)
 
-        with open(filename, "w") as f:
-            json.dump(data, f, indent=4)
+        payload = json.dumps(data, indent=4, allow_nan=False)
+        with open(filename, "w", encoding="utf-8") as f:
+            f.write(payload)
         print(f"Lens written to {filename}")

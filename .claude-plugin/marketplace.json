@@ -1,0 +1,11 @@
+{
+  "name": "deeplens",
+  "owner": { "name": "vccimaging" },
+  "plugins": [
+    {
+      "name": "deeplens",
+      "source": "./plugins/deeplens",
+      "description": "Lens design, optimization and analysis with the DeepLens library, plus local MCP analysis tools."
+    }
+  ]
+}
