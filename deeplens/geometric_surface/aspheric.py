@@ -397,17 +397,27 @@ class Aspheric(Surface):
         seed where there is no bracket. The final Newton step differentiates
         the intersection on the selected branch.
         """
-        # If |dz| exceeds |dxy| times the maximum sag slope, sag - z is
-        # monotone along the ray. Bound the polynomial by its absolute terms.
+        # Each signed radial slope term is monotone in the real conic
+        # domain. Bound it on each annulus by its two endpoints, then sum
+        # the bounds. This retains cancellation on ordinary aspheres.
         c, k = self._get_curvature_params()
         r = self.r
         conic = (1 + k) * c.square()
-        slope = c.abs() * r / (1 - conic * r**2).clamp_min(0).sqrt()
+        rho = torch.linspace(0, r, 257, device=c.device, dtype=c.dtype)
+        terms = [c * rho / (1 - conic * rho.square()).clamp_min(0).sqrt()]
         if self.ai2 is not None:
-            slope = slope + 2 * self.ai2.abs() * r
+            terms.append(2 * self.ai2 * rho)
         for i in range(self.ai_degree):
             order = 4 + 2 * i
-            slope = slope + order * getattr(self, f"ai{order}").abs() * r ** (order - 1)
+            terms.append(order * getattr(self, f"ai{order}") * rho ** (order - 1))
+        left, right = torch.stack(terms).unfold(-1, 2, 1).unbind(-1)
+        lower = torch.minimum(left, right).sum(dim=0)
+        upper = torch.maximum(left, right).sum(dim=0)
+        slope = (
+            torch.maximum(-lower, upper)
+            .amax()
+            .nan_to_num(nan=float("inf"), posinf=float("inf"))
+        )
 
         o = ray.o.reshape(-1, 3)
         d = ray.d.reshape(-1, 3)
@@ -425,8 +435,8 @@ class Aspheric(Surface):
         radius_sq = conic.clamp_min(0).reciprocal().clamp_max(r**2)
         fraction = torch.linspace(0, 1, 13, device=d.device, dtype=d.dtype)
         result = t.clone()
-        # Limit the temporary sample grid to about 213k points per chunk.
-        for idx in indices.split(16384):
+        # Bound the scan grid while avoiding small GPU launches.
+        for idx in indices.split(131072):
             origin = o[idx]
             direction = d[idx]
             a = transverse_sq[idx]
