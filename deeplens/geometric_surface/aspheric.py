@@ -16,6 +16,9 @@ Reference:
     [1] https://en.wikipedia.org/wiki/Aspheric_lens.
 """
 
+import math
+from decimal import Decimal
+
 import torch
 
 from .base_surface import EPSILON, Surface, curvature_from_dict
@@ -45,6 +48,8 @@ class Aspheric(Surface):
         ai (torch.Tensor): Even-order aspheric coefficients
             `[a4, a6, a8, ...]`.
     """
+
+    MAX_XASPHERE_TERMS = 240
 
     def __init__(
         self,
@@ -431,7 +436,7 @@ class Aspheric(Surface):
                     p = getattr(self, p_name)
                     p.requires_grad_(True)
                     order = 2 * (i + 2)  # 4, 6, 8, 10, ...
-                    lr_ai = lr_base / r_norm**order
+                    lr_ai = lr_base * r_norm ** (-order)
                     params.append({"params": [p], "lr": lr_ai})
 
         # Optimize material parameters
@@ -510,8 +515,10 @@ class Aspheric(Surface):
         ]
         for order, coeff in terms:
             a = coeff.item()
-            sag = abs(a) * self.r**order
-            if order not in orders and sag > 1e-6:
+            if order in orders or a == 0:
+                continue
+            sag = float(Decimal(abs(a)) * Decimal(self.r) ** order)
+            if not math.isfinite(sag) or sag > 1e-6:
                 raise NotImplementedError(
                     f"{fmt} export cannot write the rho^{order} term "
                     f"a{order} = {a:.6g} of {where}: it adds {sag:.3g} mm of "
@@ -538,11 +545,21 @@ class Aspheric(Surface):
 
         Raises:
             NotImplementedError: If the surface is tilted or decentered.
+            ValueError: If a coefficient is nonfinite or the series exceeds
+                the 240-term limit for extended aspheres.
         """
+        if self.ai_degree + 1 > self.MAX_XASPHERE_TERMS:
+            raise ValueError(
+                f"Zemax XASPHERE supports at most {self.MAX_XASPHERE_TERMS} terms."
+            )
         # Collect absolute ai values, PARM 1 = a2, PARM 2+ = a4, a6, ...
         abs_ai = [self.ai2.item() if self.ai2 is not None else 0.0]
         for i in range(self.ai_degree):
             abs_ai.append(getattr(self, f"ai{2 * (i + 2)}").item())
+        if not all(math.isfinite(a) for a in abs_ai):
+            raise ValueError(
+                f"Nonfinite Zemax asphere coefficient on surface {surf_idx}."
+            )
 
         # EVENASPH has eight terms; preserve longer series with XASPHERE.
         if len(abs_ai) > 8:

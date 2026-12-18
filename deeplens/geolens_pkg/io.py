@@ -18,6 +18,7 @@ except field-of-view angles in the .zmx/.seq files, which are in degrees.
 
 import json
 import math
+from decimal import Decimal, InvalidOperation
 
 import torch
 
@@ -32,6 +33,57 @@ from ..geometric_surface import (
 )
 from ..material import Material
 from ..phase_surface import Binary2Phase, Phase
+
+
+def _xasphere_terms(records, surf_idx):
+    """Convert sparse XDAT records to physical coefficients starting with a2."""
+    where = f"Zemax XASPHERE surface {surf_idx}"
+    if 1 not in records or 2 not in records:
+        raise ValueError(
+            f"{where} requires XDAT 1 (term count) and XDAT 2 (normalization radius)."
+        )
+    count, norm = records[1], records[2]
+    if not 0 <= count <= Aspheric.MAX_XASPHERE_TERMS or not count.is_integer():
+        raise ValueError(
+            f"{where} term count must be an integer from 0 to {Aspheric.MAX_XASPHERE_TERMS}."
+        )
+    if norm <= 0:
+        raise ValueError(f"{where} normalization radius must be positive.")
+
+    terms = [0.0] * int(count)
+    scale = Decimal(norm)
+    eps = Decimal(torch.finfo(torch.float64).eps)
+    for slot, value in records.items():
+        if slot <= 2 or value == 0:
+            continue
+        if slot > count + 2:
+            raise ValueError(
+                f"{where} has nonzero XDAT {slot} beyond its declared term count."
+            )
+        order = 2 * (slot - 2)
+        # Even a representable quotient can have a denominator beyond float64.
+        # Keep the scale factor in extended range until after division.
+        scaled = Decimal(value) / scale**order
+        coeff = float(scaled)
+        if not math.isfinite(coeff) or abs(Decimal(coeff) - scaled) > abs(scaled) * eps:
+            raise ValueError(
+                f"{where} a{order} cannot be represented at float64 precision after normalization."
+            )
+        terms[slot - 3] = coeff
+    return terms
+
+
+def _check_asphere_precision(terms, dtype, first_order=2):
+    """Refuse physical coefficients whose conversion loses the requested precision."""
+    eps = torch.finfo(dtype).eps
+    cast = torch.tensor(terms, dtype=dtype, device="cpu").tolist()
+    for i, (value, stored) in enumerate(zip(terms, cast, strict=True)):
+        if not math.isfinite(stored) or not math.isclose(value, stored, rel_tol=eps):
+            hint = " Retry with dtype=torch.float64." if dtype != torch.float64 else ""
+            raise ValueError(
+                f"Aspheric a{first_order + 2 * i} = {value} cannot be represented "
+                f"at {dtype} precision.{hint}"
+            )
 
 
 def _square_radius(x_half, y_half):
@@ -163,8 +215,8 @@ class GeoLensIO:
     def read_lens_zmx(self, filename="./test.zmx"):
         """Load the lens from a Zemax .zmx sequential lens file.
 
-        Parses STANDARD, EVENASPH and XASPHERE surfaces, square SQAP apertures, glasses,
-        field definitions (YFLN, in degrees), and entrance pupil settings
+        Parses STANDARD, EVENASPH and XASPHERE surfaces, square SQAP apertures,
+        glasses, field definitions (YFLN, in degrees), and entrance pupil settings
         (ENPD/FLOA; any other aperture type, e.g. FNUM, floats the pupil on
         the stop). Populates `self.surfaces`, `self.d_sensor` [mm],
         `self.r_sensor` [mm], `self.enpd`, `self.float_enpd`, and
@@ -176,6 +228,12 @@ class GeoLensIO:
 
         Returns:
             self (GeoLens): The updated lens (for chaining).
+
+        Raises:
+            ValueError: If XASPHERE records are incomplete or invalid, or a
+                physical coefficient loses precision in the requested dtype.
+            NotImplementedError: If the surface type or coefficient record
+                cannot be represented.
         """
         self._load_prescription(filename, type(self)._parse_lens_zmx)
         return self
@@ -219,18 +277,38 @@ class GeoLensIO:
                 surfs_dict[current_surf] = {}
 
             elif current_surf is not None and stripped_line != "":
-                if len(stripped_line.split(maxsplit=1)) == 1:
-                    if stripped_line == "STOP":
-                        surfs_dict[current_surf]["STOP"] = True
-                    continue
-                else:
-                    key, value = stripped_line.split(maxsplit=1)
-                    if key in {"PARM", "XDAT"}:
-                        new_key = key + value.split()[0]
-                        new_value = value.split()[1]
-                        surfs_dict[current_surf][new_key] = new_value
+                surface = surfs_dict[current_surf]
+                key, *fields = stripped_line.split(maxsplit=1)
+                if key in {"PARM", "XDAT"}:
+                    try:
+                        number, raw = fields[0].split()[:2]
+                        slot = int(number)
+                        value = float(raw)
+                        if not math.isfinite(value) or (
+                            value == 0 and Decimal(raw) != 0
+                        ):
+                            raise ValueError
+                    except (IndexError, ValueError, InvalidOperation) as exc:
+                        raise ValueError(
+                            f"Invalid {key} record on Zemax {surface.get('TYPE', '')} "
+                            f"surface {current_surf}: {stripped_line}"
+                        ) from exc
+                    if key == "XDAT":
+                        records = surface.setdefault("XDAT", {})
+                        if (
+                            not 1 <= slot <= Aspheric.MAX_XASPHERE_TERMS + 2
+                            or slot in records
+                        ):
+                            raise ValueError(
+                                f"Invalid or repeated XDAT {slot} on Zemax surface {current_surf}."
+                            )
+                        records[slot] = value
                     else:
-                        surfs_dict[current_surf][key] = value
+                        surface[f"PARM{slot}"] = value
+                elif fields:
+                    surface[key] = fields[0]
+                elif key == "STOP":
+                    surface["STOP"] = True
 
             elif stripped_line.startswith("FLOA") or stripped_line.startswith("ENPD"):
                 if stripped_line.startswith("FLOA"):
@@ -284,20 +362,11 @@ class GeoLensIO:
             for key, value in surf_dict.items():
                 if not key.startswith("PARM"):
                     continue
-                try:
-                    coefficient = float(value)
-                    order = int(key.removeprefix("PARM"))
-                except ValueError as exc:
-                    raise ValueError(
-                        f"Invalid Zemax coefficient {key}={value!r} on surface {surf_idx}."
-                    ) from exc
-                unsupported = surface_type == "STANDARD" or (
-                    surface_type == "EVENASPH" and order > 8
-                )
-                if unsupported and coefficient != 0.0:
+                slot = int(key.removeprefix("PARM"))
+                if value != 0 and (surface_type != "EVENASPH" or not 1 <= slot <= 8):
                     raise NotImplementedError(
                         f"Zemax {surface_type} surface {surf_idx} uses unsupported "
-                        f"coefficient {key}={coefficient}."
+                        f"coefficient {key}={value}."
                     )
 
         # Read the extracted data from each SURF
@@ -325,14 +394,6 @@ class GeoLensIO:
                     float(surf_dict["DISZ"].split()[0]) if "DISZ" in surf_dict else 0.0
                 )
                 surf_conic = float(surf_dict.get("CONI", 0.0))
-                surf_param1 = float(surf_dict.get("PARM1", 0.0))
-                surf_param2 = float(surf_dict.get("PARM2", 0.0))
-                surf_param3 = float(surf_dict.get("PARM3", 0.0))
-                surf_param4 = float(surf_dict.get("PARM4", 0.0))
-                surf_param5 = float(surf_dict.get("PARM5", 0.0))
-                surf_param6 = float(surf_dict.get("PARM6", 0.0))
-                surf_param7 = float(surf_dict.get("PARM7", 0.0))
-                surf_param8 = float(surf_dict.get("PARM8", 0.0))
 
                 # Create surface object
                 d_next_tensor = torch.as_tensor(surf_d_next, dtype=self.dtype)
@@ -372,45 +433,14 @@ class GeoLensIO:
                             is_square=is_square,
                         )
 
-                elif surf_dict["TYPE"] == "EVENASPH":
-                    # Aspherical surface
-                    s = Aspheric(
-                        c=surf_c,
-                        r=surf_r,
-                        d_next=d_next_tensor,
-                        ai2=surf_param1,
-                        ai=[
-                            surf_param2,
-                            surf_param3,
-                            surf_param4,
-                            surf_param5,
-                            surf_param6,
-                            surf_param7,
-                            surf_param8,
-                        ],
-                        k=surf_conic,
-                        mat2=mat2_name,
-                        is_square=is_square,
-                    )
-
-                elif surf_dict["TYPE"] == "XASPHERE":
-                    # XDAT: term count, normalization radius, then a2, a4, ...
-                    count = float(surf_dict.get("XDAT1", 0))
-                    norm = float(surf_dict.get("XDAT2", 1.0))
-                    if not math.isfinite(count) or count < 0 or not count.is_integer():
-                        raise ValueError(
-                            "XASPHERE term count must be a nonnegative integer."
-                        )
-                    if not math.isfinite(norm) or norm <= 0:
-                        raise ValueError(
-                            "XASPHERE normalization radius must be finite and positive."
-                        )
-                    terms = [
-                        float(surf_dict.get(f"XDAT{i + 3}", 0.0)) / norm ** (2 * i + 2)
-                        for i in range(int(count))
-                    ]
-                    if not all(math.isfinite(term) for term in terms):
-                        raise ValueError("XASPHERE coefficients must be finite.")
+                else:
+                    if surf_dict["TYPE"] == "XASPHERE":
+                        terms = _xasphere_terms(surf_dict.get("XDAT", {}), surf_idx)
+                    else:
+                        terms = [
+                            surf_dict.get(f"PARM{slot}", 0.0) for slot in range(1, 9)
+                        ]
+                    _check_asphere_precision(terms, self.dtype)
                     s = Aspheric(
                         c=surf_c,
                         r=surf_r,
@@ -421,10 +451,6 @@ class GeoLensIO:
                         mat2=mat2_name,
                         is_square=is_square,
                     )
-
-                else:
-                    print(f"Surface type {surf_dict['TYPE']} not implemented.")
-                    continue
 
                 s.is_aperture = is_stop
                 self.surfaces.append(s)
@@ -451,6 +477,8 @@ class GeoLensIO:
         Raises:
             NotImplementedError: If a surface is tilted, decentered or has no
                 Zemax form.
+            ValueError: If an asphere contains a nonfinite coefficient or
+                exceeds the 240 terms supported by XASPHERE.
         """
         lens_zmx_str = ""
         if self.float_enpd:
@@ -1136,7 +1164,7 @@ SURF 0
         lens_seq_str = head_str
 
         for idx, surf in enumerate(self.surfaces):
-            d_next = float(surf.d_next)
+            d_next = surf.d_next.item()
 
             # get_name() gives an optimised glass as its current "n/V", as the
             # JSON writer does; `name` would still be the starting glass.
@@ -1262,6 +1290,11 @@ SURF 0
                     s = Aperture.init_from_dict(surf_dict)
 
                 elif surf_dict["type"] == "Aspheric":
+                    _check_asphere_precision(
+                        surf_dict.get("ai", []),
+                        self.dtype,
+                        first_order=2 if surf_dict.get("use_ai2", True) else 4,
+                    )
                     s = Aspheric.init_from_dict(surf_dict)
 
                 elif surf_dict["type"] == "Cubic":

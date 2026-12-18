@@ -226,6 +226,42 @@ def test_extended_asphere_upper_limit(tmp_path):
         too_many.zmx_str(1, too_many.d_next)
 
 
+def test_highest_extended_term_roundtrips_and_inactive_terms_are_safe(tmp_path):
+    """A 240-term series stays usable at and beyond the old power overflow limit."""
+    text, _ = extended_zmx(240, 1)
+    path = tmp_path / "highest.zmx"
+    text = (
+        text[: text.index("XDAT 3 ")] + "XDAT 242 0.01\n" + text[text.index("SURF 2") :]
+    )
+    path.write_text(text.replace("DIAM 2", "DIAM 1"))
+    lens = GeoLens(str(path), device="cpu", dtype=torch.float64)
+    lens.write_lens_zmx(path)
+    lens.read_lens(str(path))
+    assert lens.surfaces[0].ai480.item() == 0.01
+
+    path.write_text(
+        text.replace("DIAM 2", "DIAM 5").replace("XDAT 242 0.01", "XDAT 242 0")
+    )
+    lens.read_lens(str(path))
+    assert lens.surfaces[0].get_optimizer_params()
+    output = tmp_path / "sparse.seq"
+    lens.write_lens_seq(output)
+    assert GeoLens(
+        str(output), device="cpu", dtype=torch.float64
+    ).foclen == pytest.approx(lens.foclen)
+
+
+def test_nonfinite_asphere_cannot_overwrite_zemax_file(tmp_path):
+    path = tmp_path / "extended.zmx"
+    text, _ = extended_zmx()
+    path.write_text(text)
+    lens = GeoLens(str(path), device="cpu")
+    lens.surfaces[0].ai20.fill_(float("inf"))
+    with pytest.raises(ValueError, match="coefficient"):
+        lens.write_lens_zmx(path)
+    assert path.read_text() == text
+
+
 @pytest.mark.parametrize(
     "count,norm", [(-1, 1), (1.5, 1), (241, 1), (10, 0), (10, -1), (10, "nan")]
 )
