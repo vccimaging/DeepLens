@@ -565,7 +565,7 @@ class QTypeFreeform(Surface):
     TYPE QTYPE
     CURV {self.c.item()}
     DISZ {d_next.item()}
-    DIAM {self.r} 1 0 0 1 ""
+{self._zmx_aperture(surf_idx)}
     CONI {self.k.item()}
     PARM 1 {self.r_norm}
 """
@@ -575,7 +575,7 @@ class QTypeFreeform(Surface):
     CURV {self.c.item()}
     DISZ {d_next.item()}
     GLAS {self.mat2.zmx_glass()}
-    DIAM {self.r} 1 0 0 1 ""
+{self._zmx_aperture(surf_idx)}
     CONI {self.k.item()}
     PARM 1 {self.r_norm}
 """

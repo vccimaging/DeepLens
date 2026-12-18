@@ -26,6 +26,44 @@ from ..material import Material
 from ..phase_surface import Binary2Phase, Phase
 
 
+def _square_radius(x_half, y_half):
+    """Convert equal rectangular half-widths to DeepLens's half-diagonal."""
+    if x_half is None or x_half != y_half or not math.isfinite(x_half) or x_half <= 0:
+        raise NotImplementedError(
+            "Only square apertures with equal positive half-widths are supported, "
+            f"got {x_half} and {y_half} mm."
+        )
+    return math.hypot(x_half, y_half)
+
+
+def _seq_commands(lines):
+    """Yield line numbers and Code V commands, keeping quoted text intact."""
+    continued = ""
+    for line_num, line in enumerate(lines, 1):
+        line = continued + line
+        continued = ""
+        quote = None
+        start = 0
+        for i, char in enumerate(line):
+            if quote is not None:
+                if char == quote:
+                    quote = None
+            elif char in "'\"":
+                quote = char
+            elif char == "!":
+                line = line[:i]
+                break
+            elif char == ";":
+                yield line_num, line[start:i].strip().upper()
+                start = i + 1
+
+        tail = line[start:].strip()
+        if quote is None and tail.endswith("&"):
+            continued = tail[:-1] + " "
+        elif tail:
+            yield line_num, tail.upper()
+
+
 class GeoLensIO:
     """Mixin providing lens-file I/O for `GeoLens`.
 
@@ -117,8 +155,8 @@ class GeoLensIO:
     def read_lens_zmx(self, filename="./test.zmx"):
         """Load the lens from a Zemax .zmx sequential lens file.
 
-        Parses STANDARD and EVENASPH surface types, glass materials, field
-        definitions (YFLN, in degrees), and entrance pupil settings
+        Parses STANDARD and EVENASPH surfaces, square SQAP apertures, glasses,
+        field definitions (YFLN, in degrees), and entrance pupil settings
         (ENPD/FLOA; any other aperture type, e.g. FNUM, floats the pupil on
         the stop). Populates `self.surfaces`, `self.d_sensor` [mm],
         `self.r_sensor` [mm], `self.enpd`, `self.float_enpd`, and
@@ -131,7 +169,11 @@ class GeoLensIO:
         Returns:
             self (GeoLens): The updated lens (for chaining).
         """
-        # Read .zmx file
+        self._load_prescription(filename, type(self)._parse_lens_zmx)
+        return self
+
+    def _parse_lens_zmx(self, filename):
+        """Read the Zemax surface and field records into an empty lens."""
         try:
             with open(filename, "r", encoding="utf-8") as file:
                 lines = file.readlines()
@@ -264,6 +306,10 @@ class GeoLensIO:
                 surf_r = (
                     float(surf_dict["DIAM"].split()[0]) if "DIAM" in surf_dict else 1.0
                 )
+                is_square = "SQAP" in surf_dict
+                if is_square:
+                    x_half, y_half = map(float, surf_dict["SQAP"].split()[:2])
+                    surf_r = _square_radius(x_half, y_half)
                 surf_c = (
                     float(surf_dict["CURV"].split()[0]) if "CURV" in surf_dict else 0.0
                 )
@@ -294,15 +340,19 @@ class GeoLensIO:
                             ai=[],
                             k=surf_conic,
                             mat2=mat2_name,
+                            is_square=is_square,
                         )
                     elif surf_c == 0.0 and mat2_name == mat1_name == "air":
                         s = (
-                            Aperture(r=surf_r, d_next=d_next_tensor)
+                            Aperture(
+                                r=surf_r, d_next=d_next_tensor, is_square=is_square
+                            )
                             if is_stop
                             else Plane(
                                 r=surf_r,
                                 d_next=d_next_tensor,
                                 mat2="air",
+                                is_square=is_square,
                             )
                         )
                     else:
@@ -311,6 +361,7 @@ class GeoLensIO:
                             r=surf_r,
                             d_next=d_next_tensor,
                             mat2=mat2_name,
+                            is_square=is_square,
                         )
 
                 elif surf_dict["TYPE"] == "EVENASPH":
@@ -331,6 +382,7 @@ class GeoLensIO:
                         ],
                         k=surf_conic,
                         mat2=mat2_name,
+                        is_square=is_square,
                     )
 
                 else:
@@ -348,8 +400,6 @@ class GeoLensIO:
             else:
                 pass
 
-        return self
-
     def write_lens_zmx(self, filename="./test.zmx"):
         """Write the lens to a Zemax .zmx sequential lens file.
 
@@ -362,10 +412,9 @@ class GeoLensIO:
             filename (str, optional): Output file path. Defaults to './test.zmx'.
 
         Raises:
-            NotImplementedError: If a surface type has no Zemax form, or an
-                aspheric term above a16 (EVENASPH stops at PARM 8), e.g. the
-                a18 of every AutoLens asphere, adds more than 1e-6 mm of sag
-                at its semi-aperture.
+            NotImplementedError: If a surface is tilted, decentered or has no
+                Zemax form, or if an aspheric term above a16 (EVENASPH stops
+                at PARM 8) adds more than 1e-6 mm of sag at its semi-aperture.
         """
         lens_zmx_str = ""
         if self.float_enpd:
@@ -452,10 +501,12 @@ SURF 0
         under SO sets the object distance. Commands are
         case-insensitive and read by their first three letters (TITLE is TIT,
         STOP is STO), any whitespace separates their words, and lines ending
-        in `&` continue on the next line. A private glass catalog (PRV ...
-        END) is skipped, so a surface that uses one of its glasses fails as
-        an unknown glass. `CIR CLR r` is read as `CIR r`, and `CIR EDG r`
-        (the mechanical edge) is skipped. A surface without CIR takes half
+        in `&` continue on the next line. Outside quoted text, `;` separates
+        commands and `!` starts a comment. A surface using a private glass
+        (PRV ... END) is rejected even if a bundled glass shares its name.
+        `CIR CLR r` is read as `CIR r`, and `CIR EDG r`
+        (the mechanical edge) is skipped. Equal REX and REY half-widths set a
+        square clear aperture. A surface without a clear aperture takes half
         the EPD, wherever the file gives it. A file without EPD (e.g. one that
         gives FNO) floats the pupil on the stop. Populates `self.surfaces`,
         `self.d_sensor` [mm], `self.r_sensor` [mm], `self.enpd`,
@@ -481,7 +532,7 @@ SURF 0
                 aspheric command is not A-H, J letters each followed by a
                 number, or the length unit is not millimetres (`DIM I`,
                 `DIM C`).
-            NotImplementedError: If a glass is not in the material catalogs,
+            NotImplementedError: If a glass is private or missing from the catalogs,
                 the file is in curvature mode (`RDM NO`), STO carries a
                 qualifier (`STO S3`) or does not follow a lens surface's S
                 line, RDY, CUY, THI or GLA carries a qualifier (`THI S3 5`)
@@ -494,6 +545,11 @@ SURF 0
                 glass), SPS, XTO, YTO, RDX, CUX,
                 DIF, or a nonzero XDE, YDE, ZDE, ADE, BDE or CDE.
         """
+        self._load_prescription(filename, type(self)._parse_lens_seq)
+        return self
+
+    def _parse_lens_seq(self, filename):
+        """Read the CODE V surface and field records into an empty lens."""
         print(f"\n{'=' * 60}")
         print(f"Start reading CODE V file: {filename}")
         print(f"{'=' * 60}\n")
@@ -523,41 +579,22 @@ SURF 0
 
         print("Beginning to parse surface data...\n")
 
-        # "!" starts a Code V comment, a trailing "&" continues the line, and
-        # ";" separates commands on one line, so every branch below sees a
-        # single command. Code V commands are case-insensitive and any
-        # whitespace separates their words, so each command is upper-cased
-        # and matched on the first three letters of its first word, as
-        # ray-optics' reader does (TITLE is TIT, STOP is STO); the glass
-        # names it carries are looked up case-insensitively anyway.
-        commands = []
-        continued = ""
-        for line_num, line in enumerate(lines, 1):
-            line = continued + line.split("!", 1)[0].strip()
-            if line.endswith("&"):
-                continued = line[:-1] + " "
-                continue
-            continued = ""
-            commands += [
-                (line_num, command.strip().upper()) for command in line.split(";")
-            ]
+        private_glasses = set()
         private_catalog_line = None  # the line of a PRV block not yet closed
-        for line_num, line in commands:
+        for line_num, line in _seq_commands(lines):
             words = line.split()
             if not words:
                 continue
             command, values = words[0][:3], words[1:]
-            # A private glass catalog (PRV ... END) holds glass names and
-            # indices, not commands, so a name such as GLASS1 or EPDX must not
-            # be read as GLA or EPD. Its glasses are not supported, as in
-            # Optiland's reader; a surface that uses one fails as an unknown
-            # glass. PRV and END are whole words, so a glass named ENDURA
-            # does not close the block.
+            # Match PRV and END as whole words so ENDURA remains a glass name.
+            # PWL lists the catalog wavelengths, not a glass.
             if private_catalog_line is not None or words[0] == "PRV":
                 if words[0] == "END":
                     private_catalog_line = None
                 elif private_catalog_line is None:
                     private_catalog_line = line_num
+                elif words[0] != "PWL":
+                    private_glasses.add(words[0].strip("'\""))
                 continue
             # DeepLens lengths are millimetres, and the S lines below are read
             # as radii. A file in inches or centimetres (DIM I, DIM C), or in
@@ -750,7 +787,7 @@ SURF 0
                 # clips no rays, so it is skipped (ray-optics keeps it apart
                 # from the clear aperture). An obscuration or hole (OBS, HOL),
                 # or a surface or zoom qualifier, has no DeepLens equivalent.
-                if command == "CIR":
+                if command in ("CIR", "REX", "REY"):
                     qualifier = values[:-1]
                     if qualifier == ["EDG"]:
                         continue
@@ -761,10 +798,16 @@ SURF 0
                     if radius is None or qualifier not in ([], ["CLR"]):
                         raise NotImplementedError(
                             f"Code V command {line!r} (line {line_num}) is not "
-                            "supported; only CIR r, CIR CLR r and CIR EDG r are."
+                            "supported; expected an unqualified, CLR or EDG aperture."
                         )
-                    current_surface["diameter"] = radius
-                    print(f"[Line {line_num}]   → CIR={current_surface['diameter']}")
+                    if command == "CIR":
+                        current_surface["diameter"] = radius
+                    elif current_surface["type"] == "IMAGE":
+                        raise NotImplementedError(
+                            "Rectangular image apertures are unsupported."
+                        )
+                    else:
+                        current_surface[command] = radius
 
                 elif command == "STO":
                     current_surface["is_stop"] = True
@@ -858,6 +901,11 @@ SURF 0
 
             # Get surface parameters
             current_material = surf.get("material", "AIR")
+            if current_material and current_material.strip("'\"") in private_glasses:
+                raise NotImplementedError(
+                    f"Code V surface {surf_idx} uses unsupported private glass "
+                    f"{current_material} (PRV)."
+                )
             if current_material in ["AIR", "0.0", "", None]:
                 current_material = "air"
             else:
@@ -869,10 +917,15 @@ SURF 0
                 )
 
             c = surf.get("curvature", 0.0)
-            # A surface without CIR takes half the EPD, wherever in the file
-            # the EPD is given (Code V reads it as a system setting).
             r = surf.get("diameter")
-            if r is None and self.enpd is not None:
+            is_square = "REX" in surf or "REY" in surf
+            if is_square:
+                if r is not None:
+                    raise NotImplementedError(
+                        "Cannot combine circular and square apertures."
+                    )
+                r = _square_radius(surf.get("REX"), surf.get("REY"))
+            elif r is None and self.enpd is not None:
                 r = self.enpd / 2.0
             d_next = surf.get("thickness", 0.0)
             is_stop = surf.get("is_stop", False)
@@ -891,14 +944,20 @@ SURF 0
             created = None
             # Case 1: pure aperture (air on both sides + STO flag)
             if is_stop and current_material == "air" and previous_material == "air":
-                created = Aperture(r=r, d_next=d_next)
+                created = Aperture(r=r, d_next=d_next, is_square=is_square)
                 print(f"   Created pure aperture: Aperture(r={r:.4f}, d={d:.4f})")
 
-            # Case 2: refractive surface (material change)
-            elif current_material != previous_material:
+            # A square aperture can clip rays even when the medium is unchanged.
+            elif current_material != previous_material or is_square:
                 k = surf.get("conic", 0.0)
                 if surf_type == "STANDARD" and k == 0.0:
-                    created = Spheric(c=c, r=r, d_next=d_next, mat2=current_material)
+                    created = Spheric(
+                        c=c,
+                        r=r,
+                        d_next=d_next,
+                        mat2=current_material,
+                        is_square=is_square,
+                    )
                     status = " (stop surface)" if is_stop else ""
                     print(
                         f"   Created spherical surface{status}: Spheric(c={c:.6f}, r={r:.4f}, d={d:.4f}, mat2='{current_material}')"
@@ -921,6 +980,7 @@ SURF 0
                         ai=ai,
                         k=k,
                         mat2=current_material,
+                        is_square=is_square,
                     )
                     status = " (stop surface)" if is_stop else ""
                     print(
@@ -967,8 +1027,7 @@ SURF 0
             self.to(self.device)
             foclen = abs(self.calc_foclen())
             # calc_foclen caches efl, foclen and bfl. Until post_computation
-            # sets them again after the pupil, calc_fov must not run, and
-            # create_dummy_sensor calls it whenever foclen exists.
+            # initializes the pupil, set_sensor_res must skip calc_fov.
             del self.efl, self.foclen, self.bfl
             self.r_sensor = foclen * math.tan(math.radians(field[1]))
         else:
@@ -983,8 +1042,6 @@ SURF 0
         print(f"   d_sensor={self.d_sensor:.4f}")
         print(f"   r_sensor={self.r_sensor:.4f}")
         print(f"{'=' * 60}\n")
-
-        return self
 
     def write_lens_seq(self, filename="./test.seq"):
         """Write the lens to a Code V .seq sequential file.
@@ -1005,7 +1062,8 @@ SURF 0
             self (GeoLens): The updated lens (for chaining).
 
         Raises:
-            NotImplementedError: If the lens has a surface type the writer
+            NotImplementedError: If a surface is tilted or decentered, or the
+                lens has a surface type the writer
                 cannot express, e.g. `QTypeFreeform`, `Cubic` or `ThinLens`,
                 or an aspheric term Code V's ASP has no coefficient for (the
                 legacy ρ² `a2`, or a22 and up) that adds more than 1e-6 mm of
@@ -1049,22 +1107,25 @@ SURF 0
             material_name = surf.mat2.get_name()
             material_str = "" if material_name == "air" else f" {material_name.upper()}"
 
-            is_aperture = surf.__class__.__name__ == "Aperture"
-
-            if is_aperture:
-                surf_str = f"S     0.0 {d_next}\n"
-                surf_str += "  CCY 0; THC 0\n"
-                surf_str += "  STO\n"
-                surf_str += f"  CIR {surf.r}\n"
-                lens_seq_str += surf_str
-                continue
-
-            # Writing any other type as its base sphere would drop its shape.
             surf_type = surf.__class__.__name__
-            if surf_type not in ("Spheric", "Aspheric", "Plane"):
+            if surf_type not in ("Aperture", "Spheric", "Aspheric", "Plane"):
                 raise NotImplementedError(
                     f"Code V export does not support {surf_type} surfaces."
                 )
+            surf._check_export_pose(idx)
+            aperture = (
+                f"  REX {surf.w / 2}\n  REY {surf.h / 2}\n"
+                if surf.is_square
+                else f"  CIR {surf.r}\n"
+            )
+            if surf_type == "Aperture":
+                surf_str = f"S     0.0 {d_next}\n"
+                surf_str += "  CCY 0; THC 0\n"
+                surf_str += "  STO\n"
+                surf_str += aperture
+                lens_seq_str += surf_str
+                continue
+
             is_aspheric = surf_type == "Aspheric"
             is_stop_surface = getattr(surf, "is_aperture", False)
 
@@ -1083,7 +1144,7 @@ SURF 0
 
                 surf_str = f"S     {radius} {d_next}{material_str}\n"
                 surf_str += f"  CCY 0; THC 0\n"
-                surf_str += f"  CIR {surf.r}\n"
+                surf_str += aperture
                 if is_stop_surface:
                     surf_str += f"  STO\n"
                 surf_str += f"  ASP\n"
@@ -1107,7 +1168,7 @@ SURF 0
                 if is_stop_surface:
                     surf_str += f"  STO\n"
 
-                surf_str += f"  CIR {surf.r}\n"
+                surf_str += aperture
 
             lens_seq_str += surf_str
 
@@ -1145,6 +1206,10 @@ SURF 0
         Note:
             After loading, the lens is moved to `self.device`.
         """
+        self._load_prescription(filename, type(self)._parse_lens_json)
+
+    def _parse_lens_json(self, filename):
+        """Read a native JSON prescription into an empty lens."""
         self.surfaces = []
         with open(filename, "r") as f:
             data = json.load(f)

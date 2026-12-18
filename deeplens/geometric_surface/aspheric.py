@@ -561,7 +561,7 @@ class Aspheric(Surface):
     TYPE EVENASPH
     CURV {self.c.item()}
     DISZ {d_next.item()}
-    DIAM {self.r} 1 0 0 1 ""
+{self._zmx_aperture(surf_idx)}
     CONI {self.k}
     PARM 1 {abs_ai[0]}
     PARM 2 {abs_ai[1]}
@@ -578,7 +578,7 @@ class Aspheric(Surface):
     CURV {self.c.item()}
     DISZ {d_next.item()}
     GLAS {self.mat2.zmx_glass()}
-    DIAM {self.r} 1 0 0 1 ""
+{self._zmx_aperture(surf_idx)}
     CONI {self.k}
     PARM 1 {abs_ai[0]}
     PARM 2 {abs_ai[1]}

@@ -1041,6 +1041,26 @@ class Surface(DeepObj):
 
         return surf_dict
 
+    def _check_export_pose(self, surf_idx):
+        """Reject surface poses the sequential writers cannot preserve."""
+        if (
+            self.pos_x.item()
+            or self.pos_y.item()
+            or not torch.equal(self.vec_local, self.vec_global)
+        ):
+            raise NotImplementedError(
+                f"Cannot export a decentered or tilted {type(self).__name__} "
+                f"at surface {surf_idx}. Use JSON to preserve the surface pose."
+            )
+
+    def _zmx_aperture(self, surf_idx):
+        """Write the semi-diameter and any square clear aperture half-widths."""
+        self._check_export_pose(surf_idx)
+        record = f'    DIAM {self.r} 1 0 0 1 ""'
+        if self.is_square:
+            record += f"\n    SQAP {self.w / 2} {self.h / 2} 0"
+        return record
+
     def zmx_str(self, surf_idx, d_next):
         """Return the Zemax (.zmx) text block describing this surface.
 
