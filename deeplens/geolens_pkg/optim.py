@@ -290,17 +290,25 @@ class GeoLensOptim:
         loss_grad = torch.tensor(0.0, device=self.device)
         loss_sag2diam = torch.tensor(0.0, device=self.device)
         for i in self.find_diff_surf():
-            # Sample points on the surface
-            x_ls = torch.linspace(0.0, 1.0, 32, device=self.device) * self.surfaces[i].r
+            surface = self.surfaces[i]
+            x_ls = (
+                torch.linspace(0.0, 1.0, 32, device=self.device, dtype=self.dtype)
+                * surface.r
+            )
             y_ls = torch.zeros_like(x_ls)
-
-            # Sag
-            sag_ls = self.surfaces[i].sag(x_ls, y_ls)
-            sag2diam = sag_ls.abs().max() / self.surfaces[i].r / 2
+            # The circular grid ends exactly at the intended rim. Rechecking
+            # x² <= r² can drop it when r rounds up in the lens dtype.
+            valid = (
+                surface.is_valid(x_ls, y_ls)
+                if surface.is_square
+                else surface.is_within_data_range(x_ls, y_ls)
+            )
+            sag_ls = surface.sag(x_ls, y_ls, valid=valid)
+            sag2diam = sag_ls.abs().max() / surface.r / 2
             loss_sag2diam += relu((sag2diam - sag2diam_max) / sag2diam_max)
 
             # 1st-order derivative
-            grad_ls = self.surfaces[i].dfdxyz(x_ls, y_ls)[0]
+            grad_ls = surface.dfdxyz(x_ls, y_ls, valid=valid)[0]
             grad = grad_ls.abs().max()
             loss_grad += relu((grad - grad_max) / grad_max)
 

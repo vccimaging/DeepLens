@@ -175,6 +175,16 @@ class GeoLens(
             candidate.set_sensor_res(getattr(self, "sensor_res", candidate.sensor_res))
         candidate.to(self.device)
         candidate.astype(self.dtype)
+        for i, surface in enumerate(candidate.surfaces):
+            if not math.isfinite(surface.r) or surface.r <= 0:
+                raise ValueError(
+                    f"Surface {i} has invalid aperture radius {surface.r} mm."
+                )
+            # A finite value in the file can overflow the lens dtype.
+            if hasattr(surface, "c") and not math.isfinite(surface.c.item()):
+                raise ValueError(
+                    f"Surface {i} has non-finite curvature in {self.dtype}."
+                )
         if initialize:
             candidate.post_computation()
         self.__dict__ = vars(candidate)
@@ -620,6 +630,14 @@ class GeoLens(
         ray, _ = self.trace(ray)
         return ray
 
+    def _image_ior(self, wvln):
+        """Return the refractive index between the final surface and the image."""
+        if not self.surfaces or self.surfaces[-1].mat2.name == "air":
+            return 1.0
+        if not torch.is_tensor(wvln):
+            wvln = torch.as_tensor(wvln, dtype=self.dtype, device=self.device)
+        return self.surfaces[-1].mat2.ior(wvln)
+
     def trace2sensor(self, ray, record=False):
         """Forward trace rays through the lens and propagate them to the sensor plane.
 
@@ -634,7 +652,8 @@ class GeoLens(
         """
         # Trace rays
         ray, ray_o_record = self.trace(ray, record=record)
-        ray = ray.prop_to(self.d_sensor)
+        n = self._image_ior(ray.wvln) if ray.is_coherent else 1.0
+        ray = ray.prop_to(self.d_sensor, n=n)
 
         if record:
             ray_o = ray.o.clone().detach()
@@ -656,8 +675,8 @@ class GeoLens(
         """
         ray = self.trace2sensor(ray)
         pupil_z, _ = self.get_exit_pupil()
-        ray = ray.prop_to(pupil_z)
-        return ray
+        n = self._image_ior(ray.wvln) if ray.is_coherent else 1.0
+        return ray.prop_to(pupil_z, n=n)
 
     def _validate_surf_range(self, surf_range):
         """Return a bounded contiguous set of surface indices.

@@ -15,6 +15,53 @@ import torch
 class TestJSONIO:
     """Tests for JSON lens file I/O."""
 
+    @pytest.mark.parametrize("metadata", [{"name": "n-bk7"}, {"nd": 1.5168}])
+    def test_conflicting_material_metadata(self, metadata, tmp_path):
+        """A separate glass definition must not silently turn into air."""
+        from deeplens import GeoLens
+
+        path = tmp_path / "glass.json"
+        surface = dict(type="Spheric", c=0.02, r=4, d_next=5, mat2="air")
+        lens = GeoLens(device="cpu")
+        surface["mat2_data"] = {"name": "AIR", "nd": 1.0}
+        path.write_text(json.dumps(dict(r_sensor=5, surfaces=[surface])))
+        lens.read_lens_json(path)
+        assert lens.surfaces[0].mat2.name == "air"
+        surface["mat2_data"] = metadata
+        path.write_text(json.dumps(dict(r_sensor=5, surfaces=[surface])))
+        with pytest.raises(ValueError, match="mat2_data"):
+            lens.read_lens_json(path)
+
+    @pytest.mark.parametrize(
+        "material, equivalent, conflict",
+        [
+            ("vacuum", "air", {"name": "vacuum", "nd": 1.53}),
+            ("air", "VACUUM", {"name": "n-bk7"}),
+            ("occluder", "Air", {"nd": 1.53}),
+            ("1.5/30", "1.500/30.0", {"name": "1.5/31"}),
+            ("n-bk7", "N-BK7", {"name": "unlisted-glass"}),
+        ],
+    )
+    def test_material_metadata_uses_resolved_glass(
+        self, tmp_path, material, equivalent, conflict
+    ):
+        """Equivalent names load, while a conflicting reload keeps the lens."""
+        from deeplens import GeoLens, Material
+
+        path = tmp_path / "material.json"
+        surface = dict(type="Spheric", c=0.02, r=4, d_next=5, mat2=material)
+        surface["mat2_data"] = {"name": equivalent}
+        path.write_text(json.dumps(dict(r_sensor=5, surfaces=[surface])))
+        lens = GeoLens(device="cpu")
+        lens.read_lens_json(path)
+        loaded = lens.surfaces[0].mat2
+        assert loaded.name == Material(material).name
+        surface["mat2_data"] = conflict
+        path.write_text(json.dumps(dict(r_sensor=5, surfaces=[surface])))
+        with pytest.raises(ValueError, match="mat2_data"):
+            lens.read_lens_json(path)
+        assert lens.surfaces[0].mat2 is loaded
+
     def test_read_write_json_roundtrip(self, sample_singlet_lens, test_output_dir):
         """Write JSON then read back — surface count and foclen should be preserved."""
         lens = sample_singlet_lens
@@ -63,6 +110,84 @@ class TestJSONIO:
 
 class TestZMXIO:
     """Tests for Zemax .zmx lens file I/O."""
+
+    _SINGLET = (
+        "UNIT MM\nSURF 0\n TYPE STANDARD\n DISZ INFINITY\n"
+        "SURF 1\n TYPE STANDARD\n STOP\n CURV 0.02\n DISZ 4\n"
+        " GLAS N-BK7 0 0 1.5168 64.17\n DIAM 4\n"
+        "SURF 2\n TYPE STANDARD\n CURV -0.02\n DISZ 45\n DIAM 5\n"
+        "SURF 3\n TYPE STANDARD\n CURV 0\n DISZ 0\n DIAM 8\n"
+    )
+
+    def test_bom_cannot_hide_unsupported_units(self, tmp_path):
+        from deeplens import GeoLens
+
+        path = tmp_path / "inches.zmx"
+        path.write_text(
+            self._SINGLET.replace("UNIT MM", "UNIT IN"), encoding="utf-8-sig"
+        )
+        with pytest.raises(ValueError, match="length unit"):
+            GeoLens(filename=str(path))
+
+    def test_mirror_cannot_fall_back_to_glass(self, tmp_path):
+        from deeplens import GeoLens
+
+        path = tmp_path / "mirror.zmx"
+        path.write_text(
+            self._SINGLET.replace("N-BK7 0 0 1.5168 64.17", "MIRROR 0 0 1.5 40")
+        )
+        with pytest.raises(NotImplementedError, match="MIRROR"):
+            GeoLens(filename=str(path))
+
+    def test_zero_diam_uses_the_missing_aperture_default(self, tmp_path):
+        from deeplens import GeoLens
+
+        path = tmp_path / "auto.zmx"
+        path.write_text(self._SINGLET.replace("DIAM 5", ""))
+        reference = GeoLens(filename=str(path))
+        path.write_text(self._SINGLET.replace("DIAM 5", 'DIAM 0 1 0 0 1 ""'))
+        lens = GeoLens(filename=str(path))
+        assert lens.surfaces[1].r == reference.surfaces[1].r > 0
+        assert lens.fnum == pytest.approx(reference.fnum)
+
+    @pytest.mark.parametrize("last_face", [1, 2])
+    def test_truncated_zmx_does_not_turn_a_lens_face_into_the_image(
+        self, last_face, tmp_path
+    ):
+        from deeplens import GeoLens
+
+        path = tmp_path / "truncated.zmx"
+        path.write_text(self._SINGLET.split(f"SURF {last_face + 1}")[0])
+        with pytest.raises(ValueError, match="image surface"):
+            GeoLens(filename=str(path))
+
+    def test_zero_abbe_model_glass_round_trip(self, tmp_path):
+        from deeplens import GeoLens
+
+        path = tmp_path / "constant.zmx"
+        path.write_text(
+            self._SINGLET.replace(
+                "N-BK7 0 0 1.5168 64.17", "___BLANK 1 0 1.543210987 0.0E+00 0"
+            )
+        )
+        lens = GeoLens(filename=str(path))
+        lens.write_lens_zmx(path)
+        reread = GeoLens(filename=str(path))
+        for loaded in (lens, reread):
+            glass = loaded.surfaces[0].mat2
+            assert glass.n == 1.543210987
+            for wavelength in (0.4861, 0.6563):
+                assert float(glass.ior(wavelength)) == pytest.approx(1.543210987)
+
+    def test_zero_abbe_with_partial_dispersion_is_not_constant(self, tmp_path):
+        from deeplens import GeoLens
+
+        path = tmp_path / "partial.zmx"
+        path.write_text(
+            self._SINGLET.replace("N-BK7 0 0 1.5168 64.17", "___BLANK 1 0 1.5 0 0.02")
+        )
+        with pytest.raises(NotImplementedError, match="partial dispersion"):
+            GeoLens(filename=str(path))
 
     def test_read_zmx(self, lenses_dir):
         """Load a .zmx file and verify it produces surfaces."""
@@ -262,6 +387,34 @@ class TestZMXIO:
 
 class TestSEQIO:
     """Tests for Code V .seq lens file I/O."""
+
+    @pytest.mark.parametrize("declaration", ["DDM I", "DDM C", "\ufeffDIM I"])
+    def test_unit_declaration_cannot_bypass_mm_check(self, declaration, tmp_path):
+        from deeplens import GeoLens
+
+        path = tmp_path / "units.seq"
+        path.write_text(declaration + "\n" + self._CASE_REFERENCE)
+        with pytest.raises(ValueError, match="length unit"):
+            GeoLens(filename=str(path))
+
+    def test_quoted_separators_and_continued_command(self, tmp_path):
+        from deeplens import GeoLens
+
+        path = tmp_path / "commands.seq"
+        text = self._CASE_REFERENCE.replace(
+            "CIR 6.0", "TITLE 'sample; ADE 5 ! test'; CIR & ! comment\n! comment\n6.25"
+        )
+        path.write_text(text)
+        lens = GeoLens(filename=str(path))
+        assert lens.surfaces[1].r == 6.25
+
+    def test_dangling_continuation_is_rejected(self, tmp_path):
+        from deeplens import GeoLens
+
+        path = tmp_path / "unfinished.seq"
+        path.write_text(self._CASE_REFERENCE.replace("GO\n", "CIR &\n"))
+        with pytest.raises(ValueError, match="continu"):
+            GeoLens(filename=str(path))
 
     def test_write_seq(self, sample_singlet_lens, test_output_dir):
         """Write a .seq file and verify it exists."""
