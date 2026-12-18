@@ -16,6 +16,31 @@ from ..config import EPSILON
 from ..material import Material
 
 
+def curvature_from_dict(surf_dict):
+    """Read a surface's curvature [1/mm] from its serialized dict.
+
+    Writers store the exact `c` and compute `roc` [mm] as its reciprocal.
+    Repeat that calculation to recognize an unchanged radius without losing
+    a bit to a second reciprocal. Any edited radius takes precedence. A zero
+    or infinite `roc` denotes a flat surface.
+
+    Args:
+        surf_dict (dict): Serialized surface with `c`, `roc`, or both.
+
+    Returns:
+        c (float): Curvature [1/mm].
+    """
+    if "roc" not in surf_dict:
+        return surf_dict["c"]
+    roc = surf_dict["roc"]
+    if roc == 0 or math.isinf(roc):
+        return 0.0
+    c = surf_dict.get("c")
+    if c and roc == 1 / c:
+        return c
+    return 1 / roc
+
+
 class Surface(DeepObj):
     """Base class for all geometric optical surfaces.
 
@@ -1025,7 +1050,7 @@ class Surface(DeepObj):
         Returns:
             surf_dict (dict): Surface parameters (type, `r`, `d_next`, `pos_xy`,
                 `vec_local`, `is_square`, `mat2`, plus informational
-                `(mat2_n)`/`(mat2_V)`), with numeric values rounded to 4 decimals.
+                `(mat2_n)`/`(mat2_V)`). Only the material hints are rounded.
         """
         surf_dict = {
             "type": self.__class__.__name__,
