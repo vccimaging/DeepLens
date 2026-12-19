@@ -298,3 +298,100 @@ def test_gap_recovery_follows_constraints_without_weakening_after_acceptance(
     with torch.no_grad():
         gaps[5] = 0.1
     assert all(row.sum().item() == 0 for row in merit.recovery.costs(gaps))
+
+
+@pytest.fixture
+def unequal_rim_lens(device_auto):
+    """Two optical faces that share a 1 mm radius but have different rims."""
+    from deeplens import GeoLens
+    from deeplens.geometric_surface import Aperture, Spheric
+
+    lens = GeoLens(device=device_auto, dtype=torch.float64, pupil_sampling="uniform")
+    lens.surfaces = [
+        Aperture(r=0.35, d_next=0.1),
+        Spheric(c=0.4, r=1.3, d_next=0.21071215252208, mat2="bk7"),
+        Spheric(c=0.0, r=1.0, d_next=19.35, mat2="air"),
+    ]
+    lens.to(device_auto).astype(torch.float64)
+    lens.aper_idx = 0
+    lens.set_sensor((3.0, 3.0), (2000, 2000))
+    lens.calc_foclen()
+    lens.calc_pupil()
+    lens.rfov = 0.03
+    lens.obj_depth = -20000.0
+    lens.init_constraints()
+    return lens
+
+
+def test_lm_improving_rim_bracket_cannot_create_glass_overlap(unequal_rim_lens):
+    """A decreasing residual at the two different rims can hide a real crossing."""
+    import math
+
+    lens = unequal_rim_lens
+    front = lens.surfaces[1]
+
+    def thickness_at(radius):
+        c = float(front.c.detach())
+        return float(front.d_next.detach()) - c * radius**2 / (
+            1 + math.sqrt(1 - (c * radius) ** 2)
+        )
+
+    assert thickness_at(1.0) == pytest.approx(0.002, abs=1e-7)
+    assert thickness_at(1.3) < 0
+    lens.optimize_lm(
+        iterations=1,
+        num_ring=1,
+        num_arm=1,
+        spp=64,
+        wvln_list=[0.587],
+        w_reg=0.001,
+        lrs=[0.01, 0.01, 0, 0],
+        optim_surf_range=[1],
+        damping=10.0,
+    )
+    assert thickness_at(1.0) >= 0
+
+
+@pytest.mark.parametrize("weight", [0.0, 0.1])
+def test_lm_keeps_independent_clearance_floors_for_different_radii(
+    unequal_rim_lens, weight
+):
+    from deeplens.geolens_pkg.optim_lm import _RayMerit, _sample
+
+    lens = unequal_rim_lens
+    rays, ideal = _sample(lens, [0.587], 1, 1, 64, "uniform")
+    merit = _RayMerit(lens, rays, ideal, [0.587], False, None, 0.0, weight)
+    assert merit.rows(lens) is not None
+    front = lens.surfaces[1]
+    with torch.no_grad():
+        # The 1.3 mm rim improves, but the glass crosses at 1 mm.
+        front.c.fill_(0.1)
+        front.d_next.fill_(0.047)
+        assert merit.rows(lens) is None
+        front.d_next.fill_(0.07)
+        assert merit.rows(lens) is not None
+        merit.accept_geometry(lens)
+        # The new physical gap remains positive but the rim bracket regresses.
+        front.c.fill_(0.2)
+        front.d_next.fill_(0.13)
+        assert merit.rows(lens) is None
+
+
+@pytest.mark.parametrize("initial", [0.002, -0.005])
+def test_gap_cost_uses_actual_common_aperture_thickness(unequal_rim_lens, initial):
+    from deeplens.geolens_pkg.optim_lm import _RayMerit, _sample
+
+    lens = unequal_rim_lens
+    lens.surfaces[1].d_next.add_(initial - 0.002)
+    rays, ideal = _sample(lens, [0.587], 1, 1, 64, "uniform")
+    merit = _RayMerit(lens, rays, ideal, [0.587], False, None, 0, 0.1)
+    gaps = lens._bound_terms()[2]
+    assert gaps[1].item() == pytest.approx(initial, abs=1e-7)
+    penetration, shortfall = merit.recovery.costs(gaps)
+    if initial > 0:
+        assert penetration[1].item() == shortfall[1].item() == 0
+    else:
+        assert penetration[1].item() == pytest.approx(1.0)
+        assert shortfall[1].item() == pytest.approx(
+            (1 - initial / lens.thick_edge_min) ** 2
+        )
