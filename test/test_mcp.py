@@ -310,10 +310,17 @@ def test_load_errors_and_assumed_sensor_reach_the_agent(tmp_path):
         source = Path("datasets/lenses") / name
         (tmp_path / source.name).write_bytes(source.read_bytes())
     server = create_server(tmp_path)
-    with pytest.raises(ToolError, match="PARAXIAL"):
-        asyncio.run(
-            server.call_tool("inspect_lens", {"lens_path": "zemax_double_gaussian.zmx"})
-        )
+    paraxial = asyncio.run(
+        server.call_tool("inspect_lens", {"lens_path": "zemax_double_gaussian.zmx"})
+    )
+    assert paraxial.structured_content["data"]["surface_types"]["ThinLens"] == 1
+    # Keep a genuinely unsupported surface as the error propagation fixture.
+    source = (tmp_path / "zemax_double_gaussian.zmx").read_text(encoding="utf-16")
+    (tmp_path / "unsupported.zmx").write_text(
+        source.replace("TYPE PARAXIAL", "TYPE TOROIDAL")
+    )
+    with pytest.raises(ToolError, match="TOROIDAL"):
+        asyncio.run(server.call_tool("inspect_lens", {"lens_path": "unsupported.zmx"}))
     result = asyncio.run(
         server.call_tool("inspect_lens", {"lens_path": "ef35mm_f2.0.zmx"})
     )

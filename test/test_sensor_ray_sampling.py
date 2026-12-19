@@ -25,7 +25,7 @@ def test_explicit_sensor_and_pupil_samples(sample_singlet_lens):
     torch.testing.assert_close(ray.o[..., 2], lens.d_sensor.expand(1, 3))
     torch.testing.assert_close(ray.d.norm(dim=-1), torch.ones_like(ray.is_valid))
     assert ray.o.dtype == ray.d.dtype == torch.float64
-    assert ray.o.device == lens.device
+    assert ray.o.device == expected_xy.device
     assert float(ray.wvln) == 0.55
     assert (ray.d[..., 2] < 0).all()
     pupil_z, pupil_radius = lens.get_exit_pupil()

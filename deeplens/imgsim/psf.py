@@ -567,67 +567,57 @@ def conv_psf_occlusion(img, depth, psf_kernels, psf_depths):
 
 
 def interp_psf_map(psf_map, grid_old, grid_new):
-    """Resample a PSF map to a different spatial grid size.
-
-    Supports either a packed map ``[C, grid_old*ks, grid_old*ks]`` or an
-    unpacked map ``[grid_old, grid_old, C, ks, ks]``. Each kernel sample
-    location is bilinearly interpolated across the PSF grid, and the result is
-    returned in packed-map layout.
+    """Bilinearly interpolate a PSF grid without mixing neighboring kernel pixels.
 
     Args:
-        psf_map (torch.Tensor): Packed or unpacked PSF map.
-        grid_old (int): Input grid size. Ignored for unpacked input, where the
-            grid size is read from ``psf_map``.
-        grid_new (int): Output grid size.
+        psf_map (Tensor): Packed [C, H*ks, W*ks] or unpacked [H, W, C, ks, ks]
+            kernels, in row-major grid order.
+        grid_old (int or tuple): Input grid (width, height), or one size for
+            a square grid. Ignored for unpacked kernels.
+        grid_new (int or tuple): Output grid (width, height), or one size for
+            a square grid.
 
     Returns:
-        psf_map_interp (torch.Tensor): Interpolated packed PSF map, shape
-            ``[C, grid_new*ks, grid_new*ks]``.
+        Tensor: A packed [C, new_height*ks, new_width*ks] map.
     """
-    if len(psf_map.shape) == 3:
-        # [C, grid_old*ks, grid_old*ks]
-        C, H, W = psf_map.shape
-        assert H % grid_old == 0 and W % grid_old == 0, (
-            "PSF map size should be divisible by grid"
-        )
-        ks = int(H / grid_old)
-        assert ks % 2 == 1, "PSF kernel size should be odd"
 
-        # Reshape from [C, grid*ks, grid*ks] to [grid_old, grid_old, C, ks, ks]
-        psf_map_interp = psf_map.reshape(C, grid_old, ks, grid_old, ks).permute(
-            1, 3, 0, 2, 4
-        )  # .reshape(grid_old, grid_old, C, ks, ks)
-    elif len(psf_map.shape) == 5:
-        # [grid_old, grid_old, C, ks, ks]
-        grid_h, grid_w, C, ks_h, ks_w = psf_map.shape
-        assert grid_h == grid_w, f"PSF map grid must be square, got {grid_h}x{grid_w}"
-        assert ks_h == ks_w, f"PSF kernel must be square, got {ks_h}x{ks_w}"
-        grid_old = grid_h
-        ks = ks_h
-        psf_map_interp = psf_map
+    def grid_size(grid):
+        if isinstance(grid, int):
+            grid = (grid, grid)
+        if (
+            not isinstance(grid, (tuple, list))
+            or len(grid) != 2
+            or any(not isinstance(dim, int) or dim <= 0 for dim in grid)
+        ):
+            raise ValueError("Use a positive grid size or a (width, height) pair.")
+        return grid
+
+    new_w, new_h = grid_size(grid_new)
+    if psf_map.ndim == 3:
+        channels, h, w = psf_map.shape
+        cols, rows = grid_size(grid_old)
+        ks = h // rows
+        if not ks or h != rows * ks or w != cols * ks:
+            raise ValueError(
+                "Packed map dimensions must divide into square PSF kernels."
+            )
+        psf_map = psf_map.reshape(channels, rows, ks, cols, ks).permute(1, 3, 0, 2, 4)
+    elif psf_map.ndim == 5:
+        rows, cols, channels, ks, kw = psf_map.shape
+        if not rows or not cols or not ks or ks != kw:
+            raise ValueError("Expected a nonempty grid of square PSF kernels.")
     else:
-        raise ValueError(
-            "PSF map should be [C, grid_old*ks, grid_old*ks] or [grid_old, grid_old, C, ks, ks]"
-        )
+        raise ValueError("Expected a packed 3-D or unpacked 5-D PSF map.")
 
-    # Reshape from [grid_old, grid_old, C, ks, ks] to [ks*ks, C, grid_old, grid_old]
-    psf_map_interp = psf_map_interp.permute(3, 4, 2, 0, 1).reshape(
-        ks * ks, C, grid_old, grid_old
+    planes = psf_map.permute(2, 3, 4, 0, 1).reshape(1, channels * ks * ks, rows, cols)
+    resized = F.interpolate(
+        planes, size=(new_h, new_w), mode="bilinear", align_corners=True
     )
-
-    # Interpolate from [ks*ks, C, grid_old, grid_old] to [ks*ks, C, grid_new, grid_new]
-    psf_map_interp = F.interpolate(
-        psf_map_interp, size=(grid_new, grid_new), mode="bilinear", align_corners=True
+    return (
+        resized.reshape(channels, ks, ks, new_h, new_w)
+        .permute(0, 3, 1, 4, 2)
+        .reshape(channels, new_h * ks, new_w * ks)
     )
-
-    # Reshape from [ks*ks, C, grid_new, grid_new] to [C, grid_new*ks, grid_new*ks]
-    psf_map_interp = (
-        psf_map_interp.reshape(ks, ks, C, grid_new, grid_new)
-        .permute(2, 3, 0, 4, 1)
-        .reshape(C, grid_new * ks, grid_new * ks)
-    )
-
-    return psf_map_interp
 
 
 def rotate_psf(psf, theta):

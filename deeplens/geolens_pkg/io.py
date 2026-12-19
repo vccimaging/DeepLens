@@ -22,6 +22,7 @@ from decimal import Decimal, InvalidOperation
 
 import torch
 
+from ..config import DEPTH
 from ..geometric_surface import (
     Aperture,
     Aspheric,
@@ -33,51 +34,37 @@ from ..geometric_surface import (
 )
 from ..material import Material
 from ..phase_surface import Binary2Phase, Phase
+from ..projection import normalize_projection
+from ._surface_formats import (
+    CODEV_MM,
+    ZEMAX_MM,
+    codev_binary2,
+    codev_phase_command,
+    codev_phase_text,
+    normalized_terms,
+    scale_radial,
+    zemax_binary2,
+)
 
 
-def _xasphere_terms(records, surf_idx):
-    """Convert sparse XDAT records to physical coefficients starting with a2."""
-    where = f"Zemax XASPHERE surface {surf_idx}"
-    if 1 not in records or 2 not in records:
-        raise ValueError(
-            f"{where} requires XDAT 1 (term count) and XDAT 2 (normalization radius)."
-        )
-    count, norm = records[1], records[2]
-    if not 0 <= count <= Aspheric.MAX_XASPHERE_TERMS or not count.is_integer():
-        raise ValueError(
-            f"{where} term count must be an integer from 0 to {Aspheric.MAX_XASPHERE_TERMS}."
-        )
-    if norm <= 0:
-        raise ValueError(f"{where} normalization radius must be positive.")
-
-    terms = [0.0] * int(count)
-    scale = Decimal(norm)
-    eps = Decimal(torch.finfo(torch.float64).eps)
-    for slot, value in records.items():
-        if slot <= 2 or value == 0:
-            continue
-        if slot > count + 2:
-            raise ValueError(
-                f"{where} has nonzero XDAT {slot} beyond its declared term count."
-            )
-        order = 2 * (slot - 2)
-        # Even a representable quotient can have a denominator beyond float64.
-        # Keep the scale factor in extended range until after division.
-        scaled = Decimal(value) / scale**order
-        coeff = float(scaled)
-        if not math.isfinite(coeff) or abs(Decimal(coeff) - scaled) > abs(scaled) * eps:
-            raise ValueError(
-                f"{where} a{order} cannot be represented at float64 precision after normalization."
-            )
-        terms[slot - 3] = coeff
-    return terms
-
-
-def _check_asphere_precision(terms, dtype, first_order=2):
+def _check_asphere_precision(terms, dtype, first_order=2, *, radius=None):
     """Refuse physical coefficients whose conversion loses the requested precision."""
     eps = torch.finfo(dtype).eps
+    log_radius = math.log(max(1.0, float(radius))) if radius is not None else 0.0
+    log_limit = math.log(torch.finfo(dtype).max)
     cast = torch.tensor(terms, dtype=dtype, device="cpu").tolist()
     for i, (value, stored) in enumerate(zip(terms, cast, strict=True)):
+        # A coefficient may fit while its sag contribution at the rim overflows.
+        power = first_order + 2 * i
+        if (
+            log_radius
+            and stored
+            and math.isfinite(stored)
+            and math.log(abs(stored)) + power * log_radius > log_limit
+        ):
+            raise ValueError(
+                f"Aspheric a{power} overflows {dtype} at the clear aperture."
+            )
         if not math.isfinite(stored) or not math.isclose(value, stored, rel_tol=eps):
             hint = " Retry with dtype=torch.float64." if dtype != torch.float64 else ""
             raise ValueError(
@@ -166,6 +153,26 @@ class GeoLensIO:
     `r_sensor`, `enpd`, `rfov_eff`, etc.).
     """
 
+    def _file_spectrum(self, waves, primary_index):
+        """Apply one-based wavelength indices after parsing the active records."""
+        if not waves:
+            return
+        if not 1 <= primary_index <= len(waves):
+            raise ValueError("Primary wavelength index is outside the active band.")
+        self.set_design_wavelengths(waves, waves[primary_index - 1])
+
+    def _export_spectrum(self, *, reverse=False):
+        """Return the active wavelength list and one-based reference index."""
+        if self._design_wavelengths is None:
+            return list(reversed(self.wvln_rgb)) if reverse else list(self.wvln_rgb), 2
+        waves = list(self.design_wavelengths)
+        if self.primary_wvln not in waves:
+            raise ValueError(
+                "Sequential export requires a primary wavelength in the design band. "
+                "Use JSON to preserve an independent primary."
+            )
+        return waves, waves.index(self.primary_wvln) + 1
+
     @staticmethod
     def _resolve_zmx_glass(glass_record):
         """Resolve a Zemax GLAS record, using embedded model values as fallback."""
@@ -252,8 +259,11 @@ class GeoLensIO:
     def read_lens_zmx(self, filename="./test.zmx"):
         """Load the lens from a Zemax .zmx sequential lens file.
 
-        Parses STANDARD, EVENASPH and XASPHERE surfaces, square SQAP apertures,
-        glasses, field definitions (YFLN, in degrees), and entrance pupil settings
+        Parses STANDARD, EVENASPH, XASPHERE, even XOSPHERE, QED_TYPE
+        (Qcon through r^18), PARAXIAL in air, and flat BINARY_2 through r^12.
+        Use `extended_formats=True` on the lens to convert centimetres, inches
+        and metres to mm. Also reads square SQAP apertures, glasses,
+        field definitions (YFLN, in degrees), and entrance pupil settings
         (ENPD/FLOA; any other aperture type, e.g. FNUM, floats the pupil on
         the stop). Populates `self.surfaces`, `self.d_sensor` [mm],
         `self.r_sensor` [mm], `self.enpd`, `self.float_enpd`, and
@@ -285,19 +295,44 @@ class GeoLensIO:
             with open(filename, "r", encoding="utf-16") as file:
                 lines = file.readlines()
 
-        # DeepLens stores every prescription length in millimetres. Silently
-        # treating an inch/centimetre prescription as millimetres changes the
-        # optical system, so reject unsupported declared units before creating
-        # any surfaces.
+        # Zemax UNIT is global. Convert lengths once, before surface construction.
+        unit_mm = None
         for line in lines:
-            parts = line.strip().split()
+            parts = line.split()
             if parts and parts[0].upper() == "UNIT":
-                if len(parts) < 2 or parts[1].upper() != "MM":
-                    declared = parts[1] if len(parts) >= 2 else "<missing>"
+                declared = parts[1].upper() if len(parts) >= 2 else "<missing>"
+                scale = ZEMAX_MM.get(declared)
+                if not self.extended_formats and declared != "MM":
                     raise ValueError(
                         f"Unsupported Zemax length unit {declared!r}; only MM is supported."
                     )
-                break
+                if scale is None:
+                    raise ValueError(f"Unsupported Zemax length unit {declared!r}.")
+                if unit_mm is not None and unit_mm != scale:
+                    raise ValueError("Conflicting Zemax length units.")
+                unit_mm = scale
+        unit_mm = unit_mm or 1.0
+
+        if self.extended_formats:
+            waves, indexed, primary, count = [], {}, 1, None
+            for line in lines:
+                tokens = line.split()
+                if not tokens:
+                    continue
+                key, values = tokens[0].upper(), tokens[1:]
+                if key == "SURF":
+                    break
+                if key == "WAVL":
+                    waves = list(map(float, values))
+                elif key == "WAVM" and len(values) >= 2:
+                    indexed[int(values[0])] = float(values[1])
+                elif key == "PWAV" and values:
+                    primary = int(values[0])
+                elif key == "FTYP" and len(values) >= 4:
+                    count = int(values[3])
+            if indexed:
+                waves = [indexed[i] for i in sorted(indexed)][:count]
+            self._file_spectrum(waves, primary)
 
         # Without ENPD (e.g. an FNUM aperture), the stop sets the pupil.
         self.enpd = None
@@ -340,9 +375,21 @@ class GeoLensIO:
                             raise ValueError(
                                 f"Invalid or repeated XDAT {slot} on Zemax surface {current_surf}."
                             )
-                        records[slot] = value
+                        records[slot] = Decimal(raw)
+                        # Qcon coefficients must be literals. Only the standard
+                        # unmodified XDAT suffix can accompany a value.
+                        flags = fields[0].split()[2:]
+                        if flags and (
+                            len(flags) not in (5, 6)
+                            or flags[5:] not in ([], ['""'])
+                            or [float(x) for x in flags[:5]]
+                            != [0.0, 0.0, 1.0, 0.0, 0.0]
+                        ):
+                            surface["_modified_xdat"] = True
                     else:
                         surface[f"PARM{slot}"] = value
+                elif key in ("PPAR", "PZUP"):
+                    surface[key] = True
                 elif fields:
                     if (
                         key.upper() == "GLAS"
@@ -359,7 +406,7 @@ class GeoLensIO:
                     self.enpd = None
                 else:
                     self.float_enpd = False
-                    self.enpd = float(stripped_line.split()[1])
+                    self.enpd = float(stripped_line.split()[1]) * unit_mm
 
             elif stripped_line.startswith("YFLN"):
                 # Parse field of view from YFLN line (field coordinates in degrees)
@@ -373,6 +420,12 @@ class GeoLensIO:
                         self.rfov_eff = (
                             max_field_deg * math.pi / 180.0
                         )  # Convert to radians
+
+        distance = (
+            float(surfs_dict.get(0, {}).get("DISZ", "INFINITY").split()[0]) * unit_mm
+        )
+        if 0 < distance < 1e9:
+            self.obj_depth = -distance
 
         self.float_foclen = False
         self.float_rfov = False
@@ -388,7 +441,16 @@ class GeoLensIO:
         unsupported_surface_types = sorted(
             "<missing>" if surface_type is None else surface_type
             for surface_type in lens_surface_types
-            if surface_type not in {"STANDARD", "EVENASPH", "XASPHERE"}
+            if surface_type
+            not in {
+                "STANDARD",
+                "EVENASPH",
+                "XASPHERE",
+                "XOSPHERE",
+                "QED_TYPE",
+                "PARAXIAL",
+                "BINARY_2",
+            }
         )
         if unsupported_surface_types:
             raise NotImplementedError(
@@ -406,7 +468,15 @@ class GeoLensIO:
                 if not key.startswith("PARM"):
                     continue
                 slot = int(key.removeprefix("PARM"))
-                if value != 0 and (surface_type != "EVENASPH" or not 1 <= slot <= 8):
+                supported = (
+                    (surface_type == "EVENASPH" and 1 <= slot <= 8)
+                    or (
+                        surface_type == "PARAXIAL"
+                        and (slot == 1 or (slot == 2 and value == 1))
+                    )
+                    or (surface_type == "BINARY_2" and slot == 0)
+                )
+                if value != 0 and not supported:
                     raise NotImplementedError(
                         f"Zemax {surface_type} surface {surf_idx} uses unsupported "
                         f"coefficient {key}={value}."
@@ -424,23 +494,41 @@ class GeoLensIO:
                     mat2_name = "air"
 
                 # A zero DIAM is automatic, like an omitted semi-diameter.
-                surf_r = float(surf_dict.get("DIAM", "0").split()[0]) or 1.0
+                surf_r = float(surf_dict.get("DIAM", "0").split()[0]) * unit_mm or 1.0
                 is_square = "SQAP" in surf_dict
                 if is_square:
                     x_half, y_half = map(float, surf_dict["SQAP"].split()[:2])
-                    surf_r = _square_radius(x_half, y_half)
-                surf_c = (
-                    float(surf_dict["CURV"].split()[0]) if "CURV" in surf_dict else 0.0
-                )
-                surf_d_next = (
-                    float(surf_dict["DISZ"].split()[0]) if "DISZ" in surf_dict else 0.0
-                )
+                    surf_r = _square_radius(x_half, y_half) * unit_mm
+                surf_c = float(surf_dict.get("CURV", "0").split()[0]) / unit_mm
+                surf_d_next = float(surf_dict.get("DISZ", "0").split()[0]) * unit_mm
                 surf_conic = float(surf_dict.get("CONI", 0.0))
 
                 # Create surface object
                 d_next_tensor = torch.as_tensor(surf_d_next, dtype=self.dtype)
                 is_stop = bool(surf_dict.get("STOP", False))
-                if surf_dict["TYPE"] == "STANDARD":
+                kind = surf_dict["TYPE"]
+                if kind in ("PARAXIAL", "BINARY_2") and (surf_c or surf_conic):
+                    raise NotImplementedError(
+                        f"Zemax {kind} requires a flat substrate."
+                    )
+                if kind == "PARAXIAL":
+                    if mat1_name != "air" or mat2_name != "air":
+                        raise NotImplementedError(
+                            "Zemax PARAXIAL requires air on both sides."
+                        )
+                    focal = surf_dict.get("PARM1", 0.0) * unit_mm
+                    s = ThinLens(
+                        r=surf_r, d_next=d_next_tensor, f=focal, is_square=is_square
+                    )
+                    if not math.isfinite(s.f.item()) or s.f.item() == 0:
+                        raise ValueError(
+                            "Zemax PARAXIAL requires a finite nonzero focal length."
+                        )
+                elif kind == "BINARY_2":
+                    s = zemax_binary2(
+                        surf_dict, unit_mm, surf_r, d_next_tensor, mat2_name, is_square
+                    )
+                elif kind == "STANDARD":
                     if surf_conic != 0.0:
                         # Zemax permits a conic constant on STANDARD surfaces.
                         # Preserve it with the equivalent zero-polynomial asphere.
@@ -476,13 +564,16 @@ class GeoLensIO:
                         )
 
                 else:
-                    if surf_dict["TYPE"] == "XASPHERE":
-                        terms = _xasphere_terms(surf_dict.get("XDAT", {}), surf_idx)
-                    else:
+                    if kind == "EVENASPH":
                         terms = [
-                            surf_dict.get(f"PARM{slot}", 0.0) for slot in range(1, 9)
+                            scale_radial(
+                                surf_dict.get(f"PARM{slot}", 0.0), 2 * slot, unit_mm
+                            )
+                            for slot in range(1, 9)
                         ]
-                    _check_asphere_precision(terms, self.dtype)
+                    else:
+                        terms = normalized_terms(surf_dict, unit_mm, surf_idx)
+                    _check_asphere_precision(terms, self.dtype, radius=surf_r)
                     s = Aspheric(
                         c=surf_c,
                         r=surf_r,
@@ -508,7 +599,7 @@ class GeoLensIO:
                     thickness != 0 and (mat1_name != "air" or terminal_glass != "air")
                 ):
                     raise ValueError("Zemax prescription is missing its image surface.")
-                self.r_sensor = float(surf_dict["DIAM"].split()[0])
+                self.r_sensor = float(surf_dict["DIAM"].split()[0]) * unit_mm
 
             else:
                 pass
@@ -516,7 +607,9 @@ class GeoLensIO:
     def write_lens_zmx(self, filename="./test.zmx"):
         """Write the lens to a Zemax .zmx sequential lens file.
 
-        Exports surfaces (STANDARD, EVENASPH or XASPHERE), materials, field definitions
+        Exports surfaces (STANDARD, EVENASPH, XASPHERE, PARAXIAL or
+        BINARY_2) in mm. Qcon and even XOSPHERE use the equivalent radial
+        polynomial. Also writes materials, field definitions
         (YFLN at 0, 0.707, and 0.99 of the effective half-FoV, in degrees),
         RGB wavelengths, and entrance-pupil settings in Zemax OpticStudio
         format. An extra image (sensor) surface is appended.
@@ -527,8 +620,9 @@ class GeoLensIO:
         Raises:
             NotImplementedError: If a surface is tilted, decentered or has no
                 Zemax form.
-            ValueError: If an asphere contains a nonfinite coefficient or
-                exceeds the 240 terms supported by XASPHERE.
+            ValueError: If an asphere contains a nonfinite coefficient,
+                exceeds 240 XASPHERE terms, or an explicit design band
+                excludes the primary wavelength.
         """
         lens_zmx_str = ""
         if self.float_enpd:
@@ -541,6 +635,9 @@ class GeoLensIO:
         # indented to the surrounding Python block) so the emitted Zemax header
         # has no leading whitespace; the SURF 0 sub-keywords are indented to
         # match the per-surface blocks emitted by ``zmx_str``.
+        waves, reference = self._export_spectrum(reverse=True)
+        wave_list = " ".join(f"{w:.12g}" for w in waves)
+        distance = -self.obj_depth if self.obj_depth != DEPTH else "INFINITY"
         head_str = f"""VERS 190513 80 123457 L123457
 MODE SEQ
 NAME
@@ -553,14 +650,14 @@ GFAC 0 0
 GCAT {" ".join(sorted(gcat))}
 XFLN 0. 0. 0.
 YFLN 0.0 {0.707 * math.degrees(self.rfov_eff)} {0.99 * math.degrees(self.rfov_eff)}
-WAVL {self.wvln_rgb[2]:.7f} {self.wvln_rgb[1]:.7f} {self.wvln_rgb[0]:.7f}
+WAVL {wave_list}
 RAIM 0 0 1 1 0 0 0 0 0
 PUSH 0 0 0 0 0 0
 SDMA 0 1 0
-FTYP 0 0 3 3 0 0 0
+FTYP 0 0 3 {len(waves)} 0 0 0
 ROPD 2
 PICB 1
-PWAV 2
+PWAV {reference}
 POLS 1 0 1 0 0 1 0
 GLRS 1 0
 GSTD 0 100.000 100.000 100.000 100.000 100.000 100.000 0 1 1 0 0 1 1 1 1 1 1
@@ -570,13 +667,29 @@ COFN COATING.DAT SCATTER_PROFILE.DAT ABG_DATA.DAT PROFILE.GRD
 SURF 0
     TYPE STANDARD
     CURV 0.0
-    DISZ INFINITY
+    DISZ {distance}
 """
         lens_zmx_str += head_str
 
         # Surface string
         for i, s in enumerate(self.surfaces):
-            surf_str = s.zmx_str(surf_idx=i + 1, d_next=s.d_next)
+            if isinstance(s, ThinLens):
+                if i and self.surfaces[i - 1].mat2.name != "air":
+                    raise NotImplementedError(
+                        "Zemax PARAXIAL requires air on both sides."
+                    )
+                focal = s.f.item()
+                if not math.isfinite(focal) or focal == 0:
+                    raise ValueError(
+                        "Zemax PARAXIAL requires a finite nonzero focal length."
+                    )
+                surf_str = (
+                    f"SURF {i + 1}\n    TYPE PARAXIAL\n    CURV 0\n"
+                    f"    PARM 1 {focal}\n    PARM 2 1\n    DISZ {s.d_next.item()}\n"
+                    f"{s._zmx_aperture(i + 1)}\n"
+                )
+            else:
+                surf_str = s.zmx_str(surf_idx=i + 1, d_next=s.d_next)
             if getattr(s, "is_aperture", False) and not isinstance(s, Aperture):
                 lines = surf_str.splitlines(keepends=True)
                 insert_at = min(2, len(lines))
@@ -605,6 +718,10 @@ SURF 0
     def read_lens_seq(self, filename="./test.seq"):
         """Load the lens from a Code V .seq sequential file.
 
+        Use `extended_formats=True` on the lens to allow RDM N curvature
+        mode, convert inch or centimetre prescriptions and retain explicit
+        CIR baffles even when the medium does not change. Rotational
+        DIF DOE records on flat substrates are supported through r^12 in mm.
         Parses spherical, conic (CON, or any surface with K) and aspheric
         surfaces (ASP, or any surface with an A-J coefficient; conic K and
         the 4th- to 20th-order coefficients A-H, J, mapped to `Aspheric`'s
@@ -644,10 +761,9 @@ SURF 0
                 the file has no image surface (SI), a surface has
                 no CIR semi-aperture and the file no EPD to default it to, an
                 aspheric command is not A-H, J letters each followed by a
-                number, or the length unit is not millimetres (`DIM I`,
-                `DIM C`).
+                number, or the length unit is unsupported or inconsistent.
             NotImplementedError: If a glass is private or missing from the catalogs,
-                the file is in curvature mode (`RDM NO`), STO carries a
+                the file uses curvature mode without `extended_formats`, STO carries a
                 qualifier (`STO S3`) or does not follow a lens surface's S
                 line, RDY, CUY, THI or GLA carries a qualifier (`THI S3 5`)
                 or does not follow an SO or S line, a CIR under a surface
@@ -657,7 +773,7 @@ SURF 0
                 position no DeepLens surface here holds: a mirror (REFL
                 glass, or a REFL or TIR mode in RMD or after the S-line
                 glass), SPS, XTO, YTO, RDX, CUX,
-                DIF, or a nonzero XDE, YDE, ZDE, ADE, BDE or CDE.
+                unsupported diffraction geometry, or a nonzero XDE, YDE, ZDE, ADE, BDE or CDE.
         """
         self._load_prescription(filename, type(self)._parse_lens_seq)
         return self
@@ -693,6 +809,10 @@ SURF 0
 
         print("Beginning to parse surface data...\n")
 
+        unit_mm = 1.0
+        declared_unit = None
+        file_waves, primary_index = [], 1
+        curvature_mode = False
         private_glasses = set()
         private_catalog_line = None  # the line of a PRV block not yet closed
         for line_num, line in _seq_commands(lines):
@@ -710,29 +830,46 @@ SURF 0
                 elif words[0] != "PWL":
                     private_glasses.add(words[0].strip("'\""))
                 continue
-            # DeepLens lengths are millimetres, and the S lines below are read
-            # as radii. A file in inches or centimetres (DIM I, DIM C), or in
-            # curvature mode (RDM NO), would be misread length by length.
+            if self.extended_formats and command == "WL":
+                file_waves = [float(w) / 1000 for w in values]
+                continue
+            if self.extended_formats and command == "REF" and values:
+                primary_index = int(values[0])
+                continue
             if command in ("DIM", "DDM"):
-                unit = values[0] if values else "<missing>"
-                if unit not in ("M", "MM"):
+                unit = values[0] if len(values) == 1 else "<invalid>"
+                scale = CODEV_MM.get(unit)
+                if scale is None or (not self.extended_formats and scale != 1.0):
                     raise ValueError(
-                        f"Unsupported Code V length unit {command} {unit} on line "
-                        f"{line_num}; only millimetres are supported."
+                        f"Unsupported Code V length unit {command} {unit} on line {line_num}."
                     )
+                if declared_unit is not None and scale != declared_unit:
+                    raise ValueError("Conflicting Code V length units.")
+                if scale != unit_mm and (
+                    surfaces
+                    or current_surface
+                    or self.enpd is not None
+                    or (field and field[0] == "YIM")
+                ):
+                    raise ValueError(
+                        "Declare non-mm Code V units before prescription lengths."
+                    )
+                declared_unit = unit_mm = scale
                 continue
             if command == "RDM":
-                if values and values[0].startswith("N"):
+                if values not in ([], ["Y"], ["YES"], ["N"], ["NO"]):
+                    raise ValueError(f"Invalid Code V radius mode {line!r}.")
+                curvature_mode = values in (["N"], ["NO"])
+                if curvature_mode and not self.extended_formats:
                     raise NotImplementedError(
-                        f"Code V curvature mode ({line}, line {line_num}) is not "
-                        "supported; the reader takes S-line values as radii."
+                        f"Code V curvature mode ({line}, line {line_num}) requires extended_formats=True."
                     )
                 continue
             # Every command not handled below (TITLE, WL, REF, XAN, ...) is
             # ignored.
             # Read entrance pupil diameter
             if command == "EPD":
-                self.enpd = float(values[0])
+                self.enpd = float(values[0]) * unit_mm
                 self.float_enpd = False
                 print(
                     f"[Line {line_num}] EPD={self.enpd} -> default radius={self.enpd / 2.0}"
@@ -750,12 +887,12 @@ SURF 0
                 continue
             # Read image height field
             if command == "YIM":
-                heights = [abs(float(x)) for x in values if float(x) != 0.0]
+                heights = [abs(float(x)) * unit_mm for x in values if float(x) != 0.0]
                 field = ("YIM", max(heights)) if heights else None
                 continue
             # Object surface
             if command == "SO":
-                thickness = float(values[1]) if len(values) > 1 else 1e10
+                thickness = float(values[1]) * unit_mm if len(values) > 1 else 1e10
 
                 current_surface = {
                     "type": "OBJECT",
@@ -774,8 +911,8 @@ SURF 0
                     surfaces.append(current_surface)
                     surface_index += 1
 
-                radius_value = float(values[0]) if len(values) > 0 else 0.0
-                thickness = float(values[1]) if len(values) > 1 else 0.0
+                shape = float(values[0]) if values else 0.0
+                thickness = float(values[1]) * unit_mm if len(values) > 1 else 0.0
                 material = values[2] if len(values) > 2 else "AIR"
                 # A refract mode after the glass, as in RMD, can make a mirror.
                 if any(v in ("REFL", "TIR") for v in values[3:]):
@@ -783,15 +920,13 @@ SURF 0
                         f"Code V command {line!r} (line {line_num}) is not supported."
                     )
 
-                # Key: compute curvature C = 1/R
-                if abs(radius_value) > 1e-10:
-                    curvature = 1.0 / radius_value
-                else:
-                    curvature = 0.0
-
+                curvature = (
+                    (shape if curvature_mode else 1.0 / shape) / unit_mm
+                    if shape
+                    else 0.0
+                )
                 current_surface = {
                     "type": "STANDARD",
-                    "radius": radius_value,
                     "curvature": curvature,
                     "thickness": thickness,
                     "material": material,
@@ -803,7 +938,7 @@ SURF 0
                 }
 
                 print(
-                    f"[Line {line_num}] Surface{surface_index}: R={radius_value:.4f} → C={curvature:.6f}, T={thickness}, Mat={material}"
+                    f"[Line {line_num}] Surface{surface_index}: C={curvature:.6f}, T={thickness}, Mat={material}"
                 )
                 continue
             # Image surface - do not append yet, wait for CIR
@@ -812,7 +947,7 @@ SURF 0
                     surfaces.append(current_surface)
                     surface_index += 1
 
-                thickness = float(values[0]) if values else 0.0
+                thickness = float(values[0]) * unit_mm if values else 0.0
 
                 current_surface = {
                     "type": "IMAGE",
@@ -833,11 +968,22 @@ SURF 0
                     f"Code V command {line!r} (line {line_num}) is not "
                     "supported; only a bare STO under a lens surface's S line is."
                 )
+            if command in ("DIF", "HOR", "HWL", "HCT", "HCO", "HCC"):
+                if (
+                    not current_surface
+                    or current_surface["type"] == "IMAGE"
+                    or unit_mm != 1.0
+                ):
+                    raise NotImplementedError(
+                        f"Code V command {line!r} requires a lens surface in mm."
+                    )
+                codev_phase_command(current_surface, command, values)
+                continue
             # A shape or position the surfaces below cannot hold is refused
             # rather than dropped, wherever it appears (in the header and
             # under SO too, where no lens surface is open): special surfaces
             # (SPS), toroids and anamorphic curvatures (XTO, YTO, RDX, CUX),
-            # diffractive surfaces (DIF), a nonzero decenter or tilt, and a
+            # a nonzero decenter or tilt, and a
             # mirror (RMD REFL or TIR).
             decentered = False
             if command in ("XDE", "YDE", "ZDE", "ADE", "BDE", "CDE"):
@@ -846,11 +992,7 @@ SURF 0
                 except ValueError:  # a qualifier, e.g. a surface range
                     decentered = True
             mirror = command == "RMD" and any(v in ("REFL", "TIR") for v in values)
-            if (
-                decentered
-                or mirror
-                or command in ("SPS", "XTO", "YTO", "RDX", "CUX", "DIF")
-            ):
+            if decentered or mirror or command in ("SPS", "XTO", "YTO", "RDX", "CUX"):
                 raise NotImplementedError(
                     f"Code V command {line!r} (line {line_num}) is not supported."
                 )
@@ -862,6 +1004,12 @@ SURF 0
                     (value,) = values
                     if command != "GLA":
                         value = float(value)
+                        if command == "THI":
+                            value *= unit_mm
+                        elif command == "CUY":
+                            value /= unit_mm
+                        elif command == "RDY":
+                            value *= unit_mm
                 except ValueError as exc:
                     raise NotImplementedError(
                         f"Code V command {line!r} (line {line_num}) is not "
@@ -881,7 +1029,7 @@ SURF 0
                     current_surface["material"] = value
                 else:
                     if command == "RDY":
-                        value = 1.0 / value if abs(value) > 1e-10 else 0.0
+                        value = 1.0 / value if value else 0.0
                     current_surface["curvature"] = value
                 continue
             # Handle surface attributes (CIR, STO, ASP, K, A~J, etc.)
@@ -906,7 +1054,7 @@ SURF 0
                     if qualifier == ["EDG"]:
                         continue
                     try:
-                        radius = float(values[-1])
+                        radius = float(values[-1]) * unit_mm
                     except (IndexError, ValueError):
                         radius = None
                     if radius is None or qualifier not in ([], ["CLR"]):
@@ -947,17 +1095,25 @@ SURF 0
                                 f"Code V command {line!r} (line {line_num}) is "
                                 "not A-H, J letters each followed by a value."
                             )
-                        key, value = pair
+                        key, raw = pair
                         try:
-                            value = float(value)
+                            value = float(raw)
+                            if not math.isfinite(value) or (
+                                value == 0 and Decimal(raw) != 0
+                            ):
+                                raise ValueError
                         except ValueError as exc:
                             raise ValueError(
-                                f"Code V aspheric coefficient {key} {value!r} "
+                                f"Code V aspheric coefficient {key} {raw!r} "
                                 f"(line {line_num}) is not a number."
                             ) from exc
-                        current_surface["asph_coeffs"][key] = value
+                        power = 4 + 2 * asph_keys.index(key)
+                        current_surface["asph_coeffs"][key] = scale_radial(
+                            value, power, unit_mm
+                        )
                         print(f"[Line {line_num}]   → {key}={value}")
 
+        self._file_spectrum(file_waves, primary_index)
         # Save the last surface
         if current_surface:
             surfaces.append(current_surface)
@@ -1041,7 +1197,8 @@ SURF 0
                 r = _square_radius(surf.get("REX"), surf.get("REY"))
             elif r is None and self.enpd is not None:
                 r = self.enpd / 2.0
-            d_next = surf.get("thickness", 0.0)
+            thickness = surf.get("thickness", 0.0)
+            d_next = torch.as_tensor(thickness, dtype=self.dtype)
             is_stop = surf.get("is_stop", False)
             if r is None:
                 raise ValueError(
@@ -1056,15 +1213,31 @@ SURF 0
             # Create surface object. A surface that cannot be built (e.g. an
             # unknown glass) raises, rather than leaving a lens without it.
             created = None
-            # Case 1: pure aperture (air on both sides + STO flag)
-            if is_stop and current_material == "air" and previous_material == "air":
+            if "doe" in surf:
+                created = codev_binary2(
+                    surf, r, d_next, current_material, is_square, self.primary_wvln
+                )
+            elif is_stop and current_material == "air" and previous_material == "air":
                 created = Aperture(r=r, d_next=d_next, is_square=is_square)
                 print(f"   Created pure aperture: Aperture(r={r:.4f}, d={d:.4f})")
 
-            # A square aperture can clip rays even when the medium is unchanged.
-            elif current_material != previous_material or is_square:
+            # An explicit aperture can clip rays even without a medium change.
+            elif (
+                current_material != previous_material
+                or is_square
+                or (self.extended_formats and surf["diameter"] is not None)
+            ):
                 k = surf.get("conic", 0.0)
-                if surf_type == "STANDARD" and k == 0.0:
+                if (
+                    current_material == previous_material
+                    and not c
+                    and not k
+                    and surf_type == "STANDARD"
+                ):
+                    created = Plane(
+                        r=r, d_next=d_next, mat2=current_material, is_square=is_square
+                    )
+                elif surf_type == "STANDARD" and k == 0.0:
                     created = Spheric(
                         c=c,
                         r=r,
@@ -1085,7 +1258,10 @@ SURF 0
                     # orders as Aspheric's ai = [a4, a6, ..., a20].
                     ai = []
                     if surf_type == "ASPHERIC":
-                        ai = [asph_coeffs.get(key, 0.0) for key in "ABCDEFGHJ"]
+                        ai = [asph_coeffs.get(key, 0.0) for key in asph_keys]
+                        _check_asphere_precision(
+                            ai, self.dtype, first_order=4, radius=r
+                        )
 
                     created = Aspheric(
                         c=c,
@@ -1118,10 +1294,10 @@ SURF 0
                 created.is_aperture = is_stop
                 self.surfaces.append(created)
             else:
-                pending_gap += d_next
+                pending_gap += thickness
 
             # Key: accumulate distance at the end of the loop
-            d += d_next
+            d += thickness
             print(f"   After accumulation: d={d:.4f}")
             previous_material = current_material
 
@@ -1143,7 +1319,7 @@ SURF 0
             # calc_foclen caches efl, foclen and bfl. Until post_computation
             # initializes the pupil, set_sensor_res must skip calc_fov.
             del self.efl, self.foclen, self.bfl
-            self.r_sensor = foclen * math.tan(math.radians(field[1]))
+            self.r_sensor = foclen * self.image_height_ratio(math.radians(field[1]))
         else:
             self.r_sensor = 18.0
             print(
@@ -1161,11 +1337,11 @@ SURF 0
         """Write the lens to a Code V .seq sequential file.
 
         Exports refractive surfaces (spheric, flat `Plane`, and aspheric with
-        conic K and the 4th- to 20th-order coefficients A-H, J), pure
-        apertures as `STO` air surfaces, the `STO` flag of a refractive stop,
+        conic K and the 4th- to 20th-order coefficients A-H, J), planar
+        `Binary2Phase` surfaces as rotational DIF DOE records, pure apertures as `STO` air surfaces, the `STO` flag of a refractive stop,
         materials, field angles (YAN at 0, 0.707, and 0.99 of the effective
-        half-FoV, in degrees), the lens's `wvln_rgb` (WL, in nm, with the
-        green one as reference wavelength 2), entrance pupil diameter (for a
+        half-FoV, in degrees), the design band (WL in nm, REF indexes the
+        primary) or the RGB triplet (reference 2), entrance pupil diameter (for a
         floating pupil, the paraxial one the stop gives), and the image
         surface in Code V format.
 
@@ -1176,6 +1352,7 @@ SURF 0
             self (GeoLens): The updated lens (for chaining).
 
         Raises:
+            ValueError: An explicit design band excludes the primary wavelength.
             NotImplementedError: If a surface is tilted or decentered, or the
                 lens has a surface type the writer
                 cannot express, e.g. `QTypeFreeform`, `Cubic` or `ThinLens`,
@@ -1190,17 +1367,20 @@ SURF 0
         # Code V has no floating pupil, so export the paraxial entrance pupil
         # diameter that the stop size gives.
         enpd = 2 * float(self.entr_pupilr_parax) if self.float_enpd else self.enpd
-        # The lens's own R, G, B wavelengths in nm, as the Zemax writer's WAVL;
-        # REF 2 is the green one, as its PWAV 2.
-        wl = " ".join(f"{1000 * w:g}" for w in self.wvln_rgb)
+        waves, reference = self._export_spectrum()
+        wl = " ".join(f"{1000 * w:.12g}" for w in waves)
+        weights = " ".join(
+            "2" if i == reference else "1" for i in range(1, len(waves) + 1)
+        )
+        distance = -self.obj_depth if self.obj_depth != DEPTH else 1e13
 
         head_str = f"""RDM;LEN       "VERSION: 2023.03       LENS VERSION: 89       Creation Date:  {current_date}"
     TITLE 'Lens Design'
     EPD   {enpd}
     DIM   M
     WL    {wl}
-    REF   2
-    WTW   1 2 1
+    REF   {reference}
+    WTW   {weights}
     INI   '   '
     XAN   0.0 0.0 0.0
     YAN   0.0  {0.707 * math.degrees(self.rfov_eff)} {0.99 * math.degrees(self.rfov_eff)}
@@ -1208,7 +1388,7 @@ SURF 0
     VUY   0.0 0.0 0.0
     VLY   0.0 0.0 0.0
     DOR   1.15 1.05
-    SO    0.0 0.1e14
+    SO    0.0 {distance}
     """
 
         lens_seq_str = head_str
@@ -1222,7 +1402,13 @@ SURF 0
             material_str = "" if material_name == "air" else f" {material_name.upper()}"
 
             surf_type = surf.__class__.__name__
-            if surf_type not in ("Aperture", "Spheric", "Aspheric", "Plane"):
+            if surf_type not in (
+                "Aperture",
+                "Spheric",
+                "Aspheric",
+                "Plane",
+                "Binary2Phase",
+            ):
                 raise NotImplementedError(
                     f"Code V export does not support {surf_type} surfaces."
                 )
@@ -1243,7 +1429,12 @@ SURF 0
             is_aspheric = surf_type == "Aspheric"
             is_stop_surface = getattr(surf, "is_aperture", False)
 
-            if is_aspheric:
+            if isinstance(surf, Binary2Phase):
+                surf_str = f"S     0.0 {d_next}{material_str}\n" + aperture
+                if is_stop_surface:
+                    surf_str += "  STO\n"
+                surf_str += codev_phase_text(surf, self.primary_wvln)
+            elif is_aspheric:
                 # Code V's ASP has A-J (a4 to a20) but no ρ² term. Refuse a
                 # legacy a2 or a22+ rather than drop it, unless its sag is
                 # round-off (e.g. pancake's 2e-14 a2).
@@ -1404,7 +1595,7 @@ SURF 0
             raise ValueError(
                 "primary_wvln must be a scalar satisfying 0.1 < wavelength < 10 µm."
             )
-        if wvln_rgb.numel() != 3 or not bool(
+        if wvln_rgb.shape != (3,) or not bool(
             ((wvln_rgb > 0.1) & (wvln_rgb < 10.0)).all().item()
         ):
             raise ValueError("wvln_rgb must contain three wavelengths in (0.1, 10) µm.")
@@ -1413,8 +1604,14 @@ SURF 0
         ):
             raise ValueError("obj_depth must be a finite negative distance [mm].")
         self.primary_wvln = primary_wvln.item()
-        self.wvln_rgb = wvln_rgb.tolist()
         self.obj_depth = obj_depth.item()
+        if "design_wavelengths" in data:
+            self.set_design_wavelengths(
+                data["design_wavelengths"], data.get("primary_wvln")
+            )
+        if "wvln_rgb" in data:
+            self.wvln_rgb = wvln_rgb.tolist()
+        self.projection = normalize_projection(data.get("projection", self.projection))
         self.enpd = data.get("enpd", None)
         self.float_enpd = True if self.enpd is None else False
         self.float_foclen = False
@@ -1448,6 +1645,10 @@ SURF 0
         data["primary_wvln"] = self.primary_wvln
         data["wvln_rgb"] = list(self.wvln_rgb)
         data["obj_depth"] = self.obj_depth
+        if self.projection != "rectilinear":
+            data["projection"] = self.projection
+        if self._design_wavelengths is not None:
+            data["design_wavelengths"] = list(self.design_wavelengths)
         if self.float_enpd is False:
             data["enpd"] = self.enpd
         data["r_sensor"] = self.r_sensor

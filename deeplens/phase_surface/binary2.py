@@ -92,8 +92,8 @@ class Binary2Phase(Phase):
 
         Args:
             surf_dict (dict): Surface parameters. Requires keys "r" and "d_next";
-                optionally "order2".."order12", "norm_radii", "mat2", and
-                "is_square".
+                optionally "order2".."order12", "norm_radii", "mat2",
+                "is_square" and "diffraction_order".
 
         Returns:
             obj (Binary2Phase): The constructed phase surface.
@@ -114,6 +114,10 @@ class Binary2Phase(Phase):
             mat2,
             is_square=is_square,
         )
+        order = surf_dict.get("diffraction_order", 1)
+        if isinstance(order, bool) or not isinstance(order, int):
+            raise ValueError("Binary2Phase diffraction order must be an integer.")
+        obj.diffraction_order = order
         return obj
 
     def phi(self, x, y):
@@ -262,6 +266,17 @@ class Binary2Phase(Phase):
         self.order10 = ckpt["order10"].to(self.device)
         self.order12 = ckpt["order12"].to(self.device)
 
+    def _check_export_pose(self, surf_idx):
+        """Refuse a tilted or decentered substrate in a centered prescription."""
+        if (
+            self.pos_x.item()
+            or self.pos_y.item()
+            or not torch.equal(self.vec_local, self.vec_global)
+        ):
+            raise NotImplementedError(
+                f"Cannot export tilted or decentered Binary2Phase at surface {surf_idx}."
+            )
+
     def zmx_str(self, surf_idx, d_next):
         """Return the Zemax BINARY_2 surface block as a string.
 
@@ -276,6 +291,7 @@ class Binary2Phase(Phase):
         Returns:
             zmx_str (str): Multi-line Zemax surface description.
         """
+        self._check_export_pose(surf_idx)
         coeffs = [
             self.order2.item(),
             self.order4.item(),
@@ -296,12 +312,13 @@ class Binary2Phase(Phase):
         if self.mat2.name != "air":
             glass = f"    GLAS {self.mat2.zmx_glass()}\n"
 
+        square = f"    SQAP {self.w / 2} {self.h / 2} 0\n" if self.is_square else ""
         zmx_str = f"""SURF {surf_idx}
     TYPE BINARY_2
     CURV 0.0
     DISZ {d_next.item()}
     DIAM {self.r} 1 0 0 1 ""
-{glass}    PARM 0 {self.diffraction_order}
+{square}{glass}    PARM 0 {self.diffraction_order}
     PARM 1 0
     PARM 2 0
     PARM 3 0
@@ -326,6 +343,7 @@ class Binary2Phase(Phase):
             "r": self.r,
             "is_square": self.is_square,
             "param_model": self.param_model,
+            "diffraction_order": self.diffraction_order,
             "order2": self.order2.item(),
             "order4": self.order4.item(),
             "order6": self.order6.item(),
