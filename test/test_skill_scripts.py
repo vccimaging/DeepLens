@@ -252,3 +252,38 @@ def test_cpu_optimization_is_capped_at_a_smoke_test(tmp_path):
     )
     assert result.returncode != 0
     assert "smoke test of at most 20 iterations" in result.stderr
+
+
+def test_design_check_working_diffraction_limit(close_focus_lens_file):
+    """The 550 nm reference at 1:1 uses the image-side cone."""
+    out = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS / "check_design.py"),
+            str(close_focus_lens_file),
+            "--foclen",
+            "20",
+            "--fnum",
+            "2",
+            "--fov",
+            "8",
+            "--object-distance",
+            "40",
+            "--mtf-freq",
+            "300",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    data = json.loads(out[out.index("{\n") :])
+    assert data["mtf_diffraction_limited_by_wavelength_nm"]["550"] == pytest.approx(
+        0.221, abs=0.0005
+    )
+    for key, geometric in data["mtf_tan_sag_by_wavelength_nm"].items():
+        if geometric["550"] is None:
+            continue
+        cap = data["mtf_fields"][key]["diffraction_limited_by_wavelength_nm"]["550"]
+        assert data["mtf_with_diffraction_by_wavelength_nm"][key][
+            "550"
+        ] == pytest.approx([cap * v for v in geometric["550"]], abs=1e-3)

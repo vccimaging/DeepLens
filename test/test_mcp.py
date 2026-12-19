@@ -953,3 +953,97 @@ def test_output_directory_cannot_escape_workspace(tmp_path):
     (tmp_path / ".deeplens-mcp").symlink_to(tmp_path.parent, target_is_directory=True)
     with pytest.raises(ValueError, match="must not be a symlink"):
         create_server(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "tool", ["compute_mtf", "compute_mtf_fields", "compare_refocus", "compute_psf"]
+)
+def test_mcp_working_diffraction_limit(close_focus_lens_file, tool):
+    """At 1:1 the physical image cone cuts off before 500 lp/mm at 550 nm."""
+    server = create_server(close_focus_lens_file.parent)
+    options = {"num_rays": 1024, "kernel_size": 32, "object_distance_mm": 40.0}
+    if tool != "compute_psf":
+        options["frequencies_cycles_per_mm"] = [300.0, 500.0]
+    if tool in ("compute_mtf_fields", "compare_refocus"):
+        options["wavelengths_nm"] = [550.0]
+    else:
+        options["wavelength_nm"] = 550.0
+    if tool == "compare_refocus":
+        options["num_fields"] = 2
+    result = asyncio.run(server.call_tool(tool, options)).structured_content["data"]
+    working = math.hypot(40, 5) / 10
+    if tool == "compute_psf":
+        assert result["diffraction_limit"]["airy_radius_um"] == pytest.approx(
+            1.22 * 0.55 * working
+        )
+    elif tool == "compare_refocus":
+        rows = [
+            r
+            for r in result["mtf_with_diffraction"]
+            if r["frequency_cycles_per_mm"] == 500.0
+        ]
+        assert rows and all(r["as_saved"] == 0 and r["refocused"] == 0 for r in rows)
+    else:
+        rows = [result] if tool == "compute_mtf" else result["rows"]
+        assert rows[0]["at_frequencies"][0]["diffraction_limited"] == pytest.approx(
+            0.22055574671921824
+        )
+        assert all(r["at_frequencies"][1]["diffraction_limited"] == 0 for r in rows)
+
+
+def test_mcp_ftheta_uses_projection_for_angles(tmp_path):
+    data = json.loads(Path("datasets/lenses/cellphone/cellphone68deg.json").read_text())
+    data["projection"] = "ftheta"
+    (tmp_path / "lens.json").write_text(json.dumps(data))
+    result = asyncio.run(
+        create_server(tmp_path).call_tool(
+            "compute_mtf", {"field_angle_deg": 30.0, "num_rays": 1024}
+        )
+    ).structured_content
+    field = result["data"]["field"]
+    assert field["object_angle_deg"] == pytest.approx(30.0)
+    assert field["relative_field"] == pytest.approx(30.0 / field["full_field_deg"])
+    assert field["half_height_angle_deg"] == pytest.approx(
+        math.degrees(data["sensor_size"][1] / (2 * data["foclen"])), rel=1e-5
+    )
+
+
+def test_mcp_missing_cone_preserves_geometric_mtf(tmp_path, monkeypatch):
+    """No measured cone means no corrected estimate, including in field bounds."""
+    (tmp_path / "lens.json").write_bytes(
+        Path("datasets/lenses/cellphone/cellphone68deg.json").read_bytes()
+    )
+    server = create_server(tmp_path)
+    original = GeoLens.working_f_number
+
+    def no_cone(*args, **kwargs):
+        result = original(*args, **kwargs)
+        result["working_f_number"].fill_(float("nan"))
+        result["pupil_fraction"].zero_()
+        return result
+
+    monkeypatch.setattr(GeoLens, "working_f_number", no_cone)
+    args = {
+        "relative_fields": [0.0],
+        "wavelengths_nm": [550.0],
+        "num_rays": 1024,
+        "frequencies_cycles_per_mm": [50.0],
+    }
+    result = asyncio.run(
+        server.call_tool("compute_mtf_fields", args)
+    ).structured_content
+    assert result["metadata"]["diff_limit_model"] == "working"
+    row = result["data"]["rows"][0]
+    assert row["valid"] and row["diffraction_limit"] is None
+    point = row["at_frequencies"][0]
+    assert point["tangential"] is not None
+    assert point["tangential_with_diffraction"] is None
+    assert point["diffraction_limited"] is None
+    assert result["data"]["bounds"][0]["with_diffraction"] is None
+    assert any("cone" in warning for warning in result["warnings"])
+
+    infinity = asyncio.run(
+        server.call_tool("compute_mtf_fields", {**args, "object_distance_mm": 1e9})
+    ).structured_content
+    assert infinity["metadata"]["diff_limit_model"] == "nominal"
+    assert infinity["data"]["bounds"][0]["with_diffraction"] is not None

@@ -265,3 +265,33 @@ def assert_layout_colours_mark_fields(monkeypatch):
         assert len(fields) == 3
 
     return check
+
+
+@pytest.fixture
+def close_focus_lens_file(tmp_path):
+    """A nominal f/2 thin lens at unit magnification with a resolved cutoff."""
+    import json
+
+    source = tmp_path / "lens.json"
+    source.write_text(
+        json.dumps(
+            {
+                "r_sensor": 5 / 2**0.5,
+                "sensor_res": [6000, 6000],
+                "obj_depth": -40.0,
+                "primary_wvln": 0.55,
+                "wvln_rgb": [0.65, 0.55, 0.45],
+                "surfaces": [
+                    {"type": "Aperture", "r": 5.0, "d_next": 0.0, "mat2": "air"},
+                    {
+                        "type": "ThinLens",
+                        "r": 6.0,
+                        "d_next": 40.0,
+                        "f": 20.0,
+                        "mat2": "air",
+                    },
+                ],
+            }
+        )
+    )
+    return source
