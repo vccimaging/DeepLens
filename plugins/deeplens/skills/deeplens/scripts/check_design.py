@@ -22,6 +22,7 @@ import torch
 
 from deeplens import GeoLens
 from deeplens.config import INFINITY_DISTANCE
+from deeplens.geolens_pkg.eval_mtf import _field_f_numbers, diffraction_mtf
 
 parser = argparse.ArgumentParser()
 parser.add_argument("lens")
@@ -107,24 +108,26 @@ cra = (
     if valid.any()
     else None
 )
-mtf, mtf_rgb, mtf_fields, mtf_limit = {}, {}, {}, {}
+mtf, mtf_rgb, mtf_fields, mtf_real = {}, {}, {}, {}
 nyquist = 0.5 / lens.pixel_size
 if args.mtf_freq:
-    for wvln in lens.wvln_rgb:
-        # Aberration-free MTF of the same F-number pupil at this wavelength.
-        nu = min(args.mtf_freq * wvln * 1e-3 * float(lens.fnum), 1.0)
-        phi = math.acos(nu)
-        mtf_limit[f"{wvln * 1000:.0f}"] = round(
-            2 / math.pi * (phi - math.cos(phi) * math.sin(phi)), 3
-        )
-    # Rows at relative fields of the target half-diagonal FoV (1 = full field at
-    # the sensor corner), placed along sensor y.
-    rows = {f"field{r}": r for r in (0.0, 0.7, 1.0)}
-    for key, relative in rows.items():
+    fields = (0.0, 0.7, 1.0)
+    angles_deg = [relative * args.fov / 2 for relative in fields]
+    waves = np.asarray(lens.wvln_rgb)
+    numbers, fractions = _field_f_numbers(lens, waves, angles_deg, depth)
+    limits = diffraction_mtf(args.mtf_freq, waves[:, None], numbers.cpu().numpy())
+    for index, relative in enumerate(fields):
+        key = f"field{relative}"
         y = lens.relative_field_to_sensor_y(relative)
+        caps = {
+            f"{w * 1000:.0f}": round(float(v), 3) if np.isfinite(v) else None
+            for w, v in zip(waves, limits[:, index], strict=True)
+        }
         mtf_fields[key] = {
-            "object_angle_deg": round(relative * args.fov / 2, 2),
+            "object_angle_deg": round(angles_deg[index], 2),
             "sensor_y": round(y, 4),
+            "diff_limit_model": "nominal" if fractions is None else "working",
+            "diffraction_limited_by_wavelength_nm": caps,
         }
         pairs = {}
         for wvln in dict.fromkeys([*lens.wvln_rgb, lens.primary_wvln]):
@@ -146,6 +149,12 @@ if args.mtf_freq:
             )
         mtf[key] = pairs[lens.primary_wvln]
         mtf_rgb[key] = {f"{w * 1000:.0f}": pairs[w] for w in lens.wvln_rgb}
+        mtf_real[key] = {
+            w: [round(v * caps[w], 3) for v in pair]
+            if pair is not None and caps[w] is not None
+            else None
+            for w, pair in mtf_rgb[key].items()
+        }
 
 
 def worst_mtf(rows):
@@ -155,16 +164,6 @@ def worst_mtf(rows):
         return None
     return min(min(pair) for pair in pairs)
 
-
-# Geometric MTF ignores diffraction; times the diffraction-limited MTF it
-# estimates the real MTF, which MTF specs should be checked against.
-mtf_real = {
-    key: {
-        w: [round(v * mtf_limit[w], 3) for v in pair] if pair else None
-        for w, pair in pairs.items()
-    }
-    for key, pairs in mtf_rgb.items()
-}
 
 print(
     json.dumps(
@@ -187,7 +186,9 @@ print(
             "mtf_fields": mtf_fields,
             "mtf_tan_sag_by_wavelength_nm": mtf_rgb,
             "mtf_worst_over_rgb": worst_mtf(mtf_rgb),
-            "mtf_diffraction_limited_by_wavelength_nm": mtf_limit,
+            "mtf_diffraction_limited_by_wavelength_nm": mtf_fields.get(
+                "field0.0", {}
+            ).get("diffraction_limited_by_wavelength_nm", {}),
             "mtf_with_diffraction_by_wavelength_nm": mtf_real,
             "mtf_worst_with_diffraction": worst_mtf(mtf_real),
             "spot_at_target_fields": {

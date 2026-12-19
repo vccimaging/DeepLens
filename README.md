@@ -220,6 +220,8 @@ Restart or reconnect your agent after registration, and check `/mcp` in Codex CL
 
 The server accepts any lens file that `GeoLens` loads (`.json`, `.zmx`, or `.seq`, at most 1 MiB) inside the workspace, or inside the system temporary directories where agents keep scratch copies; start it with `--workspace-only` to read the workspace alone. `lens_path` is relative to the workspace or absolute; omitted, it is the workspace's only top-level lens file (or `lens.json`). `inspect_lens` also saves the lens as native DeepLens JSON, which converts Zemax and Code V files. Use `wavelength_nm` for monochromatic calculations and positive `object_distance_mm` for object distance; omitting the distance uses the prescription. `field_xy` gives normalized sensor x/y coordinates for PSF. MTF's `relative_field` in [0, 1] is the object angle over the half-diagonal FoV, so 1 means the full field at the sensor corner, as in spot analysis; `field_angle_deg` sets the angle instead, and results report each field's angle. `ray_aiming=true` aims collimated bundles at the stop for wide-angle lenses with a small stop. Spot analysis uses the same relative fields, up to the real half-diagonal FoV, and reports each angle in degrees. A `seed` controls repeatable sampling.
 
+For finite object distances, the MTF tools and `compute_psf` use the working F-number for each field and wavelength when supported. The on-axis prescription values from `inspect_lens` use the nominal F-number. At infinity and for unsupported aperture models the nominal approximation applies.
+
 Use `object_distance_mm=1e9` for infinity. At infinity, spot analysis, geometric PSFs and MTF use collimated rays and respect `ray_aiming`. Finite object points use point-source rays. `compare_refocus` keeps the saved lens's object angles fixed and flags angles outside the refocused sensor field. Check `metadata.assumed_sensor_fields` and the warnings before using pixel-based results.
 
 Analysis calculations are bounded: at most 16,384 PSF rays per field and wavelength, a 128 × 128 PSF kernel, nine spot fields, six fields by four wavelengths per multi-field MTF call, nine fields by four wavelengths per refocus comparison, a 9 × 9 PSF map, and 41 distortion fields. Results include numerical summaries that name the lens file measured and its sensor offset from best focus (`lens_state`) and PNG previews where applicable; full artifacts are saved under `<workspace>/.deeplens-mcp`. Zero surviving rays are reported as unavailable measurements. Lens files are read only. Optimization, coherent PSF, arbitrary code execution, and hosted access are outside the MCP interface's scope. The examples above use CPU; they make no CUDA performance claim. Tool results passed to an agent's hosted model may leave your machine.
@@ -250,7 +252,7 @@ To run the focused checks after installing the MCP extra and pytest:
 
 ```bash
 python -m pip install pytest
-python -m pytest test/test_mcp*.py test/test_spot_diagnostics.py test/test_sensor_ray_sampling.py
+python -m pytest test/test_mcp*.py test/test_design_constraints.py test/test_sensor_ray_sampling.py
 ```
 
 ## In-House Extensions

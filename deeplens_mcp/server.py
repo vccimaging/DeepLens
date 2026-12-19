@@ -238,7 +238,9 @@ def mtf_at_frequencies(frequency, tangential, sagittal, requested, cutoff):
 
     Each row also gives the diffraction-limited MTF and its product with the
     geometric values; frequencies past the curve's end (the sensor Nyquist)
-    have no geometric value. Returns the rows and those frequencies.
+    have no geometric value. If the image cone is unmeasurable, keep the
+    geometric values and leave the diffraction columns null. Returns the
+    rows and the frequencies beyond Nyquist.
     """
     import numpy as np
 
@@ -255,12 +257,16 @@ def mtf_at_frequencies(frequency, tangential, sagittal, requested, cutoff):
                 if inside
                 else None
             )
-        row["diffraction_limited"] = diffraction_mtf(value, cutoff)
+        row["diffraction_limited"] = (
+            diffraction_mtf(value, cutoff) if cutoff is not None else None
+        )
         # Geometric MTF ignores diffraction; their product estimates the real
         # MTF for spec checks.
         for name in ("tangential", "sagittal"):
             row[f"{name}_with_diffraction"] = (
-                row[name] * row["diffraction_limited"] if inside else None
+                row[name] * row["diffraction_limited"]
+                if inside and cutoff is not None
+                else None
             )
         rows.append(row)
     return rows, beyond
@@ -297,6 +303,7 @@ def create_server(
 
         from deeplens import GeoLens
         from deeplens.config import INFINITY_DISTANCE
+        from deeplens.geolens_pkg.eval_mtf import _field_f_numbers
 
         from .camera import camera_tile, trace_camera_bundle
 
@@ -346,7 +353,9 @@ def create_server(
             "and DeepLens assumed, which change every pixel-based number. "
             "Quote numbers from result fields instead of reading them off plots or "
             "deriving them: inspect_lens gives back focal length, total track, sensor "
-            "Nyquist, diffraction cutoff and Airy radius; compute_mtf gives values at "
+            "Nyquist and nominal diffraction limits. PSF and MTF use the working "
+            "F-number at finite distance where supported (see metadata.diff_limit_model). "
+            "compute_mtf gives values at "
             "chosen frequencies next to the diffraction-limited MTF, and their "
             "product (*_with_diffraction), the estimate to check MTF specs against. "
             "Check inspect_lens focus first: past the depth of focus, results include "
@@ -524,6 +533,39 @@ def create_server(
                         * lens.primary_wvln
                         * float(lens.fnum) ** 2,
                     }
+
+                def field_limits(angles_deg, wavelengths_nm):
+                    """Return diffraction limits indexed by field, then wavelength."""
+                    numbers, fractions = _field_f_numbers(
+                        lens,
+                        [w / 1000 for w in wavelengths_nm],
+                        angles_deg,
+                        lens.obj_depth,
+                    )
+                    metadata["diff_limit_model"] = (
+                        "nominal" if fractions is None else "working"
+                    )
+                    metadata["pupil_fraction"] = (
+                        None if fractions is None else fractions.tolist()
+                    )
+                    limits = []
+                    for angle, field_numbers in zip(
+                        angles_deg, numbers.T.tolist(), strict=True
+                    ):
+                        row = []
+                        for wave, number in zip(
+                            wavelengths_nm, field_numbers, strict=True
+                        ):
+                            if math.isfinite(number) and number > 0:
+                                row.append(diffraction_limit(wave, number))
+                            else:
+                                warnings.append(
+                                    f"{angle:g} deg at {wave:g} nm: no measurable image "
+                                    "cone; diffraction estimates are unavailable."
+                                )
+                                row.append(None)
+                        limits.append(row)
+                    return limits
 
                 def field_mtf(target, relative, wavelength_nm):
                     """Geometric MTF curves at a relative field; None without PSF energy."""
@@ -1004,11 +1046,16 @@ def create_server(
                         layout="constrained",
                         squeeze=False,
                     )
+                    limits = field_limits(
+                        [r * rfov_deg for r in relatives], wavelengths
+                    )
                     rows, beyond = [], set()
                     for f_index, relative in enumerate(relatives):
                         for w_index, wavelength_nm in enumerate(wavelengths):
                             curves = field_mtf(lens, relative, wavelength_nm)
+                            limit = limits[f_index][w_index]
                             row = {
+                                "diffraction_limit": limit,
                                 "relative_field": relative,
                                 "object_angle_deg": relative * rfov_deg,
                                 "wavelength_nm": wavelength_nm,
@@ -1022,9 +1069,7 @@ def create_server(
                                 rows.append({**row, "valid": False})
                                 continue
                             frequency, tangential, sagittal = curves
-                            cutoff = diffraction_limit(wavelength_nm, float(lens.fnum))[
-                                "cutoff_cycles_per_mm"
-                            ]
+                            cutoff = limit["cutoff_cycles_per_mm"] if limit else None
                             values, outside = mtf_at_frequencies(
                                 frequency, tangential, sagittal, requested, cutoff
                             )
@@ -1241,9 +1286,14 @@ def create_server(
                             after - before, spot_tolerance * before, False
                         )
                         spot_rows.append(row)
+                    # Moving the sensor changes the field of view but leaves the
+                    # image cone at each of the saved object angles unchanged.
+                    limits = field_limits(
+                        [r * rfov_deg for r in relatives], wavelengths
+                    )
                     mtf_rows, beyond = [], set()
-                    for relative in relatives:
-                        for wavelength_nm in wavelengths:
+                    for f_index, relative in enumerate(relatives):
+                        for w_index, wavelength_nm in enumerate(wavelengths):
                             pair = (
                                 saved_curves[relative, wavelength_nm],
                                 moved_curves[relative, wavelength_nm],
@@ -1255,9 +1305,10 @@ def create_server(
                                     "state; its MTF is not compared."
                                 )
                                 continue
-                            cutoff = diffraction_limit(wavelength_nm, float(lens.fnum))[
-                                "cutoff_cycles_per_mm"
-                            ]
+                            limit = limits[f_index][w_index]
+                            if limit is None:
+                                continue
+                            cutoff = limit["cutoff_cycles_per_mm"]
                             before, outside = mtf_at_frequencies(
                                 *pair[0], requested, cutoff
                             )
@@ -1430,7 +1481,7 @@ def create_server(
                         field_xy = (0.0, -lens.relative_field_to_sensor_y(relative))
                     metadata["field_xy"] = list(field_xy)
                     angle = math.degrees(
-                        math.atan(
+                        lens.field_angle(
                             math.hypot(field_xy[0] * half_w, field_xy[1] * half_h)
                             / foclen
                         )
@@ -1440,7 +1491,7 @@ def create_server(
                         "object_angle_deg": angle,
                         "full_field_deg": rfov_deg,
                         "half_height_angle_deg": math.degrees(
-                            math.atan(half_h / foclen)
+                            lens.field_angle(half_h / foclen)
                         ),
                     }
                     metadata["field_convention"] = (
@@ -1463,7 +1514,7 @@ def create_server(
                             "No finite PSF energy reached the sampled image window."
                         )
                     array = psf.detach().cpu().numpy()
-                    limit = diffraction_limit(wavelength_nm, float(lens.fnum))
+                    limit = field_limits([angle], [wavelength_nm])[0][0]
                     warnings.append(
                         "Geometric optics only. Finite ray sampling and PSF cropping affect "
                         "accuracy; normalized PSF energy does not measure throughput."
@@ -1509,7 +1560,7 @@ def create_server(
                             tangential,
                             sagittal,
                             requested,
-                            limit["cutoff_cycles_per_mm"],
+                            limit["cutoff_cycles_per_mm"] if limit else None,
                         )
                         for value in beyond:
                             warnings.append(

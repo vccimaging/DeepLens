@@ -270,6 +270,9 @@ spot RMS (um and pixels) and throughput at 0, 0.5, and 1.0 field, maximum
 distortion, edge chief-ray angle, the sensor's offset from best focus, and
 with `--mtf-freq` the MTF at that frequency (null past the sensor Nyquist),
 per RGB wavelength and with diffraction (`mtf_worst_with_diffraction`).
+The top-level diffraction limit is the on-axis reference. At finite distances
+read the limit for each field in `mtf_fields`. Supported lenses use the working
+F-number at each field and wavelength.
 Treat a null measurement as unavailable. If any required RGB field is missing,
 the worst MTF is null. If `distortion_complete` is false, report
 `missing_distortion_angles_deg` and describe `max_abs_measured_distortion_pct`
