@@ -1,5 +1,6 @@
 """Check spectral design selection, exchange and band-limited material behavior."""
 
+import json
 import math
 import random
 from pathlib import Path
@@ -167,3 +168,41 @@ def test_extended_import_checks_all_wavelengths(sample_singlet_lens, tmp_path, s
     path.write_text(path.read_text().replace(before, after))
     with pytest.raises(ValueError, match="cover"):
         GeoLens(str(path), device="cpu", extended_formats=True)
+
+
+def test_rendering_channels_round_trip_with_design_band(sample_singlet_lens, tmp_path):
+    """Independent RGB channels override band defaults only when present."""
+    lens = sample_singlet_lens
+    band = (0.45, 0.55, 0.65)
+    lens.set_design_wavelengths(band)
+    lens.wvln_rgb = [0.61, 0.54, 0.47]
+    path = tmp_path / "custom_rgb.json"
+    lens.write_lens_json(path)
+    restored = GeoLens(str(path), device="cpu")
+    assert restored.design_wavelengths == band
+    assert restored.primary_wvln == 0.55
+    assert restored.wvln_rgb == lens.wvln_rgb
+
+    data = json.loads(path.read_text())
+    del data["wvln_rgb"]
+    path.write_text(json.dumps(data))
+    restored.read_lens(str(path))
+    assert restored.wvln_rgb == [0.65, 0.55, 0.45]
+
+
+@pytest.mark.parametrize(
+    "channels, message",
+    [([0.61, 0.54, 0.25], "cover"), ([[0.61, 0.54, 0.47]], "wvln_rgb")],
+)
+def test_invalid_rendering_channel_preserves_prior_lens(
+    sample_singlet_lens, tmp_path, channels, message
+):
+    lens = sample_singlet_lens.set_design_wavelengths([0.55])
+    path = tmp_path / "invalid_rgb.json"
+    lens.write_lens_json(path)
+    data = json.loads(path.read_text())
+    data["wvln_rgb"] = channels
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=message):
+        lens.read_lens(str(path))
+    assert lens.wvln_rgb == [0.55] * 3

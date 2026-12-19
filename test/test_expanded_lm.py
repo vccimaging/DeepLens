@@ -202,3 +202,99 @@ def test_lm_no_accepted_trial_preserves_dispersion(
         front.c.requires_grad,
         lens.foclen,
     )
+
+
+def test_mtf_regularizer_repairs_existing_glass_intersection(sample_cellphone_lens):
+    """The 68 degree phone starts with crossed surfaces at the shared rim of surfaces 5 and 6."""
+    import math
+
+    lens = sample_cellphone_lens
+    lens.set_sensor_res((2000, 2000))
+    lens.rfov = math.radians(34)
+    lens.obj_depth = -20000.0
+    lens.calc_pupil()
+    thickness = []
+
+    def measure(i, row):
+        left, right = lens.surfaces[5:7]
+        radius = torch.linspace(0, min(left.r, right.r), 257, device=lens.device)
+        gap = right.surface_with_offset(
+            radius, 0.0, d=lens.surf_d(6)
+        ) - left.surface_with_offset(radius, 0.0, d=lens.surf_d(5))
+        thickness.append(float(gap.min()))
+
+    history = lens.optimize_lm(
+        iterations=3,
+        num_ring=3,
+        num_arm=1,
+        spp=64,
+        w_reg=0.1,
+        image_quality_loss="mtf",
+        mtf_freqs=[50, 100, 150],
+        jacobian_chunk_size=128,
+        progress_callback=measure,
+    )
+    assert thickness[0] < -0.007
+    assert all(b >= min(a, 0) for a, b in zip(thickness, thickness[1:]))
+    assert thickness[-1] > 0
+    assert history[max(history)]["loss_total"] < history[0]["loss_total"]
+    assert history[0]["image_rows"] == 4608
+
+
+@pytest.mark.parametrize("change", ["worse_glass", "new_air", "new_sensor"])
+def test_lm_overlapping_start_does_not_disable_other_gaps(
+    sample_cellphone_lens, change
+):
+    """Keep geometry guarded even when the soft regularizer is off."""
+    from deeplens.geolens_pkg.optim_lm import _RayMerit, _sample
+
+    lens = sample_cellphone_lens
+    waves = (0.587,)
+    rays, ideal = _sample(lens, waves, 2, 1, 32, "uniform")
+    merit = _RayMerit(lens, rays, ideal, waves, False, None, 0.0, 0.0)
+    assert merit.rows(lens) is not None
+    with torch.no_grad():
+        lens.surfaces[5].d_next.add_(0.002)
+        assert merit.rows(lens) is not None
+        if change == "worse_glass":
+            lens.surfaces[5].d_next.sub_(0.003)
+        elif change == "new_air":
+            lens.surfaces[6].d_next.sub_(0.017)
+        else:
+            lens.surfaces[-1].d_next.sub_(0.60)
+    assert merit.rows(lens) is None
+
+
+def test_gap_recovery_follows_constraints_without_weakening_after_acceptance(
+    sample_cellphone_lens,
+):
+    from deeplens.geolens_pkg.optim_lm import _RayMerit, _sample
+
+    lens = sample_cellphone_lens
+    lens.init_constraints({"thick_edge_min": 0.1, "air_edge_min": 0.0})
+    rays, ideal = _sample(lens, [0.587], 2, 1, 32, "uniform")
+    merit = _RayMerit(lens, rays, ideal, [0.587], False, None, 0, 0.1)
+    left = lens.surfaces[5]
+    with torch.no_grad():
+        left.d_next.add_(0.005)
+        assert merit.rows(lens) is not None
+        merit.accept_geometry(lens)
+        left.d_next.sub_(0.001)
+        assert merit.rows(lens) is None
+        left.d_next.add_(0.01)
+        assert merit.rows(lens) is not None
+        merit.accept_geometry(lens)
+        left.d_next.sub_(0.01)
+        assert merit.rows(lens) is None
+
+    # Resolving the overlap alone must not turn off the incentive to reach
+    # the design's own minimum thickness. Zero minimums must remain finite.
+    gaps = torch.zeros_like(merit.minimum_gaps)
+    gaps[5] = 0.05
+    gaps.requires_grad_(True)
+    costs = sum(row.sum() for row in merit.recovery.costs(gaps))
+    grad = torch.autograd.grad(costs, gaps)[0]
+    assert grad.isfinite().all() and grad[5] < 0
+    with torch.no_grad():
+        gaps[5] = 0.1
+    assert all(row.sum().item() == 0 for row in merit.recovery.costs(gaps))

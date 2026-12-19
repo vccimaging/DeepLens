@@ -165,3 +165,44 @@ def test_fisheye_rms_map_matches_radial_image_field(depth, device_auto):
     assert radial[-1, :2].norm().item() == pytest.approx(
         1000 * math.tan(0.98 * math.sqrt(32) / 10)
     )
+
+
+def test_adam_sampler_override_keeps_rgb_schedule(
+    sample_singlet_lens, tmp_path, monkeypatch
+):
+    """Sampling alone must preserve the RMS grid, regularizers and warmup."""
+    lens = sample_singlet_lens.to("cpu")
+    assert lens.pupil_sampling == "random"
+    monkeypatch.setattr(lens, "analysis", lambda *a, **kw: None)
+    sample = lens.sample_ring_arm_rays
+    grid = []
+
+    def sample_small(num_ring, num_arm, spp, **kw):
+        grid.append((num_ring, num_arm, spp, kw.get("scale_pupil", 1.0)))
+        return sample(2, 1, 32, **kw)
+
+    monkeypatch.setattr(lens, "sample_ring_arm_rays", sample_small)
+    state = torch.random.get_rng_state()
+    before = lens.surfaces[0].d_next.detach().clone()
+    metrics = []
+    result = lens.optimize(
+        iterations=1,
+        shape_control=False,
+        result_dir=tmp_path,
+        pupil_sampling="uniform",
+        progress_callback=lambda _, row: metrics.append(row),
+    )
+    assert result is None
+    assert grid[:3] == [(32, 8, 2048, 1.05)] * 3
+    assert "loss_ray_bend" in metrics[0] and "loss_cra" in metrics[0]
+    assert torch.equal(before, lens.surfaces[0].d_next)
+    assert lens.pupil_sampling == "random"
+    assert torch.equal(state, torch.random.get_rng_state())
+
+
+def test_invalid_adam_sampler_fails_before_checkpoint(sample_singlet_lens, tmp_path):
+    with pytest.raises(ValueError, match="pupil_sampling"):
+        sample_singlet_lens.optimize(
+            iterations=1, result_dir=tmp_path, pupil_sampling="bad"
+        )
+    assert not (tmp_path / "iter0.json").exists()
