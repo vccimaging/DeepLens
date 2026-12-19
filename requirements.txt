@@ -10,8 +10,8 @@ torch==2.10.0; sys_platform == "darwin"
 torchvision==0.25.0; sys_platform == "darwin"
 
 # Computer Vision & Image Processing
-opencv-python>=4.8.0
 scikit-image>=0.20.0
+scipy>=1.11
 
 # Visualization
 matplotlib>=3.7.0

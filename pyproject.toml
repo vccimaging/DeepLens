@@ -40,9 +40,9 @@ classifiers = [
 dependencies = [
     "torch>=2.10",
     "torchvision>=0.25",
-    "opencv-python>=4.8.0",
     "matplotlib>=3.7.0",
     "scikit-image>=0.20.0",
+    "scipy>=1.11",
     "lpips>=0.1.4",
     "einops>=0.7.0",
 
@@ -51,6 +51,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mcp = ["mcp>=2.1.1,<3"]
 dev = [
     "ruff==0.16.5",
     "jupyter>=1.0.0",
@@ -68,15 +69,19 @@ docs = [
     "pymdown-extensions>=10.0",
 ]
 
+[project.scripts]
+deeplens-mcp = "deeplens_mcp.__main__:main"
+
 [project.urls]
 Homepage = "https://github.com/vccimaging/DeepLens"
 Repository = "https://github.com/vccimaging/DeepLens"
-Documentation = "https://ai4optics.com/deeplens/"
+Documentation = "https://www.ai4optics.com/deeplens/"
 Issues = "https://github.com/vccimaging/DeepLens/issues"
 Changelog = "https://github.com/vccimaging/DeepLens/releases"
 
 [tool.setuptools.package-data]
 deeplens = ["material/*.AGF", "material/*.json"]
+deeplens_mcp = ["examples/*.json", "RENDERER_CONTRACT.md"]
 
 [tool.pytest.ini_options]
 filterwarnings = [

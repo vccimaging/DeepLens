@@ -86,6 +86,31 @@ class TestLossFunctions:
         assert loss.dim() == 0
         assert loss.item() >= 0
 
+    @pytest.mark.parametrize("radius", [1.6, 1.600001])
+    def test_profile_includes_circular_rim_despite_rounding(self, radius, device_auto):
+        """Only the outermost sample exceeds the slope limit."""
+        from deeplens import GeoLens
+        from deeplens.geometric_surface import Aspheric
+
+        lens = GeoLens(device=device_auto)
+        face = Aspheric(
+            r=radius,
+            d_next=1.0,
+            c=0.0,
+            k=0.0,
+            ai=[0.065],
+            mat2="air",
+            device=device_auto,
+        )
+        lens.surfaces = [face]
+        lens.surf_angle_max = 45.0
+        lens.sag2diam_max = 1.0
+        face.ai4.requires_grad_()
+        loss = lens.loss_profile()
+        (gradient,) = torch.autograd.grad(loss, face.ai4)
+        assert loss.item() == pytest.approx(4 * 0.065 * radius**3 - 1, abs=2e-6)
+        assert gradient.item() == pytest.approx(4 * radius**3, rel=1e-6)
+
     def test_loss_bound_returns_tuple(self, sample_singlet_lens):
         """loss_bound returns (loss_clearance, loss_envelope), both scalar >= 0."""
         lens = sample_singlet_lens

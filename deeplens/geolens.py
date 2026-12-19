@@ -21,6 +21,7 @@ from .config import (
     DEFAULT_WAVE,
     DEPTH,
     EPSILON,
+    INFINITY_DISTANCE,
     SPP_CALC,
     SPP_PSF,
     WAVE_RGB,
@@ -30,13 +31,25 @@ from .geolens_pkg.io import GeoLensIO
 from .geolens_pkg.ops import GeoLensOps
 from .geolens_pkg.optim import GeoLensOptim
 from .geolens_pkg.psf_compute import GeoLensPSF
+from .geolens_pkg.pupil_sampling import (
+    check_pupil_sampling,
+    uniform_unit_disk,
+    uniform_unit_square,
+)
 from .geolens_pkg.render import GeoLensRender
 from .geolens_pkg.vis import GeoLensVis
 from .geolens_pkg.vis3d import GeoLensVis3D
+from .geolens_pkg.working_f_number import GeoLensWorkingFNumber
 from .geometric_surface import Aperture
 from .lens import Lens
 from .light import Ray
 from .material import Material
+from .projection import (
+    field_angle,
+    image_height_ratio,
+    normalize_projection,
+    object_slopes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +63,7 @@ class GeoLens(
     GeoLensVis,
     GeoLensIO,
     GeoLensVis3D,
+    GeoLensWorkingFNumber,
     Lens,
 ):
     """Differentiable geometric lens using vectorised ray tracing.
@@ -58,14 +72,14 @@ class GeoLens(
     (and partially reflective) systems loaded from JSON, Zemax `.zmx`, or
     Code V `.seq` files. Accuracy is aligned with Zemax OpticStudio.
 
-    Uses a mixin architecture: eight specialised mixin classes are composed
+    Uses a mixin architecture: specialised mixin classes are composed
     at class-definition time to keep each concern isolated: `GeoLensPSF`
     (PSF computation), `GeoLensRender` (image simulation: `render` dispatch
     and reverse ray tracing), `GeoLensEval`
     (spot/MTF/distortion/vignetting evaluation), `GeoLensOptim`
     (losses and gradient-based optimisation), `GeoLensOps` (in-place lens
     operations), `GeoLensVis` (2-D layout/ray visualisation), `GeoLensIO`
-    (JSON/Zemax read-write), and `GeoLensVis3D` (3-D mesh visualisation).
+    (JSON/Zemax read-write), `GeoLensVis3D` (3-D mesh visualisation), and `GeoLensWorkingFNumber` (real marginal cones).
 
     Attributes:
         surfaces (list[Surface]): Ordered list of optical surfaces.
@@ -88,9 +102,15 @@ class GeoLens(
         filename=None,
         device=None,
         dtype=torch.float32,
-        primary_wvln=DEFAULT_WAVE,
+        primary_wvln=None,
         wvln_rgb=WAVE_RGB,
         obj_depth=DEPTH,
+        ray_aiming=False,
+        *,
+        pupil_sampling="random",
+        projection=None,
+        design_wavelengths=None,
+        extended_formats=False,
     ):
         """Initialize a refractive lens.
 
@@ -111,17 +131,41 @@ class GeoLens(
             obj_depth (float, optional): Default object depth [mm], used
                 when a method is called without an explicit ``depth``.
                 Defaults to ``DEPTH``.
+            ray_aiming (bool, optional): Aim collimated off-axis bundles at
+                each field's real chief ray in `sample_from_fov` and
+                `calc_fov`. Set it for wide-angle lenses with a small stop,
+                where pupil aberration otherwise makes wide fields miss the
+                stop and shrinks the reported FoV. After changing it on a
+                loaded lens, call `post_computation()`. Point-source sampling
+                (`sample_from_points`) is never aimed. Defaults to False.
+            pupil_sampling (str): "random" or deterministic "uniform".
+            projection (str, optional): F-Tan (rectilinear) or F-Theta. An
+                explicit choice overrides the file for this initial load.
+            design_wavelengths (sequence, optional): Active band in µm. An
+                explicit band overrides the spectrum in the loaded file.
+            extended_formats (bool): Allow supported file unit and curvature conversions.
         """
+        self.ray_aiming = ray_aiming
         super().__init__(
             device=device,
             dtype=dtype,
-            primary_wvln=primary_wvln,
+            primary_wvln=DEFAULT_WAVE if primary_wvln is None else primary_wvln,
             wvln_rgb=wvln_rgb,
             obj_depth=obj_depth,
         )
-        # Load lens file
+        self.pupil_sampling = pupil_sampling
+        self.projection = normalize_projection(projection)
+        self.extended_formats = extended_formats
+        self._design_wavelengths = None
+        self.surfaces = []
+        if design_wavelengths is not None:
+            self.set_design_wavelengths(design_wavelengths, primary_wvln)
         if filename is not None:
-            self.read_lens(filename)
+            self._load_prescription(
+                filename,
+                initialize=True,
+                projection=projection,
+            )
         else:
             self.surfaces = []
             # Placeholder until the caller adds surfaces and calls
@@ -131,6 +175,92 @@ class GeoLens(
             self.sensor_size = (8.0, 8.0)
             self.sensor_res = (2000, 2000)
             self.to(self.device)
+
+    @property
+    def pupil_sampling(self):
+        """Default entrance-pupil sampler for this lens."""
+        return self._pupil_sampling
+
+    @pupil_sampling.setter
+    def pupil_sampling(self, mode):
+        self._pupil_sampling = check_pupil_sampling(mode)
+
+    @property
+    def design_wavelengths(self):
+        """Active analysis and optimization wavelengths in µm."""
+        return self._design_wavelengths or tuple(self.wvln_rgb)
+
+    def set_design_wavelengths(self, wavelengths, primary_wvln=None):
+        """Set the design spectrum and refresh wavelength-dependent optics.
+
+        A single wavelength is used in all three rendering channels. For a
+        longer spectrum the rendering channels use the long, primary and
+        short wavelengths. The full spectrum remains available to analysis.
+        """
+        band = tuple(float(w) for w in wavelengths)
+        if not band or any(not 0.1 < w < 10 for w in band):
+            raise ValueError("Design wavelengths must be in (0.1, 10) µm.")
+        primary = band[len(band) // 2] if primary_wvln is None else float(primary_wvln)
+        if not 0.1 < primary < 10:
+            raise ValueError("Primary wavelength must be in (0.1, 10) µm.")
+        self._check_material_wavelengths((*band, primary))
+        self._design_wavelengths = band
+        self.primary_wvln = primary
+        self.wvln_rgb = [max(band), primary, min(band)]
+        if self.surfaces and hasattr(self, "foclen"):
+            self.calc_foclen()
+            self.calc_pupil()
+            self.calc_fov()
+        return self
+
+    def _check_material_wavelengths(self, wavelengths):
+        """Validate the resolved glass stack without changing rendering channels."""
+        for i, surface in enumerate(self.surfaces):
+            material = surface.mat2
+            for w in wavelengths:
+                if not material.covers_wavelength(w):
+                    raise ValueError(
+                        f"Surface {i} material {material.name} does not cover {w} µm."
+                    )
+
+    def image_height_ratio(self, angle):
+        """Return h/f at an object angle in radians."""
+        return image_height_ratio(angle, self.projection)
+
+    def field_angle(self, ratio):
+        """Return the object angle in radians at an ideal image height h/f."""
+        return field_angle(ratio, self.projection)
+
+    def set_projection(self, projection):
+        """Change the ideal field mapping while keeping physical optics fixed."""
+        mode = normalize_projection(projection)
+        if (
+            hasattr(self, "foclen")
+            and mode == "ftheta"
+            and abs(self.r_sensor / self.foclen) > math.radians(89)
+        ):
+            raise ValueError("F-Theta half field cannot exceed 89 degrees.")
+        self.projection = mode
+        if hasattr(self, "foclen"):
+            self._update_ideal_fov()
+        return self
+
+    def _update_ideal_fov(self):
+        self.hfov = 2 * self.field_angle(self.sensor_size[0] / 2 / self.foclen)
+        self.vfov = 2 * self.field_angle(self.sensor_size[1] / 2 / self.foclen)
+        self.dfov = 2 * self.field_angle(self.r_sensor / self.foclen)
+        self.rfov_eff = self.dfov / 2
+        if self.projection == "ftheta" and abs(self.rfov_eff) > math.radians(89):
+            raise ValueError("F-Theta half field cannot exceed 89 degrees.")
+        self.eqfl = 21.63 / math.tan(self.rfov_eff)
+
+    def _ideal_object_points(self, points):
+        """Map normalized image positions to finite object-plane points."""
+        scale = self.calc_scale(points[..., 2])
+        xy = points[..., :2] * points.new_tensor(self.sensor_size) / 2
+        if self.projection == "ftheta":
+            xy = object_slopes(xy, self.foclen, self.projection) * self.foclen
+        return torch.cat((xy * scale[..., None], points[..., 2:]), dim=-1)
 
     def read_lens(self, filename):
         """Read a GeoLens from a file.
@@ -144,23 +274,81 @@ class GeoLens(
             filename (str): Path to the lens file.
 
         Note:
-            Sensor size and resolution will usually be overwritten by values from the file.
+            CODE V and Zemax files set the sensor radius. The current pixel
+            resolution determines the aspect ratio. A failed import leaves
+            the previous prescription and its optical properties intact.
         """
-        # Load lens file
-        if filename[-5:] == ".json":
-            self.read_lens_json(filename)
-        elif filename[-4:] == ".zmx":
-            self.read_lens_zmx(filename)
-        elif filename[-4:] == ".seq":
-            self.read_lens_seq(filename)
-        else:
-            raise ValueError(f"File format {filename[-4:]} not supported.")
+        self._load_prescription(filename, initialize=True)
 
-        # After loading lens, compute foclen, fov and fnum
-        self.create_dummy_sensor()
-        self.to(self.device)
-        self.astype(self.dtype)
-        self.post_computation()
+    def _load_prescription(
+        self,
+        filename,
+        parser=None,
+        *,
+        initialize=False,
+        projection=None,
+    ):
+        """Publish a complete prescription. Constructor overrides apply only once."""
+        if parser is None:
+            if filename.endswith(".json"):
+                parser = type(self)._parse_lens_json
+            elif filename.endswith(".zmx"):
+                parser = type(self)._parse_lens_zmx
+            elif filename.endswith(".seq"):
+                parser = type(self)._parse_lens_seq
+            else:
+                raise ValueError(f"File format {filename[-4:]} not supported.")
+        # Do not let a previous file's band override the new prescription.
+        fresh_band = bool(self.surfaces) and self._design_wavelengths is not None
+        candidate = type(self)(
+            device=self.device,
+            dtype=self.dtype,
+            primary_wvln=DEFAULT_WAVE if fresh_band else self.primary_wvln,
+            wvln_rgb=WAVE_RGB if fresh_band else self.wvln_rgb,
+            obj_depth=self.obj_depth,
+            ray_aiming=self.ray_aiming,
+            pupil_sampling=self.pupil_sampling,
+            projection=self.projection if not self.surfaces else None,
+            extended_formats=self.extended_formats,
+        )
+        candidate.constraint_overrides = dict(getattr(self, "constraint_overrides", {}))
+        parser(candidate, filename)
+        if not self.surfaces and self._design_wavelengths is not None:
+            candidate.set_design_wavelengths(
+                self._design_wavelengths, self.primary_wvln
+            )
+        elif candidate._design_wavelengths is not None:
+            # Sequential headers precede surface construction. Check every
+            # design wavelength against the fully resolved glass stack.
+            candidate._check_material_wavelengths(
+                (
+                    *candidate.design_wavelengths,
+                    candidate.primary_wvln,
+                    *candidate.wvln_rgb,
+                )
+            )
+        if projection is not None:
+            candidate.projection = normalize_projection(projection)
+        candidate.create_dummy_sensor()
+        # JSON already supplies the complete sensor geometry. Sequential files
+        # only supply its radius, so derive the size and pitch before tracing.
+        if not hasattr(candidate, "pixel_size"):
+            candidate.set_sensor_res(getattr(self, "sensor_res", candidate.sensor_res))
+        candidate.to(self.device)
+        candidate.astype(self.dtype)
+        for i, surface in enumerate(candidate.surfaces):
+            if not math.isfinite(surface.r) or surface.r <= 0:
+                raise ValueError(
+                    f"Surface {i} has invalid aperture radius {surface.r} mm."
+                )
+            # A finite value in the file can overflow the lens dtype.
+            if hasattr(surface, "c") and not math.isfinite(surface.c.item()):
+                raise ValueError(
+                    f"Surface {i} has non-finite curvature in {self.dtype}."
+                )
+        if initialize:
+            candidate.post_computation()
+        self.__dict__ = vars(candidate)
 
     def post_computation(self):
         """Compute derived optical properties after loading or modifying lens.
@@ -205,6 +393,9 @@ class GeoLens(
         uniform_fov=True,
         sample_more_off_axis=False,
         scale_pupil=1.0,
+        *,
+        generator=None,
+        pupil_sampling=None,
     ):
         """Sample a grid of rays spanning the field of view from object space.
 
@@ -227,6 +418,9 @@ class GeoLens(
                 samples toward off-axis fields. Defaults to False.
             scale_pupil (float, optional): Scale factor for pupil radius. Defaults to 1.0.
 
+            generator (torch.Generator, optional): Local generator for random samples.
+            pupil_sampling (str, optional): Override the lens sampler for this call.
+
         Returns:
             rays (Ray): Sampled rays with shape [num_grid[1], num_grid[0], num_rays, 3].
         """
@@ -242,6 +436,36 @@ class GeoLens(
         if sample_more_off_axis:
             x_list = [np.sign(x) * np.abs(x) ** 0.5 for x in x_list]
             y_list = [np.sign(y) * np.abs(y) ** 0.5 for y in y_list]
+
+        if self.projection == "ftheta":
+            # Equidistant image coordinates encode a radial angle. The
+            # horizontal and vertical slopes are coupled off both axes.
+            x, y = torch.meshgrid(
+                torch.as_tensor(x_list, device=self.device, dtype=self.dtype),
+                torch.as_tensor(y_list, device=self.device, dtype=self.dtype),
+                indexing="xy",
+            )
+            xy = torch.stack((x, y), dim=-1) * x.new_tensor(self.sensor_size) / 2
+            slopes = object_slopes(xy, self.foclen, self.projection)
+            if depth == math.inf or depth <= -INFINITY_DISTANCE:
+                return self._sample_collimated(
+                    slopes[..., 0].atan(),
+                    slopes[..., 1].atan(),
+                    num_rays,
+                    wvln,
+                    scale_pupil=scale_pupil,
+                    generator=generator,
+                    pupil_sampling=pupil_sampling,
+                )
+            directions = torch.cat((slopes, torch.ones_like(slopes[..., :1])), dim=-1)
+            return self.sample_from_points(
+                directions * depth,
+                num_rays=num_rays,
+                wvln=wvln,
+                scale_pupil=scale_pupil,
+                generator=generator,
+                pupil_sampling=pupil_sampling,
+            )
 
         # Calculate FoV_x and FoV_y
         if uniform_fov:
@@ -259,6 +483,8 @@ class GeoLens(
 
         # Sample rays (collimated or point source via unified API)
         rays = self.sample_from_fov(
+            generator=generator,
+            pupil_sampling=pupil_sampling,
             fov_x=fov_x_list,
             fov_y=fov_y_list,
             depth=depth,
@@ -277,6 +503,9 @@ class GeoLens(
         wvln=None,
         direction="y",
         fov_max=None,
+        *,
+        generator=None,
+        pupil_sampling=None,
     ):
         """Sample radial rays at evenly-spaced field angles along a chosen direction.
 
@@ -302,6 +531,9 @@ class GeoLens(
                 FoV). Pass ``self.rfov`` for the real ray-traced FoV, which
                 reaches the sensor corner on a distorting lens.
 
+            generator (torch.Generator, optional): Local generator for random samples.
+            pupil_sampling (str, optional): Override the lens sampler for this call.
+
         Returns:
             ray (Ray): Ray object with shape ``[num_field, num_rays, 3]``.
         """
@@ -315,11 +547,23 @@ class GeoLens(
 
         if direction == "y":
             ray = self.sample_from_fov(
-                fov_x=0.0, fov_y=fov_list, depth=depth, num_rays=num_rays, wvln=wvln
+                generator=generator,
+                pupil_sampling=pupil_sampling,
+                fov_x=0.0,
+                fov_y=fov_list,
+                depth=depth,
+                num_rays=num_rays,
+                wvln=wvln,
             )
         elif direction == "x":
             ray = self.sample_from_fov(
-                fov_x=fov_list, fov_y=0.0, depth=depth, num_rays=num_rays, wvln=wvln
+                generator=generator,
+                pupil_sampling=pupil_sampling,
+                fov_x=fov_list,
+                fov_y=0.0,
+                depth=depth,
+                num_rays=num_rays,
+                wvln=wvln,
             )
         elif direction == "diagonal":
             # Split the radial angle across both axes so the field lands at
@@ -330,6 +574,8 @@ class GeoLens(
             # sample_from_fov creates a meshgrid; for pairwise diagonal, loop
             rays = [
                 self.sample_from_fov(
+                    generator=generator,
+                    pupil_sampling=pupil_sampling,
                     fov_x=f.item(),
                     fov_y=f.item(),
                     depth=depth,
@@ -355,6 +601,9 @@ class GeoLens(
         wvln=None,
         entrance_pupil=True,
         scale_pupil=1.0,
+        *,
+        generator=None,
+        pupil_sampling=None,
     ):
         """Sample rays from point sources in object space (absolute physical coordinates).
 
@@ -370,6 +619,9 @@ class GeoLens(
             entrance_pupil (bool): If True (default), aim rays at the entrance
                 pupil; otherwise at surface 0.
             scale_pupil (float): Scale factor for pupil radius. Defaults to 1.0.
+
+            generator (torch.Generator, optional): Local generator for random samples.
+            pupil_sampling (str, optional): Override the lens sampler for this call.
 
         Returns:
             rays (Ray): Sampled rays with shape [*points.shape[:-1], num_rays, 3].
@@ -388,8 +640,13 @@ class GeoLens(
         else:
             pupilz, pupilr = self.surf_d(0).item(), self.surfaces[0].r
         pupilr *= scale_pupil
-        ray_o2 = self.sample_circle(
-            r=pupilr, z=pupilz, shape=(*ray_o.shape[:-1], num_rays)
+        ray_o2 = self._sample_pupil(
+            pupil_sampling=pupil_sampling,
+            generator=generator,
+            entrance_pupil=entrance_pupil,
+            r=pupilr,
+            z=pupilz,
+            shape=(*ray_o.shape[:-1], num_rays),
         )
 
         # Compute ray directions
@@ -429,6 +686,10 @@ class GeoLens(
         wvln=None,
         entrance_pupil=True,
         scale_pupil=1.0,
+        ray_aiming=None,
+        *,
+        generator=None,
+        pupil_sampling=None,
     ):
         """Sample rays from object space at given field angles.
 
@@ -443,14 +704,23 @@ class GeoLens(
         Args:
             fov_x (float or list): Field angle(s) in the xz plane (degrees).
             fov_y (float or list): Field angle(s) in the yz plane (degrees).
-            depth (float): Object distance in mm. ``float('inf')`` for
-                collimated rays, finite for point-source rays.
+            depth (float): Object depth in mm. Infinity or a depth at or
+                beyond -1e9 mm gives collimated rays.
             num_rays (int): Number of rays per field point.
             wvln (float): Wavelength in µm. When ``None`` (default), falls
                 back to ``self.primary_wvln``.
             entrance_pupil (bool): If True, sample on entrance pupil;
                 otherwise on surface 0. Default: True.
             scale_pupil (float): Scale factor for pupil radius.
+            ray_aiming (bool or None): For collimated rays on the entrance
+                pupil, center each field's bundle on its real chief ray (see
+                `_chief_ray_pupil_offset`) instead of on the on-axis pupil.
+                Pupil aberration otherwise makes wide-field bundles miss a
+                small stop. None (default) uses the lens's `ray_aiming`
+                setting, which is False unless the user sets it.
+
+            generator (torch.Generator, optional): Local random stream.
+            pupil_sampling (str, optional): Override the lens sampler.
 
         Returns:
             rays (Ray): Rays with shape ``[..., num_rays, 3]``, where leading dims
@@ -474,82 +744,192 @@ class GeoLens(
         )
         fov_x_grid, fov_y_grid = torch.meshgrid(fov_x_rad, fov_y_rad, indexing="xy")
 
-        if depth == float("inf"):
-            # Collimated rays: origins on pupil, uniform direction per field
-            if entrance_pupil:
-                pupilz, pupilr = self.get_entrance_pupil()
-            else:
-                pupilz, pupilr = self.surf_d(0).item(), self.surfaces[0].r
-            pupilr *= scale_pupil
-            ray_o = self.sample_circle(
-                r=pupilr, z=pupilz, shape=[len(fov_y), len(fov_x), num_rays]
+        if x_scalar:
+            fov_x_grid, fov_y_grid = fov_x_grid.squeeze(1), fov_y_grid.squeeze(1)
+        if y_scalar:
+            fov_x_grid, fov_y_grid = fov_x_grid.squeeze(0), fov_y_grid.squeeze(0)
+        if depth == float("inf") or depth <= -INFINITY_DISTANCE:
+            return self._sample_collimated(
+                fov_x_grid,
+                fov_y_grid,
+                num_rays,
+                wvln,
+                entrance_pupil,
+                scale_pupil,
+                ray_aiming,
+                generator=generator,
+                pupil_sampling=pupil_sampling,
             )
-            dx = torch.tan(fov_x_grid).unsqueeze(-1).expand_as(ray_o[..., 0])
-            dy = torch.tan(fov_y_grid).unsqueeze(-1).expand_as(ray_o[..., 1])
-            dz = torch.ones_like(ray_o[..., 2])
-            ray_d = torch.stack((dx, dy, dz), dim=-1)
 
-            if x_scalar:
-                ray_o = ray_o.squeeze(1)
-                ray_d = ray_d.squeeze(1)
-            if y_scalar:
-                ray_o = ray_o.squeeze(0)
-                ray_d = ray_d.squeeze(0)
+        x = torch.tan(fov_x_grid) * depth
+        y = torch.tan(fov_y_grid) * depth
+        return self.sample_from_points(
+            generator=generator,
+            pupil_sampling=pupil_sampling,
+            points=torch.stack((x, y, torch.full_like(x, depth)), dim=-1),
+            num_rays=num_rays,
+            wvln=wvln,
+            entrance_pupil=entrance_pupil,
+            scale_pupil=scale_pupil,
+        )
 
-            rays = Ray(ray_o, ray_d, wvln, device=self.device)
-            rays.prop_to(-1.0)
+    @torch.no_grad()
+    def _sample_collimated(
+        self,
+        fov_x,
+        fov_y,
+        num_rays,
+        wvln,
+        entrance_pupil=True,
+        scale_pupil=1.0,
+        ray_aiming=None,
+        *,
+        generator=None,
+        pupil_sampling=None,
+    ):
+        """Trace paired field angles in radians to the launch plane at z=-1 mm.
 
+        Each pair yields a parallel bundle with shape `(*fov_x.shape, num_rays, 3)`.
+        Starting at the pupil avoids subtracting large object-space coordinates.
+        """
+        if entrance_pupil:
+            pupilz, pupilr = self.get_entrance_pupil()
         else:
-            # Point-source rays: origin at object point, fan toward pupil
-            x = torch.tan(fov_x_grid) * depth
-            y = torch.tan(fov_y_grid) * depth
-            z = torch.full_like(x, depth)
-            points = torch.stack((x, y, z), dim=-1)
-
-            if x_scalar:
-                points = points.squeeze(-2)
-            if y_scalar:
-                points = points.squeeze(0)
-
-            rays = self.sample_from_points(
-                points=points,
-                num_rays=num_rays,
-                wvln=wvln,
-                entrance_pupil=entrance_pupil,
-                scale_pupil=scale_pupil,
-            )
-
+            pupilz, pupilr = self.surf_d(0).item(), self.surfaces[0].r
+        ray_o = self._sample_pupil(
+            generator=generator,
+            pupil_sampling=pupil_sampling,
+            entrance_pupil=entrance_pupil,
+            r=pupilr * scale_pupil,
+            z=pupilz,
+            shape=(*fov_x.shape, num_rays),
+        )
+        if ray_aiming is None:
+            ray_aiming = self.ray_aiming
+        if ray_aiming and entrance_pupil:
+            offset = self._chief_ray_pupil_offset(fov_x, fov_y, pupilz)
+            ray_o[..., :2] += offset.unsqueeze(-2)
+        direction = torch.stack(
+            (fov_x.tan(), fov_y.tan(), torch.ones_like(fov_x)), dim=-1
+        )
+        rays = Ray(
+            ray_o, direction.unsqueeze(-2).expand_as(ray_o), wvln, device=self.device
+        )
+        rays.prop_to(-1.0)
         return rays
 
-    def sample_circle(self, r, z, shape=[16, 16, 512]):
-        """Sample points uniformly inside a circle on a constant-z plane.
+    @torch.no_grad()
+    def _chief_ray_pupil_offset(self, fov_x, fov_y, pupilz, num_fan=257):
+        """Entrance-pupil-plane offset of the real chief ray for each field.
+
+        Paraxial sampling centers every collimated bundle on the on-axis
+        entrance pupil. Pupil aberration moves the real chief ray, so at wide
+        fields a small stop can block the whole bundle. For each field this
+        traces a fan of rays across surface 0, along the field direction, up
+        to the stop, and interpolates where the ray height at the stop crosses
+        zero; the crossing nearest the on-axis pupil center wins. Fields with
+        no crossing, and lenses whose stop is surface 0, keep a zero offset.
 
         Args:
-            r (float): Radius of the circle [mm].
-            z (float): Z-coordinate shared by all sampled points [mm].
-            shape (list): Shape of the point grid (excluding the trailing
-                coordinate dimension). Defaults to [16, 16, 512].
+            fov_x (torch.Tensor): Field angles in the xz plane [rad].
+            fov_y (torch.Tensor): Field angles in the yz plane [rad], same
+                shape as `fov_x`.
+            pupilz (float): Entrance pupil plane position [mm].
+            num_fan (int, optional): Fan rays per field. Defaults to 257.
 
         Returns:
-            points (torch.Tensor): Sampled points with shape [*shape, 3].
+            offset (torch.Tensor): xy offsets [mm] on the pupil plane, shape
+                ``fov_x.shape + (2,)``.
         """
-        device = self.device
+        offset = torch.zeros(*fov_x.shape, 2, device=self.device, dtype=self.dtype)
+        if not self.aper_idx:
+            return offset
+        tx, ty = torch.tan(fov_x), torch.tan(fov_y)
+        t = torch.sqrt(tx**2 + ty**2)
+        on_axis = t <= EPSILON
+        ux = torch.where(on_axis, torch.ones_like(t), tx / t.clamp_min(EPSILON))
+        uy = torch.where(on_axis, torch.zeros_like(t), ty / t.clamp_min(EPSILON))
 
-        # Generate random angles and radii
-        theta = torch.rand(*shape, device=device, dtype=self.dtype) * 2 * torch.pi
-        r2 = torch.rand(*shape, device=device, dtype=self.dtype) * r**2
-        radius = torch.sqrt(r2)
+        # Fan across surface 0 along the field direction; z = 0 is surface 0.
+        r0 = self.surfaces[0].r
+        a = torch.linspace(-r0, r0, num_fan, device=self.device, dtype=self.dtype)
+        a = a.expand(*t.shape, num_fan)
+        o = torch.stack((a * ux[..., None], a * uy[..., None], torch.zeros_like(a)), -1)
+        d = torch.stack((tx, ty, torch.ones_like(tx)), -1)[..., None, :].expand_as(o)
+        ray = Ray(o, d, self.primary_wvln, device=self.device)
+        ray.prop_to(-1.0)
+        ray, _ = self.trace(ray, surf_range=range(0, self.aper_idx))
+        ray.prop_to(self.surf_d(self.aper_idx))
+        height = ray.o[..., 0] * ux[..., None] + ray.o[..., 1] * uy[..., None]
+        # Each fan ray's position on the pupil plane, along the field direction.
+        pupil_pos = a + pupilz * t[..., None]
 
-        # Stack to form 3D points
-        x = radius * torch.cos(theta)
-        y = radius * torch.sin(theta)
-        z_tensor = torch.full_like(x, z)
-        points = torch.stack((x, y, z_tensor), dim=-1)
+        flat = offset.view(-1, 2)
+        for i, (h, s, valid) in enumerate(
+            zip(
+                height.reshape(-1, num_fan),
+                pupil_pos.reshape(-1, num_fan),
+                (ray.is_valid > 0).reshape(-1, num_fan),
+            )
+        ):
+            h, s = h[valid], s[valid]
+            if on_axis.reshape(-1)[i] or h.numel() < 2:
+                continue
+            k = torch.nonzero((h[:-1] <= 0) != (h[1:] <= 0)).flatten()
+            if k.numel() == 0:
+                continue
+            crossing = s[k] - h[k] * (s[k + 1] - s[k]) / (h[k + 1] - h[k])
+            best = crossing[crossing.abs().argmin()]
+            flat[i, 0] = best * ux.reshape(-1)[i]
+            flat[i, 1] = best * uy.reshape(-1)[i]
+        return offset
 
-        # Manually sample chief ray
-        # points[..., 0, :2] = 0.0
+    def _sample_pupil(self, r, z, shape, *, entrance_pupil, pupil_sampling, generator):
+        mode = (
+            self.pupil_sampling
+            if pupil_sampling is None
+            else check_pupil_sampling(pupil_sampling)
+        )
+        idx = getattr(self, "aper_idx", None) if entrance_pupil else 0
+        if mode == "uniform" and idx is not None and self.surfaces[idx].is_square:
+            xy = uniform_unit_square(
+                shape[-1], device=self.device, dtype=self.dtype
+            ) * (r / math.sqrt(2))
+            return (
+                torch.cat((xy, torch.full_like(xy[:, :1], z)), dim=-1)
+                .expand(*shape, 3)
+                .clone()
+            )
+        return self.sample_circle(r, z, shape, generator=generator, pupil_sampling=mode)
 
-        return points
+    def sample_circle(
+        self, r, z, shape=(16, 16, 512), *, generator=None, pupil_sampling=None
+    ):
+        """Sample a pupil of radius r at z in mm, returning [*shape, 3].
+
+        The last axis of shape counts rays. Uniform polar coordinates repeat
+        across all leading dimensions. The default draws independent random
+        area samples using the optional local generator.
+        """
+        mode = (
+            self.pupil_sampling
+            if pupil_sampling is None
+            else check_pupil_sampling(pupil_sampling)
+        )
+        if mode == "uniform":
+            xy = uniform_unit_disk(shape[-1], device=self.device, dtype=self.dtype) * r
+            return (
+                torch.cat((xy, torch.full_like(xy[:, :1], z)), dim=-1)
+                .expand(*shape, 3)
+                .clone()
+            )
+        kwargs = dict(device=self.device, dtype=self.dtype, generator=generator)
+        theta = torch.rand(*shape, **kwargs) * 2 * torch.pi
+        radius = torch.sqrt(torch.rand(*shape, **kwargs) * r**2)
+        return torch.stack(
+            (radius * theta.cos(), radius * theta.sin(), torch.full_like(radius, z)),
+            dim=-1,
+        )
 
     # ====================================================================================
     # Ray tracing
@@ -603,6 +983,14 @@ class GeoLens(
         ray, _ = self.trace(ray)
         return ray
 
+    def _image_ior(self, wvln):
+        """Return the refractive index between the final surface and the image."""
+        if not self.surfaces or self.surfaces[-1].mat2.name == "air":
+            return 1.0
+        if not torch.is_tensor(wvln):
+            wvln = torch.as_tensor(wvln, dtype=self.dtype, device=self.device)
+        return self.surfaces[-1].mat2.ior(wvln)
+
     def trace2sensor(self, ray, record=False):
         """Forward trace rays through the lens and propagate them to the sensor plane.
 
@@ -617,7 +1005,8 @@ class GeoLens(
         """
         # Trace rays
         ray, ray_o_record = self.trace(ray, record=record)
-        ray = ray.prop_to(self.d_sensor)
+        n = self._image_ior(ray.wvln) if ray.is_coherent else 1.0
+        ray = ray.prop_to(self.d_sensor, n=n)
 
         if record:
             ray_o = ray.o.clone().detach()
@@ -639,8 +1028,8 @@ class GeoLens(
         """
         ray = self.trace2sensor(ray)
         pupil_z, _ = self.get_exit_pupil()
-        ray = ray.prop_to(pupil_z)
-        return ray
+        n = self._image_ior(ray.wvln) if ray.is_coherent else 1.0
+        return ray.prop_to(pupil_z, n=n)
 
     def _validate_surf_range(self, surf_range):
         """Return a bounded contiguous set of surface indices.
@@ -865,7 +1254,7 @@ class GeoLens(
 
         for surf in self.surfaces:
             n2 = surf.mat2.ior(wvln).double()
-            omega = omega - y * surf.paraxial_power(n, n2).double()
+            omega = omega - y * surf.paraxial_power(n, n2, wvln).double()
             y_last = y
             y = y + omega * (surf._get_effective_d_next().double() / n2)
             n = n2
@@ -971,8 +1360,8 @@ class GeoLens(
         """Compute field of view (FoV) of the lens in radians.
 
         Calculates FoV using two methods:
-            1. **Perspective projection** — from focal length and sensor size
-               (effective FoV, ignoring distortion).
+            1. Ideal projection using the selected F-Tan or F-Theta law
+               with focal length and sensor size (ignoring distortion).
             2. **Forward ray tracing** — sweeps FOV angles from object side,
                traces to sensor, and interpolates the first angle whose centroid
                reaches the sensor half-diagonal. If a field loses its rays first,
@@ -997,11 +1386,7 @@ class GeoLens(
         if not hasattr(self, "foclen"):
             return
 
-        # 1. Perspective projection (effective FoV)
-        self.hfov = 2 * math.atan(self.sensor_size[0] / 2 / self.foclen)
-        self.vfov = 2 * math.atan(self.sensor_size[1] / 2 / self.foclen)
-        self.dfov = 2 * math.atan(self.r_sensor / self.foclen)
-        self.rfov_eff = self.dfov / 2  # effective (paraxial) half-diagonal FoV
+        self._update_ideal_fov()
 
         # 2. Forward ray tracing to calculate real FoV (distortion-affected)
         # Sweep FOV angles from object side, trace to sensor, and find which
@@ -1012,6 +1397,8 @@ class GeoLens(
             0.0, fov_hi, num_fov, device=self.device, dtype=self.dtype
         )
 
+        # With `self.ray_aiming`, each field is aimed at the stop; without it,
+        # wide fields of a stopped-down lens can miss the stop and shrink the FoV.
         ray = self.sample_from_fov(fov_x=0.0, fov_y=fov_samples.tolist(), num_rays=256)
         ray = self.trace2sensor(ray)
 
@@ -1210,7 +1597,7 @@ class GeoLens(
                 y = y - omega * (d / n)
                 z = z - d
                 n1 = surfaces[i - 1].mat2.ior(wvln).double() if i > 0 else air
-                omega = omega + y * surfaces[i].paraxial_power(n1, n).double()
+                omega = omega + y * surfaces[i].paraxial_power(n1, n, wvln).double()
                 n = n1
         else:
             n = aper_surf.mat2.ior(wvln).double()
@@ -1220,7 +1607,7 @@ class GeoLens(
                 z = z + d
                 surf = surfaces[i + 1]
                 n2 = surf.mat2.ior(wvln).double()
-                omega = omega - y * surf.paraxial_power(n, n2).double()
+                omega = omega - y * surf.paraxial_power(n, n2, wvln).double()
                 n = n2
 
         # A stop conjugate to infinity (telecentric side) has no finite pupil.
@@ -1557,14 +1944,16 @@ class GeoLens(
             RuntimeError: See `set_fnum`. FoV and focal length targets stay
                 assigned; only the aperture radius is restored.
         """
-        if rfov > math.pi:
-            self.rfov_eff = rfov / 180.0 * math.pi
-        else:
-            self.rfov_eff = rfov
+        target = math.radians(rfov) if rfov > math.pi else rfov
+        if self.projection == "ftheta" and not 0 < target <= math.radians(89):
+            raise ValueError("F-Theta half field must be in (0, 89] degrees.")
+        self.rfov_eff = target
 
         self.rfov = self.rfov_eff
         self.real_dfov = 2 * self.rfov
-        self.foclen = self.r_sensor / math.tan(self.rfov_eff)
+        self.foclen = self.r_sensor / self.image_height_ratio(self.rfov_eff)
+        if self.projection == "ftheta":
+            self._update_ideal_fov()
         self.eqfl = 21.63 / math.tan(self.rfov_eff)
         # F-number specifies the entrance pupil, not an internal stop's radius.
         self.set_fnum(fnum)
@@ -1579,6 +1968,8 @@ class GeoLens(
         Args:
             rfov (float): Half-diagonal FoV in radians.
         """
+        if self.projection == "ftheta" and not 0 < rfov <= math.radians(89):
+            raise ValueError("F-Theta half field must be in (0, 89] degrees.")
         self.rfov_eff = rfov
         self.rfov = rfov
         self.real_dfov = 2 * self.rfov

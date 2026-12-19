@@ -292,6 +292,12 @@ class TestGeoLensPSF:
         )
         assert similarity.item() > 0.75
 
+    def test_geometric_psf_rejects_return_field(self, sample_cellphone_lens):
+        """The incoherent model has no field; it must not return intensity instead."""
+        points = torch.tensor([[0.0, 0.0, DEPTH]])
+        with pytest.raises(ValueError, match="return_field"):
+            sample_cellphone_lens.psf(points, ks=31, return_field=True)
+
     def test_geolens_psf_normalized(self, sample_cellphone_lens):
         """PSF should sum to approximately 1."""
         lens = sample_cellphone_lens
@@ -614,6 +620,21 @@ class TestGeoLensVisualization:
         lens.draw_layout(filename=save_path)
 
         assert os.path.exists(save_path)
+
+    def test_geolens_draw_layout_colours_mark_fields(
+        self, sample_cellphone_lens, test_output_dir, assert_layout_colours_mark_fields
+    ):
+        """Each colour is one field, traced at every RGB wavelength (Zemax default)."""
+        lens = sample_cellphone_lens
+        assert_layout_colours_mark_fields(
+            lens,
+            "sample_parallel_2D",
+            lambda: lens.draw_layout(
+                filename=os.path.join(test_output_dir, "layout_fields.png"),
+                lens_title="fields",
+            ),
+            lens.wvln_rgb,
+        )
 
     def test_geolens_analysis(self, sample_cellphone_lens, test_output_dir):
         """Should run lens analysis."""

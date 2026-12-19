@@ -231,3 +231,67 @@ def sample_diffraclens():
     lens.surfaces[0].to(lens.device)
     torch.set_default_dtype(old_dtype)
     return lens
+
+
+@pytest.fixture
+def assert_layout_colours_mark_fields(monkeypatch):
+    """Return a check that each layout colour is one field traced at every RGB wavelength.
+
+    The check spies on `lens`'s ray sampler and `draw_ray_2d`, runs `draw`, and
+    groups each drawn bundle's (field, wavelength) by line colour.
+    """
+
+    def check(lens, sampler, draw, wvln_rgb):
+        bundles, last = {}, {}
+        sample, draw_ray = getattr(lens, sampler), lens.draw_ray_2d
+
+        def spy_sample(**kwargs):
+            last["bundle"] = (round(float(kwargs["fov"]), 6), kwargs["wvln"])
+            return sample(**kwargs)
+
+        def spy_draw(*args, **kwargs):
+            bundles.setdefault(kwargs["color"], []).append(last["bundle"])
+            return draw_ray(*args, **kwargs)
+
+        monkeypatch.setattr(lens, sampler, spy_sample)
+        monkeypatch.setattr(lens, "draw_ray_2d", spy_draw)
+        draw()
+        assert len(bundles) == 3
+        fields = set()
+        for pairs in bundles.values():
+            assert len({fov for fov, _ in pairs}) == 1
+            assert sorted(wvln for _, wvln in pairs) == sorted(wvln_rgb)
+            fields.add(pairs[0][0])
+        assert len(fields) == 3
+
+    return check
+
+
+@pytest.fixture
+def close_focus_lens_file(tmp_path):
+    """A nominal f/2 thin lens at unit magnification with a resolved cutoff."""
+    import json
+
+    source = tmp_path / "lens.json"
+    source.write_text(
+        json.dumps(
+            {
+                "r_sensor": 5 / 2**0.5,
+                "sensor_res": [6000, 6000],
+                "obj_depth": -40.0,
+                "primary_wvln": 0.55,
+                "wvln_rgb": [0.65, 0.55, 0.45],
+                "surfaces": [
+                    {"type": "Aperture", "r": 5.0, "d_next": 0.0, "mat2": "air"},
+                    {
+                        "type": "ThinLens",
+                        "r": 6.0,
+                        "d_next": 40.0,
+                        "f": 20.0,
+                        "mat2": "air",
+                    },
+                ],
+            }
+        )
+    )
+    return source

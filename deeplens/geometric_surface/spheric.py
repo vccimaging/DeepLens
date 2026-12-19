@@ -8,7 +8,7 @@
 
 import torch
 
-from .base_surface import EPSILON, Surface
+from .base_surface import EPSILON, Surface, curvature_from_dict
 
 
 class Spheric(Surface):
@@ -70,9 +70,9 @@ class Spheric(Surface):
     def init_from_dict(cls, surf_dict):
         """Construct a `Spheric` surface from a parameter dictionary.
 
-        Accepts either a radius of curvature `roc` [mm] (converted to curvature
-        `c`, with `roc == 0` mapped to `c = 0`) or a curvature `c` [1/mm]
-        directly. The aperture radius `r` [mm], vertex position `d` [mm], and
+        The curvature comes from `curvature_from_dict`: the exact `c` [1/mm]
+        unless `roc` [mm] was edited away from it (`roc == 0` means flat).
+        The aperture radius `r` [mm], vertex position `d` [mm], and
         transmission material `mat2` are read from the dictionary.
 
         Args:
@@ -82,13 +82,7 @@ class Spheric(Surface):
         Returns:
             surface (Spheric): The constructed spherical surface.
         """
-        if "roc" in surf_dict:
-            if surf_dict["roc"] != 0:
-                c = 1 / surf_dict["roc"]
-            else:
-                c = 0.0
-        else:
-            c = surf_dict["c"]
+        c = curvature_from_dict(surf_dict)
 
         return cls(
             c=c,
@@ -101,7 +95,7 @@ class Spheric(Surface):
             device=surf_dict.get("device", "cpu"),
         )
 
-    def paraxial_power(self, n1, n2):
+    def paraxial_power(self, n1, n2, wvln=None):
         """Return the paraxial optical power of this surface [1/mm].
 
         Only the vertex curvature contributes; higher-order geometry does
@@ -110,6 +104,8 @@ class Spheric(Surface):
         Args:
             n1 (torch.Tensor): Refractive index of the incident medium.
             n2 (torch.Tensor): Refractive index of the transmission medium.
+            wvln (float, optional): Wavelength [µm]. Unused by refractive
+                surfaces, which see it only through `n1`/`n2`.
 
         Returns:
             power (torch.Tensor): Surface power `(n2 - n1) * c` [1/mm], scalar.
@@ -363,8 +359,8 @@ class Spheric(Surface):
         Returns:
             surf_dict (dict): Surface parameters with keys `type`, `r`, `(c)`,
                 `roc`, `(d)`, `mat2`, plus informational `(mat2_n)`/`(mat2_V)`.
-                Lengths are in [mm], curvature in
-                [1/mm], rounded to 4 decimals.
+                Lengths are in [mm], curvature in [1/mm]; the exact `c` is
+                stored next to `roc`.
         """
         c_value = self.c.item()
         roc = 1 / c_value if c_value != 0 else 0.0
@@ -372,6 +368,7 @@ class Spheric(Surface):
             "type": "Spheric",
             "r": self.r,
             "(c)": c_value,
+            "c": c_value,
             "roc": roc,
             "d_next": self.d_next.item(),
             "pos_xy": [self.pos_x.item(), self.pos_y.item()],
@@ -400,7 +397,7 @@ class Spheric(Surface):
     TYPE STANDARD 
     CURV {self.c.item()} 
     DISZ {d_next.item()} 
-    DIAM {self.r} 1 0 0 1 ""
+{self._zmx_aperture(surf_idx)}
 """
         else:
             zmx_str = f"""SURF {surf_idx} 
@@ -408,6 +405,6 @@ class Spheric(Surface):
     CURV {self.c.item()} 
     DISZ {d_next.item()} 
     GLAS {self.mat2.zmx_glass()}
-    DIAM {self.r} 1 0 0 1 ""
+{self._zmx_aperture(surf_idx)}
 """
         return zmx_str

@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "deeplens": { "type": "stdio", "command": "deeplens-mcp", "args": [] }
+  }
+}

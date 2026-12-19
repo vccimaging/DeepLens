@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from deeplens.material import Material, RII_data
+from deeplens.material.materials import CUSTOM_data
 
 # Spectral lines used for nd/Vd: He d-line, H F-line, H C-line [µm].
 WVLN_D, WVLN_F, WVLN_C = 0.5875618, 0.4861327, 0.6562725
@@ -13,6 +14,20 @@ WVLN_D, WVLN_F, WVLN_C = 0.5875618, 0.4861327, 0.6562725
 
 class TestMaterialInit:
     """Test Material initialization."""
+
+    @pytest.mark.parametrize("name", ["1.5/0", "nan/55", "1.5/inf", "0/55", "-1/55"])
+    def test_invalid_inline_glass(self, name):
+        with pytest.raises(ValueError):
+            Material(name)
+
+    def test_negative_abbe_inline_glass(self):
+        glass = Material("1.5/-30")
+        assert float(glass.ior(WVLN_F)) < float(glass.ior(WVLN_C))
+
+    def test_constant_index_zmx_export(self):
+        fields = Material("1.55/1e38").zmx_glass().split()
+        assert fields[:3] == ["___BLANK", "1", "0"]
+        assert [float(value) for value in fields[3:]] == [1.55, 0.0]
 
     def test_material_vacuum(self, device_auto):
         """Vacuum should have n=1."""
@@ -350,6 +365,38 @@ class TestRefractiveIndexInfo:
         assert n.item() == pytest.approx(1.5168, abs=1e-3)
 
 
+class TestPatentGlassGrades:
+    """Glass grades that patent prescriptions name but no bundled catalog had."""
+
+    @pytest.mark.parametrize(
+        ("name", "nd", "vd"),
+        [
+            ("NBFD29", 1.77047, 29.74),
+            ("J-KZFH9", 1.73800, 32.26),
+            ("FDS20-W", 1.86966, 20.02),
+        ],
+    )
+    def test_patent_grade_resolves(self, name, nd, vd):
+        mat = Material(name)
+        assert mat.dispersion == "cauchy"
+        assert float(mat.n) == pytest.approx(nd)
+        assert float(mat.V) == pytest.approx(vd)
+
+    def test_refractiveindex_grade_keeps_its_formula(self):
+        # TAFD37A is in refractiveindex_data.json; a custom-table row would
+        # shadow its dispersion formula with a Cauchy fit.
+        assert Material("tafd37a").dispersion == "rii"
+
+    def test_variant_grade_uses_base_formula(self):
+        # TAFD35L prints TAFD35's nd/Vd; a Cauchy fit misses its 0.4 um index by 3e-3.
+        wvln = torch.tensor([0.40, 0.4861, 0.5876, 0.6563])
+        mat = Material("TAFD35L")
+        assert mat.dispersion == "rii"
+        assert mat.get_name() == "tafd35l"
+        assert float(mat.n) == pytest.approx(1.91082)
+        assert torch.equal(mat.ior(wvln), Material("tafd35").ior(wvln))
+
+
 class TestMaterialEdgeCases:
     """Test edge cases and error handling."""
 
@@ -379,3 +426,51 @@ class TestMaterialEdgeCases:
         n = mat.ior(wvln)
 
         assert n.device.type == device_auto.type
+
+
+class TestCustomTableConsistency:
+    """The stored (n, V) of a custom-table glass matches its own formula."""
+
+    @pytest.mark.parametrize(
+        "name",
+        sorted(
+            name
+            for table in ("SELLMEIER_TABLE", "SCHOTT_TABLE")
+            for name in CUSTOM_data[table]
+            if name in CUSTOM_data["MATERIAL_TABLE"] and name != "air"
+        ),
+    )
+    def test_stored_nd_vd_match_dispersion(self, name, device_auto):
+        """`n`/`V` feed the Zemax model glass and the start of material optimisation.
+
+        Regression: hk51 stored nd = 1.5501, but its Sellmeier terms (those of
+        CDGM H-K51, nd 1.52307) give 1.5231, so ``acl12708u`` exported to
+        .zmx with its focal length 4.5% off.
+        """
+        mat = Material(name=name, device=device_auto)
+        nd, nf, nc = (
+            mat.ior(torch.tensor([w], device=device_auto)).item()
+            for w in (WVLN_D, WVLN_F, WVLN_C)
+        )
+        assert nd == pytest.approx(mat.n, abs=2e-3)
+        assert (nd - 1) / (nf - nc) == pytest.approx(mat.V, abs=1.0)
+
+
+class TestMaterialLookupHelp:
+    """Unknown names and out-of-band wavelengths point to what exists."""
+
+    def test_unknown_name_suggests_close_catalog_names(self):
+        with pytest.raises(NotImplementedError, match="Close catalog names: h-lak7a"):
+            Material("h-lak7")
+        with pytest.raises(NotImplementedError) as error:
+            Material("zzzz")
+        assert "Close catalog names" not in str(error.value)
+
+    def test_water_points_to_the_wide_band_entry(self):
+        with pytest.raises(ValueError, match="'h2o' covers"):
+            Material("water").ior(0.9)
+        h2o = Material("h2o")
+        assert tuple(h2o.wvln_range) == (0.182, 1.129)
+        # Daimon & Masumura (2007), distilled water at 20 C.
+        assert float(h2o.ior(0.5876)) == pytest.approx(1.3334, abs=2e-4)
+        assert float(h2o.ior(0.9)) == pytest.approx(1.3270, abs=5e-4)

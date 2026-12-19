@@ -76,12 +76,12 @@ class Binary2Phase(Phase):
         )
 
         # Initialize polynomial coefficients
-        self.order2 = torch.tensor(order2)
-        self.order4 = torch.tensor(order4)
-        self.order6 = torch.tensor(order6)
-        self.order8 = torch.tensor(order8)
-        self.order10 = torch.tensor(order10)
-        self.order12 = torch.tensor(order12)
+        self.order2 = self.d_next.new_tensor(order2)
+        self.order4 = self.d_next.new_tensor(order4)
+        self.order6 = self.d_next.new_tensor(order6)
+        self.order8 = self.d_next.new_tensor(order8)
+        self.order10 = self.d_next.new_tensor(order10)
+        self.order12 = self.d_next.new_tensor(order12)
 
         self.param_model = "binary2"
         self.to(device)
@@ -92,8 +92,8 @@ class Binary2Phase(Phase):
 
         Args:
             surf_dict (dict): Surface parameters. Requires keys "r" and "d_next";
-                optionally "order2".."order12", "norm_radii", "mat2", and
-                "is_square".
+                optionally "order2".."order12", "norm_radii", "mat2",
+                "is_square" and "diffraction_order".
 
         Returns:
             obj (Binary2Phase): The constructed phase surface.
@@ -114,6 +114,10 @@ class Binary2Phase(Phase):
             mat2,
             is_square=is_square,
         )
+        order = surf_dict.get("diffraction_order", 1)
+        if isinstance(order, bool) or not isinstance(order, int):
+            raise ValueError("Binary2Phase diffraction order must be an integer.")
+        obj.diffraction_order = order
         return obj
 
     def phi(self, x, y):
@@ -262,6 +266,17 @@ class Binary2Phase(Phase):
         self.order10 = ckpt["order10"].to(self.device)
         self.order12 = ckpt["order12"].to(self.device)
 
+    def _check_export_pose(self, surf_idx):
+        """Refuse a tilted or decentered substrate in a centered prescription."""
+        if (
+            self.pos_x.item()
+            or self.pos_y.item()
+            or not torch.equal(self.vec_local, self.vec_global)
+        ):
+            raise NotImplementedError(
+                f"Cannot export tilted or decentered Binary2Phase at surface {surf_idx}."
+            )
+
     def zmx_str(self, surf_idx, d_next):
         """Return the Zemax BINARY_2 surface block as a string.
 
@@ -276,6 +291,7 @@ class Binary2Phase(Phase):
         Returns:
             zmx_str (str): Multi-line Zemax surface description.
         """
+        self._check_export_pose(surf_idx)
         coeffs = [
             self.order2.item(),
             self.order4.item(),
@@ -292,11 +308,17 @@ class Binary2Phase(Phase):
         for j, coeff in enumerate(coeffs, start=3):
             xdat_str += f"    XDAT {j} {coeff} 0 0\n"
 
+        glass = ""
+        if self.mat2.name != "air":
+            glass = f"    GLAS {self.mat2.zmx_glass()}\n"
+
+        square = f"    SQAP {self.w / 2} {self.h / 2} 0\n" if self.is_square else ""
         zmx_str = f"""SURF {surf_idx}
     TYPE BINARY_2
     CURV 0.0
     DISZ {d_next.item()}
     DIAM {self.r} 1 0 0 1 ""
+{square}{glass}    PARM 0 {self.diffraction_order}
     PARM 1 0
     PARM 2 0
     PARM 3 0
@@ -313,7 +335,7 @@ class Binary2Phase(Phase):
 
         Returns:
             surf_dict (dict): Surface parameters including type, radius `r` [mm],
-                polynomial coefficients (rounded), `norm_radii` [mm], position `d` [mm],
+                polynomial coefficients, `norm_radii` [mm], position `d` [mm],
                 and material name.
         """
         surf_dict = {
@@ -321,13 +343,14 @@ class Binary2Phase(Phase):
             "r": self.r,
             "is_square": self.is_square,
             "param_model": self.param_model,
-            "order2": round(self.order2.item(), 4),
-            "order4": round(self.order4.item(), 4),
-            "order6": round(self.order6.item(), 4),
-            "order8": round(self.order8.item(), 4),
-            "order10": round(self.order10.item(), 4),
-            "order12": round(self.order12.item(), 4),
-            "norm_radii": round(self.norm_radii, 4),
+            "diffraction_order": self.diffraction_order,
+            "order2": self.order2.item(),
+            "order4": self.order4.item(),
+            "order6": self.order6.item(),
+            "order8": self.order8.item(),
+            "order10": self.order10.item(),
+            "order12": self.order12.item(),
+            "norm_radii": float(self.norm_radii),
             "d_next": round(self.d_next.item(), 4),
             "mat2": self.mat2.get_name(),
             "(mat2_n)": round(float(self.mat2.n), 4),

@@ -526,3 +526,119 @@ class TestDrawSmoke:
         path = os.path.join(test_output_dir, "test_vignetting.png")
         lens.draw_vignetting(filename=path)
         assert os.path.exists(path)
+
+
+def test_rms_map_at_infinity_matches_a_distant_grid():
+    """depth=inf traces collimated bundles instead of failing on infinite points."""
+    from deeplens import GeoLens
+
+    # float64: a 10 km point-source grid is itself too coarse in float32.
+    lens = GeoLens("datasets/lenses/camera/rf24mm_f1.8.json", dtype=torch.float64)
+    torch.manual_seed(0)
+    far, far_center = lens.rms_map(num_grid=3, depth=-1e7)
+    torch.manual_seed(0)
+    inf, inf_center = lens.rms_map(num_grid=3, depth=float("inf"))
+    assert torch.allclose(inf, far, atol=2e-4)  # mm
+    assert torch.allclose(inf_center, far_center, atol=2e-4)
+    assert lens.rms_map_rgb(num_grid=3, depth=float("inf")).shape == (3, 3, 3)
+
+
+def test_distortion_masks_invalid_edge_and_axis_helpers(
+    sample_singlet_lens, monkeypatch
+):
+    """Ignore positions of chief rays that never reached the sensor."""
+    lens = sample_singlet_lens
+    trace = lens.calc_chief_ray
+
+    def clipped(**kwargs):
+        chief = trace(**kwargs)
+        # The last sampled field and first on-axis helper are lost.
+        chief.is_valid[-3:-1] = 0
+        return chief
+
+    monkeypatch.setattr(lens, "calc_chief_ray", clipped)
+    _, distortion = lens.calc_distortion_radial(num_points=5)
+    assert np.isnan(distortion[[0, -1]]).all()
+    assert np.isfinite(distortion[1:-1]).all()
+
+
+def test_distortion_on_axis_limit_is_stable():
+    """The on-axis value is extrapolated, not measured at a noisy tiny angle."""
+    from deeplens import GeoLens
+
+    lens = GeoLens("datasets/lenses/cooke.json", dtype=torch.float64)
+    peaks, axis = [], []
+    for seed in range(3):
+        torch.manual_seed(seed)
+        _, distortion = lens.calc_distortion_radial()
+        peaks.append(np.abs(distortion).max())
+        axis.append(distortion[0])
+    # The Cooke triplet stays within about 0.16%; the tiny-angle sample used to
+    # read between -1.3% and -5.3% from call to call.
+    assert max(peaks) < 0.003 and max(peaks) - min(peaks) < 5e-4
+    assert max(abs(a) for a in axis) < 0.003
+
+    wide = GeoLens("datasets/lenses/camera/rf24mm_f1.8.json", dtype=torch.float64)
+    for num_points in (1, 2, 5):
+        angles, distortion = wide.calc_distortion_radial(num_points=num_points)
+        assert angles[0] == 0 and len(distortion) == num_points
+        assert abs(distortion[0]) < 5e-4  # on-axis limit, not the edge value
+
+
+def test_relative_field_one_is_the_full_field_at_the_corner():
+    """Relative field 1 places the PSF object at the half-diagonal FoV, imaged at the corner."""
+    from deeplens import GeoLens
+
+    lens = GeoLens("datasets/lenses/cellphone/cellphone68deg.json", dtype=torch.float64)
+    half_h = lens.sensor_size[1] / 2
+    y = lens.relative_field_to_sensor_y(1.0)
+    assert y * half_h == pytest.approx(float(lens.foclen) * np.tan(float(lens.rfov)))
+    assert y > 1.0  # beyond the sensor half-height
+    depth = -1e4
+    scale = lens.calc_scale(depth)
+    center = lens.psf_center(
+        torch.tensor([[0.0, -y * scale * half_h, depth]], dtype=torch.float64)
+    )
+    assert float(center.norm()) == pytest.approx(lens.r_sensor, rel=0.01)
+
+
+def test_lateral_color_is_the_chief_ray_shift_from_the_primary(tmp_path):
+    """Lateral colour matches dense chief rays and vanishes without dispersion."""
+    import json
+
+    from deeplens import GeoLens
+
+    source = "datasets/lenses/cellphone/cellphone68deg.json"
+    lens = GeoLens(source, dtype=torch.float64)
+    torch.manual_seed(7)
+    state = torch.get_rng_state()
+    angles, lateral = lens.calc_lateral_color(num_points=5)
+    assert torch.equal(torch.get_rng_state(), state)  # caller's samples untouched
+    assert lateral.shape == (3, 5)
+    assert angles[-1] == pytest.approx(np.degrees(float(lens.rfov)), rel=1e-6)
+    primary = lens.wvln_rgb.index(lens.primary_wvln)
+    assert np.all(lateral[primary] == 0) and np.abs(lateral[:, 0]).max() < 1e-4
+
+    # This lens has a front stop. Use the exact center of a dense grid as
+    # the reference so random offsets cannot masquerade as lateral color.
+    lens.pupil_sampling = "uniform"
+    fov = torch.tensor(angles, dtype=torch.float64)
+    dense = [
+        lens.calc_chief_ray(fov=fov, wvln=wvln, num_rays=65536).o[..., 0, 1].abs()
+        for wvln in (lens.primary_wvln, 0.486)
+    ]
+    np.testing.assert_allclose(
+        lateral[2], (dense[1] - dense[0]).cpu().numpy(), atol=2e-4
+    )
+    assert lateral[2, -1] < -0.004
+
+    # Without dispersion every wavelength traces the same shared pupil samples.
+    prescription = json.loads(open(source).read())
+    for surface in prescription["surfaces"]:
+        if surface.get("mat2", "air") != "air":
+            surface["mat2"] = "1.55/1e9"
+    flat_path = tmp_path / "flat.json"
+    flat_path.write_text(json.dumps(prescription))
+    flat = GeoLens(str(flat_path), dtype=torch.float64)
+    _, flat_lateral = flat.calc_lateral_color(num_points=5)
+    assert np.abs(flat_lateral).max() < 1e-6

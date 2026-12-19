@@ -293,6 +293,13 @@ class Lens(DeepObj):
         psf_rgb = torch.stack(psfs, dim=-3)  # shape [3, ks, ks] or [N, 3, ks, ks]
         return psf_rgb
 
+    def _ideal_object_points(self, points):
+        """Convert normalized positions to physical finite object coordinates."""
+        scale = self.calc_scale(points[..., 2])
+        x = points[..., 0] * scale * self.sensor_size[0] / 2
+        y = points[..., 1] * scale * self.sensor_size[1] / 2
+        return torch.stack((x, y, points[..., 2]), dim=-1)
+
     def point_source_grid(
         self, depth, grid=(9, 9), normalized=True, quater=False, center=True
     ):
@@ -366,10 +373,7 @@ class Lens(DeepObj):
 
         # De-normalize object source coordinates to physical coordinates
         if not normalized:
-            scale = self.calc_scale(depth)
-            point_source[..., 0] *= scale * self.sensor_size[0] / 2
-            point_source[..., 1] *= scale * self.sensor_size[1] / 2
-
+            return self._ideal_object_points(point_source)
         return point_source
 
     def psf_map(self, grid=(5, 5), wvln=None, depth=None, ks=PSF_KS, **kwargs):
@@ -582,14 +586,7 @@ class Lens(DeepObj):
         point_source = torch.stack([px, py, z], dim=-1)
 
         if not normalized:
-            scale = self.calc_scale(depth)
-            point_source[..., 0] = (
-                point_source[..., 0] * scale * self.sensor_size[0] / 2
-            )
-            point_source[..., 1] = (
-                point_source[..., 1] * scale * self.sensor_size[1] / 2
-            )
-
+            return self._ideal_object_points(point_source)
         return point_source
 
     @torch.no_grad()

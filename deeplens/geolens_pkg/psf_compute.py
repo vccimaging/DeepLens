@@ -6,15 +6,17 @@
 
 """PSF computation methods for geometric lens systems.
 
-Supports three PSF models:
+Supports four PSF models:
     1. Geometric PSF (``psf_geometric``): incoherent intensity ray tracing — fast and differentiable.
     2. Exit-pupil PSF (``psf_pupil_prop`` / ``psf_coherent``): coherent ray tracing to exit pupil,
        then Angular Spectrum Method (ASM) free-space propagation — accurate and differentiable.
     3. Huygens PSF (``psf_huygens``): coherent ray tracing to exit pupil, then Huygens-Fresnel
        integration — accurate but not differentiable.
+    4. Ray-wave PSF (``psf_raywave``): carrier-shifted propagation for high field angles.
 
 Functions:
-    - psf(): Dispatcher selecting between geometric, coherent, and Huygens models.
+    - psf(): Dispatcher selecting geometric, coherent, ray-wave, or Huygens propagation.
+    - psf_raywave(): Angular spectrum in a window centered on the requested image point.
     - psf_geometric(): Incoherent geometric PSF via ray binning.
     - psf_coherent(): Alias for psf_pupil_prop.
     - psf_pupil_prop(): Exit-pupil diffraction PSF via coherent tracing + ASM.
@@ -25,12 +27,15 @@ Functions:
 """
 
 import logging
+import math
 
 import torch
 import torch.nn.functional as F
 
 from ..config import (
+    DEPTH,
     EPSILON,
+    INFINITY_DISTANCE,
     PSF_KS,
     SPP_CALC,
     SPP_COHERENT,
@@ -38,39 +43,36 @@ from ..config import (
 )
 from ..imgsim import forward_integral
 from ..light import AngularSpectrumMethod
+from ..projection import ideal_image_xy, object_slopes
 from ..utils import diff_float
+from .eval_mtf import GeoLensMTF
+from .pupil_diffraction import pupil_psf_window
 
 logger = logging.getLogger(__name__)
 
 
-class GeoLensPSF:
+class GeoLensPSF(GeoLensMTF):
     """Mixin providing PSF computation for `GeoLens`.
 
-    Exposes three PSF models through a single `psf` dispatcher: incoherent
+    Exposes four PSF models through a single `psf` dispatcher: incoherent
     geometric ray tracing, coherent exit-pupil diffraction (ASM propagation),
-    and Huygens-Fresnel integration. The geometric and coherent models are
-    differentiable; Huygens is not. This class is not instantiated directly;
+    carrier-shifted propagation and Huygens-Fresnel integration. All except Huygens are
+    differentiable. This class is not instantiated directly;
     it is mixed into `GeoLens`.
     """
 
-    # ====================================================================================
-    # PSF
-    # We support three types of PSF:
-    #   1. Geometric PSF (`psf`): incoherent intensity ray tracing
-    #   2. Exit-pupil PSF (`psf_pupil_prop` / `psf_coherent`): coherent ray tracing to exit pupil, then free-space propagation with ASM
-    #   3. Huygens PSF (`psf_huygens`): coherent ray tracing to exit pupil, then Huygens-Fresnel integration
-    # ====================================================================================
     def psf(self, points, wvln=None, ks=PSF_KS, **kwargs):
         """Compute the Point Spread Function (PSF) for given point sources.
 
-        Dispatches to one of three PSF models:
+        Dispatches to one of four PSF models:
             - geometric: incoherent intensity ray tracing (fast, differentiable).
             - coherent: coherent tracing to exit pupil + ASM propagation (accurate, differentiable, single point).
+            - raywave: carrier-shifted angular spectrum for off-axis patches.
             - huygens: Huygens-Fresnel integration (accurate, not differentiable, single point).
 
         Args:
             points (torch.Tensor): Normalized point source positions. Shape [N, 3]
-                with x, y in [-1, 1] and z in [-Inf, 0]. The coherent and huygens
+                with x, y in [-1, 1] and z in [-Inf, 0]. The coherent, raywave and huygens
                 models accept only a single point ([3] or [1, 3]).
             wvln (float, optional): Wavelength in µm. When None (default), falls
                 back to `self.primary_wvln`.
@@ -80,8 +82,10 @@ class GeoLensPSF:
                 model-specific default (SPP_PSF / SPP_COHERENT).
                 recenter (bool): If True (default), center the PSF on the chief
                 ray; otherwise on the pinhole projection.
-                model (str): One of 'geometric' (default), 'coherent', 'huygens'.
-                return_field (bool): For the coherent and Huygens models, return
+                model (str): One of 'geometric' (default), 'coherent', 'raywave', 'huygens'.
+                ps (float): Sensor sample pitch [mm] for finite raywave patches.
+                pupil_sampling (str): Override the geometric or raywave sampler.
+                return_field (bool): For the coherent, raywave and Huygens models, return
                     the energy-normalized complex sensor-plane field instead of
                     intensity. Defaults to False.
 
@@ -92,7 +96,8 @@ class GeoLensPSF:
                 geometric model with N points.
 
         Raises:
-            ValueError: If `model` is not one of the supported names.
+            ValueError: If `model` is not one of the supported names, or
+                `return_field` is set for the geometric model.
         """
         wvln = self.primary_wvln if wvln is None else wvln
         spp = kwargs.get("spp", None)
@@ -100,8 +105,30 @@ class GeoLensPSF:
         return_field = kwargs.get("return_field", False)
         model = kwargs.get("model", "geometric")
         if model == "geometric":
+            if return_field:
+                raise ValueError(
+                    "return_field needs model='coherent', 'raywave' or 'huygens'."
+                )
             spp = SPP_PSF if spp is None else spp
-            return self.psf_geometric(points, ks, wvln, spp, recenter)
+            return self.psf_geometric(
+                points,
+                ks,
+                wvln,
+                spp,
+                recenter,
+                pupil_sampling=kwargs.get("pupil_sampling"),
+            )
+        elif model == "raywave":
+            return self.psf_raywave(
+                points,
+                ks,
+                wvln,
+                SPP_COHERENT if spp is None else spp,
+                recenter,
+                return_field,
+                ps=kwargs.get("ps"),
+                pupil_sampling=kwargs.get("pupil_sampling"),
+            )
         elif model == "coherent":
             spp = SPP_COHERENT if spp is None else spp
             return self.psf_coherent(points, ks, wvln, spp, recenter, return_field)
@@ -111,12 +138,76 @@ class GeoLensPSF:
         else:
             raise ValueError(f"Unknown PSF model: {model}")
 
-    def psf_geometric(self, points, ks=PSF_KS, wvln=None, spp=SPP_PSF, recenter=True):
+    def _trace_psf(self, points, spp, wvln, recenter, *, coherent, pupil_sampling=None):
+        """Trace a finite or collimated batch and return its common color reference.
+
+        The returned ray is at the exit pupil in coherent mode, otherwise
+        at the detector. The center uses the flipped sensor frame.
+        """
+        depth = points[:, 2]
+        collimated = bool((depth[0] <= -INFINITY_DISTANCE) | depth[0].isinf())
+        if collimated:
+            xy = points[:, :2] * points.new_tensor(self.sensor_size) / 2
+            slopes = object_slopes(xy, self.foclen, self.projection)
+            angles = -slopes.atan()
+            # The ideal reference and chief fallback need a finite direction proxy.
+            obj = torch.cat(
+                (-DEPTH * slopes, torch.full_like(points[:, 2:], DEPTH)), dim=-1
+            )
+        else:
+            obj = self._ideal_object_points(points)
+
+        def sample(wave, count):
+            if collimated:
+                return self._sample_collimated(
+                    angles[:, 0],
+                    angles[:, 1],
+                    count,
+                    wave,
+                    pupil_sampling=pupil_sampling,
+                )
+            return self.sample_from_points(
+                points=obj, num_rays=count, wvln=wave, pupil_sampling=pupil_sampling
+            )
+
+        ray = sample(wvln, spp)
+        ray.is_coherent = coherent
+        if coherent:
+            if collimated:
+                # A tilted plane wave has a linear phase ramp on a fixed-z launch plane.
+                ray.opl = (ray.o * ray.d).sum(dim=-1, keepdim=True)
+            ray = self.trace2exit_pupil(ray)
+        else:
+            ray = self.trace2sensor(ray)
+        if not recenter:
+            return ray, self.psf_center(obj, method="pinhole")
+        # Share a primary-wavelength reference across colors, including ray
+        # aiming at infinity. A sparse bundle is too coarse to locate the chief.
+        reference = None
+        if not coherent and wvln == self.primary_wvln and spp >= SPP_CALC:
+            reference = ray
+        elif self.aper_idx is not None and (collimated or pupil_sampling is not None):
+            with torch.no_grad():
+                reference = self.trace2sensor(sample(self.primary_wvln, SPP_PSF))
+        return ray, self.psf_center(obj, method="chief_ray", ray=reference)
+
+    def psf_geometric(
+        self,
+        points,
+        ks=PSF_KS,
+        wvln=None,
+        spp=SPP_PSF,
+        recenter=True,
+        *,
+        pupil_sampling=None,
+    ):
         """Compute the single-wavelength geometric PSF by incoherent ray binning.
 
         Samples rays from each object point, traces them incoherently to the
         sensor, and bins the hit positions into a `ks × ks` intensity kernel.
-        This model is fast and differentiable.
+        Depths at or beyond `-INFINITY_DISTANCE` and literal infinity use
+        collimated rays with the lens's ray-aiming setting. Mixed batches
+        retain their original field order.
 
         Args:
             points (torch.Tensor): Normalized point source positions. Shape [N, 3]
@@ -127,6 +218,7 @@ class GeoLensPSF:
             spp (int, optional): Rays sampled per source. Defaults to SPP_PSF.
             recenter (bool, optional): If True (default), center on the chief ray;
                 otherwise on the pinhole projection.
+            pupil_sampling (str): Optional per-call sampler override.
 
         Returns:
             psf (torch.Tensor): PSF normalized to sum to 1. Shape [ks, ks] for a
@@ -136,7 +228,6 @@ class GeoLensPSF:
             [1] https://optics.ansys.com/hc/en-us/articles/42661723066515-What-is-a-Point-Spread-Function
         """
         wvln = self.primary_wvln if wvln is None else wvln
-        sensor_w, sensor_h = self.sensor_size
         pixel_size = self.pixel_size
         device = self.device
 
@@ -152,29 +243,18 @@ class GeoLensPSF:
         else:
             single_point = False
 
-        # Sample rays. Ray position in the object space by perspective projection
         depth = points[:, 2]
-        scale = self.calc_scale(depth)
-        point_obj_x = points[..., 0] * scale * sensor_w / 2
-        point_obj_y = points[..., 1] * scale * sensor_h / 2
-        point_obj = torch.stack([point_obj_x, point_obj_y, points[..., 2]], dim=-1)
-        ray = self.sample_from_points(points=point_obj, num_rays=spp, wvln=wvln)
-
-        # Trace rays to sensor plane (incoherent)
-        ray.is_coherent = False
-        ray = self.trace2sensor(ray)
-
-        # Calculate PSF center, shape [N, 2]. At the primary wavelength the
-        # bundle just traced is reused for the chief ray instead of tracing a
-        # second one. Other wavelengths still trace at the primary wavelength so
-        # every channel shares one reference center and lateral color stays in
-        # the kernels. Sparse bundles are not reused: chief-ray accuracy scales
-        # as 1/sqrt(spp).
-        if recenter:
-            reuse_ray = ray if wvln == self.primary_wvln and spp >= SPP_CALC else None
-            pointc = self.psf_center(point_obj, method="chief_ray", ray=reuse_ray)
-        else:
-            pointc = self.psf_center(point_obj, method="pinhole")
+        infinite = (depth <= -INFINITY_DISTANCE) | depth.isinf()
+        if infinite.any() and not infinite.all():
+            psf = points.new_empty((len(points), ks, ks), dtype=torch.float32)
+            for mask in (infinite, ~infinite):
+                psf[mask] = self.psf_geometric(
+                    points[mask], ks, wvln, spp, recenter, pupil_sampling=pupil_sampling
+                )
+            return psf
+        ray, pointc = self._trace_psf(
+            points, spp, wvln, recenter, coherent=False, pupil_sampling=pupil_sampling
+        )
 
         # Monte Carlo integration
         psf = forward_integral(ray.flip_xy(), ps=pixel_size, ks=ks, pointc=pointc)
@@ -186,6 +266,85 @@ class GeoLensPSF:
             psf = psf.squeeze(0)
 
         return diff_float(psf)
+
+    def psf_raywave(
+        self,
+        points,
+        ks=PSF_KS,
+        wvln=None,
+        spp=SPP_COHERENT,
+        recenter=True,
+        return_field=False,
+        *,
+        ps=None,
+        pupil_sampling=None,
+    ):
+        """Compute a differentiable PSF using a carrier-shifted exit pupil.
+
+        Samples the residual wavefront at a pitch determined by angular
+        spread. A local inverse Fourier transform evaluates the requested
+        window directly, including subpixel centering and even kernel sizes.
+
+        Args:
+            points: One normalized image position and negative depth in mm,
+                shape [3] or [1, 3]. Infinity launches a tilted plane wave.
+            ks: Output width and height. None selects the legacy full-grid ASM.
+            wvln: Vacuum wavelength in µm. Defaults to the primary wavelength.
+            spp: Coherent sample count. Use at least a million for final analysis.
+            recenter: Use the primary chief ray, or the ideal image point if false.
+            return_field: Return complex amplitude with an arbitrary global phase.
+            ps: Output pitch in mm. Defaults to the sensor pixel pitch.
+            pupil_sampling: Optional per-call sampler override.
+
+        Returns:
+            Tensor: Unit-energy complex field or unit-sum intensity [ks, ks].
+                A fully blocked pupil gives zeros. See `psf_coherent` for the
+                full-grid shape and sampling limitations.
+        """
+        if self.dtype != torch.float64:
+            raise ValueError("Ray-wave propagation requires a float64 lens.")
+        if ks is None:
+            if ps is not None or pupil_sampling is not None:
+                raise ValueError("Sampling overrides require a finite ray-wave window.")
+            return self.psf_coherent(points, ks, wvln, spp, recenter, return_field)
+        pitch = float(self.pixel_size if ps is None else ps)
+        if not isinstance(ks, int) or ks < 1 or not math.isfinite(pitch) or pitch <= 0:
+            raise ValueError("Ray-wave size and pitch must be positive.")
+        if not isinstance(spp, int) or spp < 1:
+            raise ValueError("spp must be a positive integer.")
+        wvln = self.primary_wvln if wvln is None else wvln
+        point = torch.as_tensor(points, device=self.device, dtype=self.dtype)
+        if (
+            point.shape not in ((3,), (1, 3))
+            or not torch.isfinite(point[..., :2]).all()
+        ):
+            raise ValueError("Expected one PSF point with finite image coordinates.")
+        depth = point[..., 2].item()
+        if not (depth < 0 or math.isinf(depth)):
+            raise ValueError("Expected negative depth or infinity.")
+        pupil, center = self._trace_psf(
+            point.reshape(1, 3),
+            spp,
+            wvln,
+            recenter,
+            coherent=True,
+            pupil_sampling=pupil_sampling,
+        )
+        pupil_z, _ = self.get_exit_pupil()
+        field = pupil_psf_window(
+            pupil.flip_xy(),
+            center[0],
+            self.d_sensor - pupil_z,
+            ks,
+            pitch,
+            image_ior=self._image_ior(wvln),
+        )
+        intensity = field.abs().square()
+        energy = intensity.sum()
+        scale = torch.where(energy > 0, energy, 1.0)
+        if return_field:
+            return field / scale.sqrt()
+        return diff_float(intensity / scale)
 
     def psf_coherent(
         self,
@@ -265,8 +424,9 @@ class GeoLensPSF:
         Returns:
             torch.Tensor: Intensity PSF normalized to sum to 1, or an
                 energy-normalized complex field when ``return_field=True``.
-                Shape [ks, ks] when `ks` is given, or [1, 1, 2H, 2H] when
-                `ks` is None (twice the exit-pupil grid after zero-padding).
+                Shape [ks, ks] for a patch. Samples beyond the propagated
+                grid are zero. With `ks=None`, returns [1, 1, N, N], where
+                N is the padded pupil size `H + 2 * (H // 2)`.
 
         Reference:
             [1] "End-to-End Hybrid Refractive-Diffractive Lens Design with Differentiable Ray-Wave Model", SIGGRAPH Asia 2024.
@@ -295,65 +455,34 @@ class GeoLensPSF:
             mode="constant",
             value=0,
         )
-        # Free-space propagation using Angular Spectrum Method (ASM)
+        # Propagate from the exit pupil through the image medium.
         sensor_field = AngularSpectrumMethod(
             wavefront,
             z=self.d_sensor - pupilz,
             wvln=wvln,
             ps=self.pixel_size,
+            n=self._image_ior(wvln),
             padding=False,
         )
-        # Get intensity
-        psf_inten = sensor_field.abs() ** 2
-
-        # Calculate PSF center
-        h, w = psf_inten.shape[-2:]
-        # consider both interplation and padding
-        psfc_idx_i = ((2 - psfc[1]) * h / 4).round().long()
-        psfc_idx_j = ((2 + psfc[0]) * w / 4).round().long()
-
-        if return_field:
-            field = sensor_field
-            if ks is not None:
-                field = (
-                    F.pad(
-                        field,
-                        [ks // 2, ks // 2, ks // 2, ks // 2],
-                        mode="constant",
-                        value=0,
-                    )
-                    .squeeze(0)
-                    .squeeze(0)
-                )
-                field = field[
-                    psfc_idx_i : psfc_idx_i + ks,
-                    psfc_idx_j : psfc_idx_j + ks,
-                ]
-            energy = field.abs().square().sum(dim=(-2, -1), keepdim=True)
-            return field / torch.sqrt(energy + EPSILON)
-
-        # Crop valid PSF region and normalize
         if ks is not None:
-            psf_inten_pad = (
-                F.pad(
-                    psf_inten,
-                    [ks // 2, ks // 2, ks // 2, ks // 2],
-                    mode="constant",
-                    value=0,
-                )
-                .squeeze(0)
-                .squeeze(0)
-            )
-            psf = psf_inten_pad[
-                psfc_idx_i : psfc_idx_i + ks, psfc_idx_j : psfc_idx_j + ks
-            ]
-        else:
-            psf = psf_inten
+            # The pupil grid is square, but the displacements are normalized
+            # by each sensor dimension. Anchor the center at patch index ks // 2.
+            h, w = sensor_field.shape[-2:]
+            sensor_w, sensor_h = self.sensor_res
+            center_row = h // 2 - (psfc[1] * sensor_h / 2).round().long()
+            center_col = w // 2 + (psfc[0] * sensor_w / 2).round().long()
+            offsets = torch.arange(ks, device=sensor_field.device) - ks // 2
+            rows = center_row + offsets[:, None]
+            cols = center_col + offsets
+            inside = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+            patch = sensor_field[0, 0, rows.clamp(0, h - 1), cols.clamp(0, w - 1)]
+            sensor_field = torch.where(inside, patch, 0)
 
-        # Intensity normalization, shape of [ks, ks] or [h, w]
-        psf = psf / (torch.sum(psf, dim=(-2, -1), keepdim=True) + EPSILON)
-
-        return diff_float(psf)
+        intensity = sensor_field.abs().square()
+        energy = intensity.sum(dim=(-2, -1), keepdim=True)
+        if return_field:
+            return sensor_field / torch.sqrt(energy + EPSILON)
+        return diff_float(intensity / (energy + EPSILON))
 
     def pupil_field(self, points, wvln=None, spp=SPP_COHERENT, recenter=True):
         """Compute the complex wavefront at the exit-pupil plane by coherent ray tracing.
@@ -410,25 +539,9 @@ class GeoLensPSF:
             "Only one point is supported for pupil field calculation."
         )
 
-        # Ray origin in the object space
-        scale = self.calc_scale(points[:, 2].item())
-        point_obj_x = points[:, 0] * scale * sensor_w / 2
-        point_obj_y = points[:, 1] * scale * sensor_h / 2
-        points_obj = torch.stack([point_obj_x, point_obj_y, points[:, 2]], dim=-1)
+        ray, pointc = self._trace_psf(points, spp, wvln, recenter, coherent=True)
 
-        # Ray center determined by chief ray
-        # Shape of [N, 2], un-normalized physical coordinates
-        if recenter:
-            pointc = self.psf_center(points_obj, method="chief_ray")
-        else:
-            pointc = self.psf_center(points_obj, method="pinhole")
-
-        # Ray-tracing to exit_pupil
-        ray = self.sample_from_points(points=points_obj, num_rays=spp, wvln=wvln)
-        ray.is_coherent = True
-        ray = self.trace2exit_pupil(ray)
-
-        # Calculate complex field (same physical size and resolution as the sensor)
+        # The square pupil grid uses the sensor height and pixel pitch.
         # Complex field is flipped here for further PSF calculation
         pointc_ref = torch.zeros_like(points[:, :2])  # [N, 2]
         wavefront = forward_integral(
@@ -500,7 +613,6 @@ class GeoLensPSF:
                 "Huygens propagation requires a float64 lens; call lens.astype(torch.float64)."
             )
 
-        sensor_w, sensor_h = self.sensor_size
         pixel_size = self.pixel_size
         device = self.device
         wvln_mm = wvln * 1e-3  # Convert wavelength to mm
@@ -521,23 +633,8 @@ class GeoLensPSF:
                 f"Points must be of shape [3] or [1, 3], got {points.shape}."
             )
 
-        # Sample rays from object point
-        depth = points[:, 2]
-        scale = self.calc_scale(depth)
-        point_obj_x = points[..., 0] * scale * sensor_w / 2
-        point_obj_y = points[..., 1] * scale * sensor_h / 2
-        point_obj = torch.stack([point_obj_x, point_obj_y, points[..., 2]], dim=-1)
-        ray = self.sample_from_points(points=point_obj, num_rays=spp, wvln=wvln)
-
-        # Trace rays coherently through the lens to exit pupil
-        ray.is_coherent = True
-        ray = self.trace2exit_pupil(ray)
-
-        # Calculate PSF center (not flipped here)
-        if recenter:
-            pointc = -self.psf_center(point_obj, method="chief_ray")
-        else:
-            pointc = -self.psf_center(point_obj, method="pinhole")
+        ray, center = self._trace_psf(points, spp, wvln, recenter, coherent=True)
+        pointc = -center
 
         # Build PSF pixel coordinates (sensor plane at z = d_sensor)
         sensor_z = self.d_sensor.item()
@@ -567,7 +664,8 @@ class GeoLensPSF:
         valid_opl = ray.opl[valid_mask]  # [num_valid]
         num_valid = valid_pos.shape[0]
 
-        # Huygens integration: sum spherical waves from each secondary source
+        # Sum spherical waves from the exit pupil in the image medium.
+        image_ior = self._image_ior(wvln)
         psf_complex = torch.zeros(ks, ks, dtype=torch.complex128, device=device)
         opl_min = valid_opl.min()
 
@@ -595,8 +693,7 @@ class GeoLensPSF:
             obliq = torch.abs(batch_dir[:, 2])  # [batch]
             amp = 0.5 * (1.0 + obliq)  # Huygens–Fresnel obliquity factor
 
-            # Total optical path = OPL through lens + distance to pixel
-            total_opl = batch_opl + r  # [ks, ks, batch]
+            total_opl = batch_opl + image_ior * r  # [ks, ks, batch]
 
             # Phase relative to reference
             phase = torch.fmod((total_opl - opl_min) / wvln_mm, 1.0) * (
@@ -678,12 +775,12 @@ class GeoLensPSF:
         sampled real ray closest to the physical aperture-stop centre. Invalid
         chief rays fall back to the pinhole model independently per field, as
         does the whole computation when the lens has no aperture stop. With
-        "pinhole" it uses an ideal perspective projection (no distortion).
+        "pinhole" or "ideal" it uses the selected F-Tan or F-Theta projection.
 
         Args:
             points_obj (torch.Tensor): Un-normalized object-plane point(s), shape
                 [..., 3] [mm], spanning [-Inf, Inf] x [-Inf, Inf] x [-Inf, 0].
-            method (str, optional): "chief_ray" or "pinhole". Defaults to "chief_ray".
+            method (str, optional): "chief_ray", "pinhole" or "ideal". Defaults to "chief_ray".
             ray (Ray, optional): Bundle already traced to the sensor from
                 `points_obj` at the primary wavelength, shape [..., num_rays, 3].
                 When given, the chief ray is extracted from it instead of
@@ -694,7 +791,7 @@ class GeoLensPSF:
                 plane [mm], shape [..., 2].
 
         Raises:
-            ValueError: If `method` is neither "chief_ray" nor "pinhole".
+            ValueError: If `method` does not name a supported reference.
         """
         if method == "chief_ray":
             if self.aper_idx is None:
@@ -726,19 +823,17 @@ class GeoLensPSF:
                     valid.unsqueeze(-1), psf_center, pinhole_center
                 )
 
-        elif method == "pinhole":
-            # Pinhole camera perspective projection, distortion not considered
+        elif method in ("pinhole", "ideal"):
             if points_obj[..., 2].min().abs() < 100:
                 print(
                     "Point source is too close, pinhole model may be inaccurate for PSF center calculation."
                 )
-            tan_point_fov_x = -points_obj[..., 0] / points_obj[..., 2]
-            tan_point_fov_y = -points_obj[..., 1] / points_obj[..., 2]
-            psf_center_x = self.foclen * tan_point_fov_x
-            psf_center_y = self.foclen * tan_point_fov_y
-            psf_center = torch.stack([psf_center_x, psf_center_y], dim=-1).to(
-                self.device
-            )
+            psf_center = ideal_image_xy(
+                -points_obj[..., 0] / points_obj[..., 2],
+                -points_obj[..., 1] / points_obj[..., 2],
+                self.foclen,
+                self.projection,
+            ).to(self.device)
 
         else:
             raise ValueError(

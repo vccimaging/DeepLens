@@ -16,9 +16,12 @@ Reference:
     [1] https://en.wikipedia.org/wiki/Aspheric_lens.
 """
 
+import math
+from decimal import Decimal
+
 import torch
 
-from .base_surface import EPSILON, Surface
+from .base_surface import EPSILON, Surface, curvature_from_dict
 
 
 class Aspheric(Surface):
@@ -45,6 +48,8 @@ class Aspheric(Surface):
         ai (torch.Tensor): Even-order aspheric coefficients
             `[a4, a6, a8, ...]`.
     """
+
+    MAX_XASPHERE_TERMS = 240
 
     def __init__(
         self,
@@ -119,8 +124,8 @@ class Aspheric(Surface):
     def init_from_dict(cls, surf_dict):
         """Create an aspheric surface from a serialized dict.
 
-        The base curvature is read from `roc` (radius of curvature [mm],
-        converted to `c = 1/roc`) when present, otherwise from `c` [1/mm].
+        The base curvature comes from `curvature_from_dict`: the exact `c`
+        [1/mm] unless `roc` [mm] was edited away from it (`roc == 0` means flat).
         For legacy data where `use_ai2` is True (or absent), the first
         element of `ai` is interpreted as the 2nd-order coefficient `a2`
         and the rest as `[a4, a6, a8, ...]`.
@@ -133,13 +138,7 @@ class Aspheric(Surface):
         Returns:
             surface (Aspheric): The reconstructed aspheric surface.
         """
-        if "roc" in surf_dict:
-            if surf_dict["roc"] != 0:
-                c = 1 / surf_dict["roc"]
-            else:
-                c = 0.0
-        else:
-            c = surf_dict["c"]
+        c = curvature_from_dict(surf_dict)
 
         ai = surf_dict.get("ai", [])
         ai2_val = None
@@ -178,7 +177,7 @@ class Aspheric(Surface):
         """
         return self.c, self.k
 
-    def paraxial_power(self, n1, n2):
+    def paraxial_power(self, n1, n2, wvln=None):
         """Return the paraxial optical power of this surface [1/mm].
 
         Only the vertex curvature contributes, so the conic constant and the
@@ -190,6 +189,8 @@ class Aspheric(Surface):
         Args:
             n1 (torch.Tensor): Refractive index of the incident medium.
             n2 (torch.Tensor): Refractive index of the transmission medium.
+            wvln (float, optional): Wavelength [µm]. Unused by refractive
+                surfaces, which see it only through `n1`/`n2`.
 
         Returns:
             power (torch.Tensor): Surface power `(n2 - n1) * (c + 2 * a2)`
@@ -323,7 +324,7 @@ class Aspheric(Surface):
     # =======================================
 
     def newton_initial_t(self, ray):
-        """Seed Newton's method with the base-sphere intersection.
+        """Seed Newton using the base sphere and an earlier crossing when found.
 
         The base sphere is defined by the asphere curvature ``c`` with
         conic constant and polynomial coefficients set to zero. Its vertex is
@@ -333,7 +334,9 @@ class Aspheric(Surface):
 
         A repeated root is handled explicitly. A flat base, a ray that misses
         the sphere, or a non-finite analytic result falls back safely to the
-        vertex-plane approximation supplied by :class:`Surface`.
+        vertex-plane approximation supplied by :class:`Surface`. A folded
+        asphere can have multiple roots before either seed. Search for an
+        earlier crossing when the surface slope permits one.
 
         Args:
             ray (Ray): Input ray bundle in local surface coordinates.
@@ -346,7 +349,7 @@ class Aspheric(Surface):
         c = self.c
 
         if c.abs() < EPSILON:
-            return t_plane
+            return self._first_crossing_seed(ray, t_plane)
 
         # Vertex-anchored base-sphere equation:
         #
@@ -382,7 +385,100 @@ class Aspheric(Surface):
         t_sphere = torch.where(z1.abs() < z2.abs(), t1, t2)
 
         has_real_finite_root = (discriminant >= 0) & torch.isfinite(t_sphere)
-        return torch.where(has_real_finite_root, t_sphere, t_plane)
+        seed = torch.where(has_real_finite_root, t_sphere, t_plane)
+        return self._first_crossing_seed(ray, seed)
+
+    @torch.no_grad()
+    def _first_crossing_seed(self, ray, seed):
+        """Bracket an earlier crossing or a hit near the rim of a bounded conic.
+
+        A finite scan can miss closely spaced roots. Keep the original Newton
+        seed where there is no bracket. The final Newton step differentiates
+        the intersection on the selected branch.
+        """
+        # Each signed radial slope term is monotone in the real conic
+        # domain. Bound it on each annulus by its two endpoints, then sum
+        # the bounds. This retains cancellation on ordinary aspheres.
+        c, k = self._get_curvature_params()
+        r = self.r
+        conic = (1 + k) * c.square()
+        rho = torch.linspace(0, r, 257, device=c.device, dtype=c.dtype)
+        terms = [c * rho / (1 - conic * rho.square()).clamp_min(0).sqrt()]
+        if self.ai2 is not None:
+            terms.append(2 * self.ai2 * rho)
+        for i in range(self.ai_degree):
+            order = 4 + 2 * i
+            terms.append(order * getattr(self, f"ai{order}") * rho ** (order - 1))
+        left, right = torch.stack(terms).unfold(-1, 2, 1).unbind(-1)
+        lower = torch.minimum(left, right).sum(dim=0)
+        upper = torch.maximum(left, right).sum(dim=0)
+        slope = (
+            torch.maximum(-lower, upper)
+            .amax()
+            .nan_to_num(nan=float("inf"), posinf=float("inf"))
+        )
+
+        o = ray.o.reshape(-1, 3)
+        d = ray.d.reshape(-1, 3)
+        t = seed.flatten()
+        transverse_sq = d[:, 0].square() + d[:, 1].square()
+        suspect = (t > 0) & torch.isfinite(t) & (ray.is_valid.flatten() > 0)
+        suspect &= (transverse_sq > 0) & (
+            transverse_sq * slope.square() >= d[:, 2].square()
+        )
+        indices = suspect.nonzero().flatten()
+        if not indices.numel():
+            return seed
+
+        # Clip each scan to the intersection of the aperture and conic domain.
+        radius_sq = conic.clamp_min(0).reciprocal().clamp_max(r**2)
+        fraction = torch.linspace(0, 1, 13, device=d.device, dtype=d.dtype)
+        result = t.clone()
+        # Bound the scan grid while avoiding small GPU launches.
+        for idx in indices.split(131072):
+            origin = o[idx]
+            direction = d[idx]
+            a = transverse_sq[idx]
+            b = (origin[:, :2] * direction[:, :2]).sum(-1)
+            c0 = origin[:, :2].square().sum(-1) - radius_sq
+            delta = (b.square() - a * c0).clamp_min(0).sqrt()
+            lo = ((-b - delta) / a).clamp_min(0)
+            exit_t = (-b + delta) / a
+            # When a Newton step can overshoot the real conic, include its
+            # rim in the bracket even if the sphere seed falls short of it.
+            near_rim = (conic > 0) & (exit_t <= t[idx] + self.newton_step_bound)
+            hi = torch.where(near_rim, exit_t, torch.minimum(t[idx], exit_t))
+            ts = lo[:, None] + (hi - lo)[:, None] * fraction
+            x, y, z = (origin[:, None] + ts[..., None] * direction[:, None]).unbind(-1)
+            f = self._sag(x, y) - z
+            left, right = f[:, :-1], f[:, 1:]
+            crossing = (
+                (left * right <= 0) & torch.isfinite(left) & torch.isfinite(right)
+            )
+            if self.is_square:
+                inside = self.is_within_boundary(x, y)
+                crossing &= inside[:, :-1] & inside[:, 1:]
+            j = crossing.int().argmax(dim=1, keepdim=True)
+            f0 = left.gather(1, j)
+            f1 = right.gather(1, j)
+            lower = ts.gather(1, j)
+            upper = ts.gather(1, j + 1)
+            # A secant across a steep rim can seed Newton past a turning point.
+            # Narrow the first bracket before interpolating its crossing.
+            for _ in range(2):
+                mid = (lower + upper) * 0.5
+                x, y, z = (origin + mid * direction).unbind(-1)
+                fm = (self._sag(x, y) - z).unsqueeze(-1)
+                first_half = f0 * fm <= 0
+                upper = torch.where(first_half, mid, upper)
+                lower = torch.where(first_half, lower, mid)
+                f1 = torch.where(first_half, fm, f1)
+                f0 = torch.where(first_half, f0, fm)
+            weight = torch.where(f0 == f1, 0.0, f0 / (f0 - f1))
+            root = torch.lerp(lower, upper, weight)
+            found = (hi > lo) & crossing.any(dim=1)
+            result[idx] = torch.where(found, root[:, 0], t[idx])
+        return result.reshape_as(seed)
 
     # =======================================
     # Optimization
@@ -435,7 +531,7 @@ class Aspheric(Surface):
                     p = getattr(self, p_name)
                     p.requires_grad_(True)
                     order = 2 * (i + 2)  # 4, 6, 8, 10, ...
-                    lr_ai = lr_base / r_norm**order
+                    lr_ai = lr_base * r_norm ** (-order)
                     params.append({"params": [p], "lr": lr_ai})
 
         # Optimize material parameters
@@ -465,6 +561,7 @@ class Aspheric(Surface):
             "type": "Aspheric",
             "r": self.r,
             "(c)": c_value,
+            "c": c_value,
             "roc": 0.0 if c_value == 0.0 else 1.0 / c_value,
             "d_next": self.d_next.item(),
             "k": self.k.item(),
@@ -492,12 +589,47 @@ class Aspheric(Surface):
 
         return surf_dict
 
+    def _check_export_orders(self, orders, fmt, where):
+        """Raise if a polynomial term an export cannot write is not round-off.
+
+        Args:
+            orders (Container[int]): The ρ orders the export can write, e.g.
+                `range(4, 22, 2)` for CODE V (a4 to a20).
+            fmt (str): The export format, for the error message.
+            where (str): The surface, for the error message.
+
+        Raises:
+            NotImplementedError: If a coefficient of any other order adds more
+                than 1e-6 mm of sag at the semi-aperture `r`. Smaller terms
+                are round-off and may be dropped.
+        """
+        terms = [(2, self.ai2)] if self.ai2 is not None else []
+        terms += [
+            (2 * (i + 2), getattr(self, f"ai{2 * (i + 2)}"))
+            for i in range(self.ai_degree)
+        ]
+        for order, coeff in terms:
+            a = coeff.item()
+            if order in orders or a == 0:
+                continue
+            sag = float(Decimal(abs(a)) * Decimal(self.r) ** order)
+            if not math.isfinite(sag) or sag > 1e-6:
+                raise NotImplementedError(
+                    f"{fmt} export cannot write the rho^{order} term "
+                    f"a{order} = {a:.6g} of {where}: it adds {sag:.3g} mm of "
+                    f"sag at r = {self.r} mm, above the 1e-6 mm that may be "
+                    "dropped. JSON keeps every term, Code V .seq keeps a4 to "
+                    "a20, and Zemax XASPHERE keeps a2 to a480."
+                )
+
     def zmx_str(self, surf_idx, d_next):
         """Return the Zemax (.zmx) text block for this surface.
 
-        Emits an `EVENASPH` surface. PARM 1 holds the legacy 2nd-order
-        coefficient `a2`, and PARM 2 onward hold `a4, a6, a8, ...`, padded
-        with zeros up to PARM 8 (a16).
+        Emits `EVENASPH` when the series ends by a16: PARM 1 holds the legacy
+        2nd-order coefficient `a2`, and PARM 2 onward hold `a4, a6, a8, ...`,
+        padded with zeros up to PARM 8 (a16). A longer series is written as
+        `XASPHERE`: XDAT 1 is the term count, XDAT 2 a normalization radius
+        of 1, and XDAT 3 onward `a2, a4, ...`.
 
         Args:
             surf_idx (int): Surface index in the Zemax file.
@@ -505,54 +637,44 @@ class Aspheric(Surface):
 
         Returns:
             zmx_str (str): Multi-line Zemax surface description.
-        """
-        assert self.c.item() != 0, (
-            "Aperture surface is re-implemented in Aperture class."
-        )
-        assert self.ai is not None or self.k != 0, (
-            "Spheric surface is re-implemented in Spheric class."
-        )
 
+        Raises:
+            NotImplementedError: If the surface is tilted or decentered.
+            ValueError: If a coefficient is nonfinite or the series exceeds
+                the 240-term limit for extended aspheres.
+        """
+        if self.ai_degree + 1 > self.MAX_XASPHERE_TERMS:
+            raise ValueError(
+                f"Zemax XASPHERE supports at most {self.MAX_XASPHERE_TERMS} terms."
+            )
         # Collect absolute ai values, PARM 1 = a2, PARM 2+ = a4, a6, ...
         abs_ai = [self.ai2.item() if self.ai2 is not None else 0.0]
         for i in range(self.ai_degree):
             abs_ai.append(getattr(self, f"ai{2 * (i + 2)}").item())
+        if not all(math.isfinite(a) for a in abs_ai):
+            raise ValueError(
+                f"Nonfinite Zemax asphere coefficient on surface {surf_idx}."
+            )
 
-        # Pad with zeros for Zemax PARM format (needs 8 PARMs for a2–a16)
-        while len(abs_ai) < 8:
-            abs_ai.append(0.0)
-
-        if self.mat2.get_name() == "air":
-            zmx_str = f"""SURF {surf_idx}
-    TYPE EVENASPH
-    CURV {self.c.item()}
-    DISZ {d_next.item()}
-    DIAM {self.r} 1 0 0 1 ""
-    CONI {self.k}
-    PARM 1 {abs_ai[0]}
-    PARM 2 {abs_ai[1]}
-    PARM 3 {abs_ai[2]}
-    PARM 4 {abs_ai[3]}
-    PARM 5 {abs_ai[4]}
-    PARM 6 {abs_ai[5]}
-    PARM 7 {abs_ai[6]}
-    PARM 8 {abs_ai[7]}
-"""
+        # EVENASPH has eight terms; preserve longer series with XASPHERE.
+        if len(abs_ai) > 8:
+            surface_type = "XASPHERE"
+            terms = [f"XDAT 1 {len(abs_ai)}", "XDAT 2 1.0"]
+            terms += [f"XDAT {i + 3} {a}" for i, a in enumerate(abs_ai)]
         else:
-            zmx_str = f"""SURF {surf_idx}
-    TYPE EVENASPH
+            surface_type = "EVENASPH"
+            abs_ai += [0.0] * (8 - len(abs_ai))
+            terms = [f"PARM {i + 1} {a}" for i, a in enumerate(abs_ai)]
+        terms = "".join(f"    {line}\n" for line in terms)
+        glass = (
+            ""
+            if self.mat2.get_name() == "air"
+            else f"    GLAS {self.mat2.zmx_glass()}\n"
+        )
+        return f"""SURF {surf_idx}
+    TYPE {surface_type}
     CURV {self.c.item()}
     DISZ {d_next.item()}
-    GLAS {self.mat2.zmx_glass()}
-    DIAM {self.r} 1 0 0 1 ""
-    CONI {self.k}
-    PARM 1 {abs_ai[0]}
-    PARM 2 {abs_ai[1]}
-    PARM 3 {abs_ai[2]}
-    PARM 4 {abs_ai[3]}
-    PARM 5 {abs_ai[4]}
-    PARM 6 {abs_ai[5]}
-    PARM 7 {abs_ai[6]}
-    PARM 8 {abs_ai[7]}
-"""
-        return zmx_str
+{glass}{self._zmx_aperture(surf_idx)}
+    CONI {self.k.item()}
+{terms}"""

@@ -12,6 +12,7 @@ n/V) for glasses, plastics and substrate crystals, plus readers for Zemax AGF
 and custom material files.
 """
 
+import difflib
 import json
 import math
 import os
@@ -132,6 +133,21 @@ CUSTOM_data = read_custom_mat(os.path.join(_dir, "materials_data.json"))
 RII_data = read_custom_mat(os.path.join(_dir, "refractiveindex_data.json"))
 RII_data.setdefault("FORMULA", {})
 RII_data.setdefault("INTERP", {})
+# A variant grade with its base grade's nd/Vd resolves to the base formula.
+for _alias, _base in CUSTOM_data.get("ALIAS_TABLE", {}).items():
+    RII_data["FORMULA"][_alias] = RII_data["FORMULA"][_base]
+
+# Catalog names whose bundled fit covers a narrow band, and an entry measured
+# over a wider one (named in the out-of-range error, never substituted).
+WIDER_BAND = {"water": "h2o"}
+
+
+def known_material_names():
+    """Return every material name the catalogs define, lowercase."""
+    names = {"air", *MATERIAL_data, *RII_data["FORMULA"], *RII_data["INTERP"]}
+    for table in ("MATERIAL_TABLE", "SELLMEIER_TABLE", "SCHOTT_TABLE", "INTERP_TABLE"):
+        names.update(CUSTOM_data.get(table, {}))
+    return names
 
 
 # ===========================================
@@ -183,6 +199,8 @@ class Material(DeepObj):
 
         Raises:
             NotImplementedError: If *name* is not found in any catalog.
+            ValueError: If an inline glass has nonfinite values, a nonpositive
+                refractive index or a zero Abbe number.
 
         Example:
             ```python
@@ -224,9 +242,12 @@ class Material(DeepObj):
         glass. nd/Vd are always included so readers can fall back to them.
         """
         # .item() on optimizable (requires_grad) tensors; float() would warn.
-        n = round(self.n.item() if torch.is_tensor(self.n) else self.n, 6)
-        V = round(self.V.item() if torch.is_tensor(self.V) else self.V, 6)
+        n = self.n.item() if torch.is_tensor(self.n) else self.n
+        V = self.V.item() if torch.is_tensor(self.V) else self.V
         if self.zmx_catalog() is None:
+            # Match the non-dispersive sentinel even after float32 storage.
+            if math.isclose(V, 1e38, rel_tol=1e-6):
+                V = 0.0
             return f"___BLANK 1 0 {n} {V}"
         return f"{self.name.upper()} 0 0 {n} {V}"
 
@@ -264,6 +285,15 @@ class Material(DeepObj):
             self.dispersion = "cauchy"
             self.n = float(self.name.split("/")[0])
             self.V = float(self.name.split("/")[1])
+            if (
+                not math.isfinite(self.n)
+                or self.n <= 0
+                or not math.isfinite(self.V)
+                or self.V == 0
+            ):
+                raise ValueError(
+                    "Inline glass requires finite n > 0 and finite V != 0."
+                )
             self.A, self.B = self.nV_to_AB(self.n, self.V)
 
         # Material found in custom JSON file
@@ -317,7 +347,11 @@ class Material(DeepObj):
             self.load_interp_table(RII_data["INTERP"][self.name])
 
         else:
-            raise NotImplementedError(f"Material {self.name} not implemented.")
+            close = difflib.get_close_matches(
+                self.name, sorted(known_material_names()), n=5, cutoff=0.7
+            )
+            hint = f" Close catalog names: {', '.join(close)}." if close else ""
+            raise NotImplementedError(f"Material {self.name} not implemented.{hint}")
 
     def load_interp_table(self, mat_data):
         """Set up a tabulated-index (`"interp"`) material from a data table.
@@ -578,6 +612,16 @@ class Material(DeepObj):
 
         return n
 
+    def covers_wavelength(self, wvln):
+        """Return whether a wavelength in µm lies in the known dispersion range."""
+        value = float(wvln)
+        if not 0.1 < value < 10:
+            return False
+        if self.wvln_range is None:
+            return True
+        lower, upper = self.wvln_range
+        return lower <= value <= upper
+
     def _validate_wavelength(self, wvln):
         """Reject wavelengths outside the selected material's measured domain."""
         if wvln.numel() == 1 and not wvln.requires_grad:
@@ -603,10 +647,24 @@ class Material(DeepObj):
 
         if self.wvln_range is not None:
             wmin, wmax = (float(value) for value in self.wvln_range)
-            if values[0] < wmin or values[-1] > wmax:
+            # Compare at the wavelength's own precision. For example, the
+            # float32 representation of 0.21 lies just below the decimal bound.
+            bounds = (
+                torch.as_tensor([wmin, wmax], dtype=wvln.dtype, device="cpu").tolist()
+                if wvln.is_floating_point()
+                else (wmin, wmax)
+            )
+            if values[0] < bounds[0] or values[-1] > bounds[1]:
+                wider = WIDER_BAND.get(self.name)
+                hint = (
+                    f" {wider!r} covers {list(Material(wider).wvln_range)} µm."
+                    if wider
+                    else ""
+                )
                 raise ValueError(
                     f"Material {self.name!r} is valid only for wavelengths in "
                     f"[{wmin}, {wmax}] µm; received [{values[0]}, {values[-1]}] µm."
+                    + hint
                 )
 
         if wvln.numel() == 1 and not wvln.requires_grad:

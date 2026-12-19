@@ -16,6 +16,31 @@ from ..config import EPSILON
 from ..material import Material
 
 
+def curvature_from_dict(surf_dict):
+    """Read a surface's curvature [1/mm] from its serialized dict.
+
+    Writers store the exact `c` and compute `roc` [mm] as its reciprocal.
+    Repeat that calculation to recognize an unchanged radius without losing
+    a bit to a second reciprocal. Any edited radius takes precedence. A zero
+    or infinite `roc` denotes a flat surface.
+
+    Args:
+        surf_dict (dict): Serialized surface with `c`, `roc`, or both.
+
+    Returns:
+        c (float): Curvature [1/mm].
+    """
+    if "roc" not in surf_dict:
+        return surf_dict["c"]
+    roc = surf_dict["roc"]
+    if roc == 0 or math.isinf(roc):
+        return 0.0
+    c = surf_dict.get("c")
+    if c and roc == 1 / c:
+        return c
+    return 1 / roc
+
+
 class Surface(DeepObj):
     """Base class for all geometric optical surfaces.
 
@@ -99,11 +124,8 @@ class Surface(DeepObj):
         )
 
         self.mat2 = Material(mat2)
-        self.r = float(r)
         self.is_square = is_square
-        if is_square:
-            self.w = self.r * float(np.sqrt(2))
-            self.h = self.r * float(np.sqrt(2))
+        self.r = r
 
         self.device = device if device is not None else torch.device("cpu")
         self.to(self.device)
@@ -154,7 +176,7 @@ class Surface(DeepObj):
             f"init_from_dict() is not implemented for {cls.__name__}."
         )
 
-    def paraxial_power(self, n1, n2):
+    def paraxial_power(self, n1, n2, wvln=None):
         """Return the paraxial (first-order) optical power of this surface [1/mm].
 
         Only the vertex geometry contributes: conic constants, aspheric terms
@@ -166,6 +188,8 @@ class Surface(DeepObj):
         Args:
             n1 (torch.Tensor): Refractive index of the incident medium.
             n2 (torch.Tensor): Refractive index of the transmission medium.
+            wvln (float, optional): Wavelength [µm]. Unused by refractive
+                surfaces, which see it only through `n1`/`n2`.
 
         Returns:
             power (torch.Tensor): Surface power [1/mm], scalar.
@@ -815,6 +839,17 @@ class Surface(DeepObj):
         params = self.get_optimizer_params(lrs, optim_mat=optim_mat)
         return torch.optim.Adam(params)
 
+    @property
+    def r(self):
+        """Clear radius in mm, or half the diagonal of a square aperture."""
+        return self._r
+
+    @r.setter
+    def r(self, radius):
+        self._r = float(radius)
+        if self.is_square:
+            self.w = self.h = math.sqrt(2) * self._r
+
     def update_r(self, r):
         """Update the aperture radius, clamped to `max_height`.
 
@@ -1023,7 +1058,7 @@ class Surface(DeepObj):
         Returns:
             surf_dict (dict): Surface parameters (type, `r`, `d_next`, `pos_xy`,
                 `vec_local`, `is_square`, `mat2`, plus informational
-                `(mat2_n)`/`(mat2_V)`), with numeric values rounded to 4 decimals.
+                `(mat2_n)`/`(mat2_V)`). Only the material hints are rounded.
         """
         surf_dict = {
             "type": self.__class__.__name__,
@@ -1038,6 +1073,26 @@ class Surface(DeepObj):
         }
 
         return surf_dict
+
+    def _check_export_pose(self, surf_idx):
+        """Reject surface poses the sequential writers cannot preserve."""
+        if (
+            self.pos_x.item()
+            or self.pos_y.item()
+            or not torch.equal(self.vec_local, self.vec_global)
+        ):
+            raise NotImplementedError(
+                f"Cannot export a decentered or tilted {type(self).__name__} "
+                f"at surface {surf_idx}. Use JSON to preserve the surface pose."
+            )
+
+    def _zmx_aperture(self, surf_idx):
+        """Write the semi-diameter and any square clear aperture half-widths."""
+        self._check_export_pose(surf_idx)
+        record = f'    DIAM {self.r} 1 0 0 1 ""'
+        if self.is_square:
+            record += f"\n    SQAP {self.w / 2} {self.h / 2} 0"
+        return record
 
     def zmx_str(self, surf_idx, d_next):
         """Return the Zemax (.zmx) text block describing this surface.

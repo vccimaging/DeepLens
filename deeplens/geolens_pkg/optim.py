@@ -15,7 +15,9 @@ References:
     Xinge Yang, Qiang Fu, and Wolfgang Heidrich, "Curriculum learning for ab initio deep learned refractive optics," Nature Communications 2024.
 
 Functions:
-    - init_constraints: Initialize constraints for the lens design
+    - init_constraints: Initialize constraints for the lens design, with persistent
+      overrides, widening any maximum bound the loaded lens already exceeds
+    - bound_extents: Measure the gaps, thicknesses, BFL and TTL that loss_bound checks
     - loss_reg: An empirical regularization loss for lens design
     - loss_infocus: Sample parallel rays and compute RMS loss on the sensor plane
     - loss_profile: Penalize per-surface profile shape (sag, slope)
@@ -23,7 +25,12 @@ Functions:
     - loss_cra: Penalize chief ray angle at sensor exceeding chief_ray_angle_max
     - loss_ray_bend: Penalize accumulated per-surface bend angles exceeding bend_angle_max
     - loss_mat: Penalize refractive index and Abbe number outside manufacturable ranges
-    - loss_rms: RGB spot RMS with optional centroid reference and distortion regularization
+    - loss_mtf: Geometric MTF on a ring-arm grid
+    - loss_mtf_from_rays: Geometric polychromatic MTF deficit
+    - loss_mtf_pupil: Diffraction MTF deficit from pupil overlap
+    - loss_wavefront_rms: Piston-free optical path error in waves
+    - optimize_lm: Expanded Levenberg-Marquardt refinement
+    - loss_rms: RGB spot RMS relative to the pinhole image
     - sample_ring_arm_rays: Sample rays from object space using a ring-arm pattern
     - optimize: Optimize the lens by minimizing rms errors
     - find_diff_surf: List the surfaces holding optimizable parameters
@@ -43,11 +50,67 @@ from tqdm import tqdm
 from ..config import (
     EPSILON,
     GEO_GRID,
+    INFINITY_DISTANCE,
     SPP_CALC,
     SPP_PSF,
 )
 from ..geometric_surface import Aperture, Aspheric, Plane, Spheric, ThinLens
 from ..phase_surface import Phase
+from ..projection import ideal_image_xy
+from .objectives import GeoLensObjectives
+from .optim_lm import GeoLensLM, optimize_image
+from .pupil_sampling import check_pupil_sampling
+
+# Per-bound defaults for cellphone and camera lenses, respectively.
+_CONSTRAINT_PRESETS = {
+    "air_center_min": (0.05, 0.1),
+    "air_edge_min": (0.05, 0.1),
+    "air_center_max": (5.0, 100.0),
+    "air_edge_max": (5.0, 100.0),
+    "thick_center_min": (0.25, 2.0),
+    "thick_edge_min": (0.25, 1.0),
+    "thick_center_max": (5.0, 20.0),
+    "thick_edge_max": (5.0, 20.0),
+    "bfl_min": (0.8, 5.0),
+    "bfl_max": (5.0, 100.0),
+    "ttl_min": (0.0, 0.0),
+    "ttl_max": (50.0, 300.0),
+    "sag2diam_max": (0.5, 0.5),
+    "diam2thick_max": (15.0, 20.0),
+    "tmax2tmin_max": (5.0, 10.0),
+    "surf_angle_max": (45.0, 45.0),
+    "chief_ray_angle_max": (45.0, 45.0),
+    "bend_angle_max": (30.0, 30.0),
+    "distortion_max": (0.10, 0.02),
+}
+CONSTRAINT_NAMES = tuple(_CONSTRAINT_PRESETS)
+
+
+def _validate_constraints(bounds):
+    """Validate effective bounds before publishing an override on the lens."""
+    for name, value in bounds.items():
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative.")
+        if name.endswith("_min"):
+            upper = name.removesuffix("_min") + "_max"
+            if value >= bounds[upper]:
+                raise ValueError(f"{name} must be smaller than {upper}.")
+    for name in ("sag2diam_max", "distortion_max"):
+        if bounds[name] <= 0:
+            raise ValueError(f"{name} must be positive because it normalizes a loss.")
+    if not 0 < bounds["surf_angle_max"] < 90:
+        raise ValueError("surf_angle_max must be strictly between 0 and 90 degrees.")
+    if bounds["chief_ray_angle_max"] > 90:
+        raise ValueError("chief_ray_angle_max cannot exceed 90 degrees.")
+    if bounds["bend_angle_max"] > 180:
+        raise ValueError("bend_angle_max cannot exceed 180 degrees.")
+
+
+def _require_finite(tensors, what, step):
+    """Check a group of trainable tensors with a single device synchronization."""
+    values = [t.detach().reshape(-1) for t in tensors if t is not None]
+    if values and not torch.isfinite(torch.cat(values)).all():
+        raise FloatingPointError(f"Nonfinite {what} at optimization step {step}.")
 
 
 def get_cosine_schedule_with_warmup(optimizer, num_warmup_steps, num_training_steps):
@@ -77,7 +140,7 @@ def get_cosine_schedule_with_warmup(optimizer, num_warmup_steps, num_training_st
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
-class GeoLensOptim:
+class GeoLensOptim(GeoLensObjectives, GeoLensLM):
     """Mixin providing differentiable optimisation for ``GeoLens``.
 
     Implements gradient-based lens design using PyTorch autograd:
@@ -109,81 +172,174 @@ class GeoLensOptim:
         surface-shape, CRA, bend-angle, and distortion limits, and propagates
         the bend-angle limit onto every surface.
 
+        A preset maximum (air gap, thickness, BFL, TTL) that the lens already
+        exceeds is widened to 1.1 times the measured value, with a printed
+        note, so a lens is never loaded in violation of a bound it was not
+        given. Minimums are manufacturing limits and are left as set.
+        Overrides passed in `constraint_params` win over both, are stored in
+        `self.constraint_overrides`, and are reapplied every time this runs
+        (it runs from `post_computation()` after loading and `refocus()`).
+
         Args:
-            constraint_params (dict, optional): Constraint parameters. Currently
-                unused (reserved for future overrides). Defaults to None.
+            constraint_params (dict, optional): Bound overrides by name (see
+                `CONSTRAINT_NAMES`), merged into earlier overrides. Defaults to
+                None, which keeps the stored overrides.
+
+        Raises:
+            ValueError: If a bound is unknown, nonfinite or negative, a
+                minimum reaches its maximum, or a loss denominator is zero.
+                The distortion and sag-to-diameter limits must be positive.
+                The surface slope limit lies in (0, 90) degrees, the chief ray
+                and bend limits in [0, 90] and [0, 180] degrees respectively.
+
+        Example:
+            ```python
+            lens.init_constraints({"bfl_max": 15.0, "ttl_max": 30.0})
+            lens.refocus()  # the overrides survive post_computation()
+            ```
         """
-        # In the future, we want to use constraint_params to set the constraints.
-        if constraint_params is None:
-            constraint_params = {}
+        overrides = dict(getattr(self, "constraint_overrides", {}))
+        if constraint_params:
+            unknown = sorted(set(constraint_params) - set(CONSTRAINT_NAMES))
+            if unknown:
+                raise ValueError(
+                    f"Unknown constraint(s) {unknown}; valid names: "
+                    f"{', '.join(CONSTRAINT_NAMES)}."
+                )
+            for name, value in constraint_params.items():
+                try:
+                    overrides[name] = float(value)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"{name} must be a finite number.") from exc
+        cellphone = self.r_sensor < 12.0
+        bounds = {
+            name: mobile if cellphone else camera
+            for name, (mobile, camera) in _CONSTRAINT_PRESETS.items()
+        }
+        bounds.update(overrides)
 
-        if self.r_sensor < 12.0:
-            self.is_cellphone = True
+        # Widen only preset maxima, and keep the previous limits intact if a
+        # proposed override conflicts with the effective preset or another bound.
+        widened = {}
+        notes = []
+        if self.surfaces:
+            with torch.no_grad():
+                extents = self.bound_extents()
+            for group, (_, high) in extents.items():
+                upper = f"{group}_max"
+                if high > bounds[upper] and upper not in overrides:
+                    new_limit = round(1.1 * high, 3)
+                    notes.append(
+                        f"{upper} {bounds[upper]:g} -> {new_limit:g} (lens has {high:.3g})"
+                    )
+                    widened[upper] = (bounds[upper], new_limit)
+                    bounds[upper] = new_limit
 
-            self.air_edge_min = 0.05
-            self.air_edge_max = 5.0
-            self.air_center_min = 0.05
-            self.air_center_max = 5.0
-
-            self.thick_edge_min = 0.25
-            self.thick_edge_max = 5.0
-            self.thick_center_min = 0.25
-            self.thick_center_max = 5.0
-
-            self.bfl_min = 0.8
-            self.bfl_max = 5.0
-
-            self.ttl_min = 0.0
-            self.ttl_max = 50.0
-
-            # Surface shape constraints
-            self.sag2diam_max = 0.5
-            self.diam2thick_max = 15.0
-            self.tmax2tmin_max = 5.0
-            self.surf_angle_max = 45.0  # deg
-
-            # Ray angle constraints
-            self.chief_ray_angle_max = 45.0  # deg
-            self.bend_angle_max = 30.0  # deg
-
-            # Distortion constraint
-            self.distortion_max = 0.10  # 10 % relative distortion
-
-        else:
-            self.is_cellphone = False
-
-            self.air_edge_min = 0.1
-            self.air_edge_max = 100.0  # float("inf")
-            self.air_center_min = 0.1
-            self.air_center_max = 100.0  # float("inf")
-
-            self.thick_edge_min = 1.0
-            self.thick_edge_max = 20.0
-            self.thick_center_min = 2.0
-            self.thick_center_max = 20.0
-
-            self.bfl_min = 5.0
-            self.bfl_max = 100.0  # float("inf")
-
-            self.ttl_min = 0.0  # disabled by default
-            self.ttl_max = 300.0  # float("inf")
-
-            # Surface shape constraints
-            self.sag2diam_max = 0.5
-            self.diam2thick_max = 20.0
-            self.tmax2tmin_max = 10.0
-            self.surf_angle_max = 45.0  # deg
-
-            # Ray angle constraints
-            self.chief_ray_angle_max = 45.0  # deg
-            self.bend_angle_max = 30.0  # deg
-
-            # Distortion constraint
-            self.distortion_max = 0.02  # 2 % relative distortion
+        _validate_constraints(bounds)
+        self.is_cellphone = cellphone
+        self.constraint_overrides = overrides
+        self.widened_constraints = widened
+        for name, value in bounds.items():
+            setattr(self, name, value)
+        if notes:
+            print(
+                "Constraint preset widened to fit the loaded lens: "
+                + "; ".join(notes)
+                + ". Set bounds with init_constraints({...})."
+            )
 
         # Propagate bend angle limit onto every surface so refract() reads it.
         for s in self.surfaces:
             s.bend_angle_max = self.bend_angle_max
+
+    def bound_extents(self):
+        """Measure the gaps, thicknesses, BFL and TTL that `loss_bound` checks.
+
+        Samples each surface pair exactly as `loss_bound` does.
+
+        Returns:
+            extents (dict): `(lowest, highest)` in mm for `air_center`,
+                `air_edge`, `thick_center`, `thick_edge`, `bfl` and `ttl`;
+                groups with no samples are omitted.
+        """
+        samples = {
+            "air_center": [],
+            "air_edge": [],
+            "thick_center": [],
+            "thick_edge": [],
+        }
+        for is_air, center, edge_lo, edge_hi in self._pair_distances():
+            kind = "air" if is_air else "thick"
+            samples[f"{kind}_center"].append(float(center))
+            samples[f"{kind}_edge"] += [float(edge_lo), float(edge_hi)]
+        extents = {k: (min(v), max(v)) for k, v in samples.items() if v}
+        bfl_lo, bfl_hi = self._bfl_range()
+        extents["bfl"] = (float(bfl_lo), float(bfl_hi))
+        extents["ttl"] = (float(self.d_sensor), float(self.d_sensor))
+        return extents
+
+    def _pair_distances(self):
+        """Yield `(is_air, center, edge_low, edge_high)` for each surface pair."""
+        for air, center, low, high, _, _ in self._pair_geometry():
+            yield air, center, low, high
+
+    def _pair_geometry(self):
+        """Keep physical clearance and the two-rim bracket separate for LM."""
+        for i in range(len(self.surfaces) - 1):
+            current_surf = self.surfaces[i]
+            next_surf = self.surfaces[i + 1]
+
+            # Sample surfaces once and reuse for both clearance and envelope
+            r_center = torch.tensor(0.0, device=self.device) * current_surf.r
+            z_prev_center = current_surf.surface_with_offset(
+                r_center, 0.0, valid_check=False, d=self.surf_d(i)
+            )
+            z_next_center = next_surf.surface_with_offset(
+                r_center, 0.0, valid_check=False, d=self.surf_d(i + 1)
+            )
+
+            r_edge = torch.linspace(0.0, 1.0, 16, device=self.device) * min(
+                current_surf.r, next_surf.r
+            )
+            z_prev_edge = current_surf.surface_with_offset(
+                r_edge, 0.0, valid_check=False, d=self.surf_d(i)
+            )
+            z_next_edge = next_surf.surface_with_offset(
+                r_edge, 0.0, valid_check=False, d=self.surf_d(i + 1)
+            )
+
+            dist_center = z_next_center - z_prev_center
+            dist_edges = z_next_edge - z_prev_edge
+            # Keep the same physical-rim sag bracket used by prune_surf.
+            rim_gap = next_surf.surface_with_offset(
+                torch.as_tensor(next_surf.r, device=self.device),
+                0.0,
+                valid_check=False,
+                d=self.surf_d(i + 1),
+            ) - current_surf.surface_with_offset(
+                torch.as_tensor(current_surf.r, device=self.device),
+                0.0,
+                valid_check=False,
+                d=self.surf_d(i),
+            )
+            bracket = torch.cat((dist_edges, rim_gap.reshape(1)))
+            yield (
+                current_surf.mat2.name == "air",
+                dist_center,
+                torch.min(bracket),
+                torch.max(bracket),
+                torch.min(dist_edges),
+                rim_gap,
+            )
+
+    def _bfl_range(self):
+        """Return the lowest and highest last-surface-to-sensor distance [mm]."""
+        last_surf = self.surfaces[-1]
+        r = torch.linspace(0.0, 1.0, 32, device=self.device) * last_surf.r
+        z_last_surf = self.d_sensor - last_surf.surface_with_offset(
+            r, 0.0, d=self.surf_d(-1)
+        )
+        return torch.min(z_last_surf), torch.max(z_last_surf)
 
     def loss_reg(
         self,
@@ -193,6 +349,8 @@ class GeoLensOptim:
         w_clearance=1.0,
         w_envelope=1.0,
         w_profile=1.0,
+        *,
+        pupil_sampling=None,
     ):
         """Compute combined regularization loss for lens design.
 
@@ -209,6 +367,7 @@ class GeoLensOptim:
                 (max air gap, max thickness, max BFL, max TTL). Defaults to 1.0.
             w_profile (float, optional): Weight for per-surface profile
                 feasibility (sag, slope). Defaults to 1.0.
+            pupil_sampling (str, optional): Local sampler for CRA and bend rays.
 
         Returns:
             loss_reg (torch.Tensor): Scalar combined regularization loss.
@@ -216,8 +375,8 @@ class GeoLensOptim:
         """
         # Loss functions for regularization
         # loss_focus = self.loss_infocus()
-        loss_cra = self.loss_cra()
-        loss_ray_bend = self.loss_ray_bend()
+        loss_cra = self.loss_cra(pupil_sampling=pupil_sampling)
+        loss_ray_bend = self.loss_ray_bend(pupil_sampling=pupil_sampling)
         loss_clearance, loss_envelope = self.loss_bound()
         loss_profile = self.loss_profile()
         # loss_mat = self.loss_mat()
@@ -290,17 +449,25 @@ class GeoLensOptim:
         loss_grad = torch.tensor(0.0, device=self.device)
         loss_sag2diam = torch.tensor(0.0, device=self.device)
         for i in self.find_diff_surf():
-            # Sample points on the surface
-            x_ls = torch.linspace(0.0, 1.0, 32, device=self.device) * self.surfaces[i].r
+            surface = self.surfaces[i]
+            x_ls = (
+                torch.linspace(0.0, 1.0, 32, device=self.device, dtype=self.dtype)
+                * surface.r
+            )
             y_ls = torch.zeros_like(x_ls)
-
-            # Sag
-            sag_ls = self.surfaces[i].sag(x_ls, y_ls)
-            sag2diam = sag_ls.abs().max() / self.surfaces[i].r / 2
+            # The circular grid ends exactly at the intended rim. Rechecking
+            # x² <= r² can drop it when r rounds up in the lens dtype.
+            valid = (
+                surface.is_valid(x_ls, y_ls)
+                if surface.is_square
+                else surface.is_within_data_range(x_ls, y_ls)
+            )
+            sag_ls = surface.sag(x_ls, y_ls, valid=valid)
+            sag2diam = sag_ls.abs().max() / surface.r / 2
             loss_sag2diam += relu((sag2diam - sag2diam_max) / sag2diam_max)
 
             # 1st-order derivative
-            grad_ls = self.surfaces[i].dfdxyz(x_ls, y_ls)[0]
+            grad_ls = surface.dfdxyz(x_ls, y_ls, valid=valid)[0]
             grad = grad_ls.abs().max()
             loss_grad += relu((grad - grad_max) / grad_max)
 
@@ -343,6 +510,11 @@ class GeoLensOptim:
                 overall assembly growing beyond its spatial budget.  Returned
                 separately so callers can weight the two independently.
         """
+        return self._bound_terms()[:2]
+
+    def _bound_terms(self):
+        """Return bound losses, shared-radius minima and rim gaps in one pass."""
+        gaps, rims = [], []
         # Min bounds (clearance)
         air_center_min = self.air_center_min
         air_edge_min = self.air_edge_min
@@ -368,48 +540,17 @@ class GeoLensOptim:
         bfl_range = bfl_max - bfl_min
         ttl_range = ttl_max - ttl_min
 
-        for i in range(len(self.surfaces) - 1):
-            current_surf = self.surfaces[i]
-            next_surf = self.surfaces[i + 1]
-
-            # Sample surfaces once and reuse for both clearance and envelope
-            r_center = torch.tensor(0.0, device=self.device) * current_surf.r
-            z_prev_center = current_surf.surface_with_offset(
-                r_center, 0.0, valid_check=False, d=self.surf_d(i)
-            )
-            z_next_center = next_surf.surface_with_offset(
-                r_center, 0.0, valid_check=False, d=self.surf_d(i + 1)
-            )
-
-            r_edge = torch.linspace(0.0, 1.0, 16, device=self.device) * min(
-                current_surf.r, next_surf.r
-            )
-            z_prev_edge = current_surf.surface_with_offset(
-                r_edge, 0.0, valid_check=False, d=self.surf_d(i)
-            )
-            z_next_edge = next_surf.surface_with_offset(
-                r_edge, 0.0, valid_check=False, d=self.surf_d(i + 1)
-            )
-
-            dist_center = z_next_center - z_prev_center
-            dist_edges = z_next_edge - z_prev_edge
-            # Keep the same physical-rim sag bracket used by prune_surf.
-            rim_gap = next_surf.surface_with_offset(
-                torch.as_tensor(next_surf.r, device=self.device),
-                0.0,
-                valid_check=False,
-                d=self.surf_d(i + 1),
-            ) - current_surf.surface_with_offset(
-                torch.as_tensor(current_surf.r, device=self.device),
-                0.0,
-                valid_check=False,
-                d=self.surf_d(i),
-            )
-            dist_edges = torch.cat((dist_edges, rim_gap.reshape(1)))
-            dist_edge_lo = torch.min(dist_edges)
-            dist_edge_hi = torch.max(dist_edges)
-
-            if current_surf.mat2.name == "air":
+        for (
+            is_air,
+            dist_center,
+            dist_edge_lo,
+            dist_edge_hi,
+            gap,
+            rim,
+        ) in self._pair_geometry():
+            gaps.append(gap)
+            rims.append(rim)
+            if is_air:
                 loss_clearance += relu((air_center_min - dist_center) / air_c_range)
                 loss_clearance += relu((air_edge_min - dist_edge_lo) / air_e_range)
                 loss_envelope += relu((dist_center - air_center_max) / air_c_range)
@@ -421,13 +562,7 @@ class GeoLensOptim:
                 loss_envelope += relu((dist_edge_hi - thick_edge_max) / thick_e_range)
 
         # Back focal length
-        last_surf = self.surfaces[-1]
-        r = torch.linspace(0.0, 1.0, 32, device=self.device) * last_surf.r
-        z_last_surf = self.d_sensor - last_surf.surface_with_offset(
-            r, 0.0, d=self.surf_d(-1)
-        )
-        bfl_lo = torch.min(z_last_surf)
-        bfl_hi = torch.max(z_last_surf)
+        bfl_lo, bfl_hi = self._bfl_range()
         loss_clearance += relu((bfl_min - bfl_lo) / bfl_range)
         loss_envelope += relu((bfl_hi - bfl_max) / bfl_range)
 
@@ -436,14 +571,22 @@ class GeoLensOptim:
         loss_clearance += relu((ttl_min - ttl) / ttl_range)
         loss_envelope += relu((ttl - ttl_max) / ttl_range)
 
-        return loss_clearance, loss_envelope
+        return (
+            loss_clearance,
+            loss_envelope,
+            torch.stack([*gaps, bfl_lo]),
+            torch.stack(rims) if rims else bfl_lo.new_empty(0),
+        )
 
-    def loss_cra(self):
+    def loss_cra(self, *, pupil_sampling=None):
         """Penalize chief ray angle at sensor exceeding chief_ray_angle_max.
 
         Uses a near-paraxial pupil sample (scale_pupil=0.2) over the full FoV.
         The penalty is $\\mathrm{relu}(\\cos\\theta_\\text{ref} - \\cos\\theta_\\text{CRA})$,
         valid-ray averaged, where $\\cos\\theta = $ `ray.d[..., 2]`.
+
+        Args:
+            pupil_sampling (str, optional): Override the lens sampler for this loss.
 
         Returns:
             loss (torch.Tensor): Scalar CRA penalty (at least 0).
@@ -451,7 +594,11 @@ class GeoLensOptim:
         cos_cra_ref = float(np.cos(np.deg2rad(self.chief_ray_angle_max)))
 
         ray = self.sample_ring_arm_rays(
-            num_ring=8, num_arm=2, spp=SPP_CALC, scale_pupil=0.2
+            num_ring=8,
+            num_arm=2,
+            spp=SPP_CALC,
+            scale_pupil=0.2,
+            pupil_sampling=pupil_sampling,
         )
         ray = self.trace2sensor(ray)
         cos_cra = ray.d[..., 2]
@@ -459,7 +606,7 @@ class GeoLensOptim:
         penalty_cra = relu(cos_cra_ref - cos_cra)
         return (penalty_cra * valid).sum() / (valid.sum() + EPSILON)
 
-    def loss_ray_bend(self):
+    def loss_ray_bend(self, *, pupil_sampling=None):
         """Penalize accumulated per-surface bend angles exceeding bend_angle_max.
 
         Reads ``ray.bend_penalty``, an additive sum of per-surface relu
@@ -467,11 +614,18 @@ class GeoLensOptim:
         contributes independently, so large bends at one surface are not hidden
         by small bends at another.  Uses a full-pupil sample (scale_pupil=1.0).
 
+        Args:
+            pupil_sampling (str, optional): Override the lens sampler for this loss.
+
         Returns:
             loss (torch.Tensor): Scalar bend penalty (at least 0).
         """
         ray = self.sample_ring_arm_rays(
-            num_ring=8, num_arm=2, spp=SPP_CALC, scale_pupil=1.0
+            num_ring=8,
+            num_arm=2,
+            spp=SPP_CALC,
+            scale_pupil=1.0,
+            pupil_sampling=pupil_sampling,
         )
         ray = self.trace2sensor(ray)
         bend_penalty = ray.bend_penalty.squeeze(-1)
@@ -508,6 +662,19 @@ class GeoLensOptim:
     # ================================================================
     # Loss functions for image quality
     # ================================================================
+    @torch.no_grad()
+    def _pinhole_reference(self, rays, depth):
+        """Return ideal sensor intercepts for each field, before tracing."""
+        if depth == float("inf") or depth <= -INFINITY_DISTANCE:
+            # All rays of a collimated field have the same direction. Their
+            # origins are random pupil samples, unrelated to object height.
+            direction = rays.d[..., 0, :]
+            if self.projection == "ftheta":
+                tx, ty = (direction[..., :2] / direction[..., 2:]).unbind(-1)
+                return ideal_image_xy(tx, ty, self.foclen, self.projection)
+            return self.foclen * direction[..., :2] / direction[..., 2:]
+        return -self.psf_center(points_obj=rays.o[..., 0, :], method="pinhole")
+
     def loss_rms(
         self,
         num_grid=GEO_GRID,
@@ -551,13 +718,9 @@ class GeoLensOptim:
                 sample_more_off_axis=sample_more_off_axis,
             )
 
-            # Reference center from green chief-ray (pinhole), broadcast to rays.
+            # Use the same pinhole intercepts for all wavelengths.
             if i == 0:
-                with torch.no_grad():
-                    center_ref = -self.psf_center(
-                        points_obj=ray.o[:, :, 0, :], method="pinhole"
-                    )
-                center_ref = center_ref.unsqueeze(-2)
+                center_ref = self._pinhole_reference(ray, depth).unsqueeze(-2)
 
             ray = self.trace2sensor(ray)
 
@@ -595,12 +758,15 @@ class GeoLensOptim:
         wvln=None,
         scale_pupil=1.0,
         sample_more_off_axis=True,
+        *,
+        pupil_sampling=None,
+        generator=None,
     ):
         """Sample rays from object space using a ring-arm pattern.
 
-        This method distributes sampling points (origins of ray bundles) on a polar grid in the object plane,
-        defined by field of view. This is useful for capturing lens performance across the full field.
-        The points include the center and `num_ring` rings with `num_arm` points on each.
+        A polar grid covers the axis and the outer fields. At infinity the
+        ray bundles are collimated, with optional pupil aiming. At finite
+        depth each bundle originates at a point on the object plane.
 
         Uses ``self.rfov`` (ray-traced real FoV, accounts for distortion) rather than
         ``self.rfov_eff`` (paraxial pinhole FoV) so the full distorted field is covered.
@@ -612,8 +778,11 @@ class GeoLensOptim:
                 Defaults to 2.
             spp (int, optional): Number of rays sampled per field point.
                 Defaults to 2048.
-            depth (float, optional): Depth of the object plane in mm. When None
-                (default), falls back to `self.obj_depth`. Defaults to None.
+            pupil_sampling (str, optional): Per-call pupil sampling override.
+            generator (torch.Generator, optional): Local sampling generator.
+            depth (float, optional): Depth of the object plane in mm. Positive
+                infinity or a depth of -1e9 mm or farther denotes collimated
+                light. Defaults to `self.obj_depth`.
             wvln (float, optional): Wavelength in µm. When None (default), falls
                 back to `self.primary_wvln`. Defaults to None.
             scale_pupil (float, optional): Scale factor for the entrance pupil
@@ -628,31 +797,38 @@ class GeoLensOptim:
         """
         wvln = self.primary_wvln if wvln is None else wvln
         depth = self.obj_depth if depth is None else depth
-        # Create points on rings and arms
-        max_fov_rad = self.rfov
+        beta = torch.linspace(0.0, 1.0, num_ring, device=self.device, dtype=self.dtype)
         if sample_more_off_axis:
-            beta_values = torch.linspace(0.0, 1.0, num_ring, device=self.device)
-            beta_transformed = beta_values**0.5
-            ring_fovs = max_fov_rad * beta_transformed
-        else:
-            ring_fovs = max_fov_rad * torch.linspace(
-                0.0, 1.0, num_ring, device=self.device
+            beta = beta.sqrt()
+
+        arm_angles = torch.linspace(
+            0.0, 2 * torch.pi, num_arm + 1, device=self.device, dtype=self.dtype
+        )[:-1]
+        slope = torch.tan(self.rfov * beta)[:, None]
+        tx = slope * arm_angles.cos()
+        ty = slope * arm_angles.sin()
+        if depth == float("inf") or depth <= -INFINITY_DISTANCE:
+            return self._sample_collimated(
+                tx.atan(),
+                ty.atan(),
+                spp,
+                wvln,
+                scale_pupil=scale_pupil,
+                pupil_sampling=pupil_sampling,
+                generator=generator,
             )
 
-        arm_angles = torch.linspace(0.0, 2 * torch.pi, num_arm + 1, device=self.device)[
-            :-1
-        ]
-        ring_grid, arm_grid = torch.meshgrid(ring_fovs, arm_angles, indexing="ij")
-        x = depth * torch.tan(ring_grid) * torch.cos(arm_grid)
-        y = depth * torch.tan(ring_grid) * torch.sin(arm_grid)
-        z = torch.full_like(x, depth)
-        points = torch.stack([x, y, z], dim=-1)  # shape: [num_ring, num_arm, 3]
-
-        # Sample rays
-        rays = self.sample_from_points(
-            points=points, num_rays=spp, wvln=wvln, scale_pupil=scale_pupil
+        points = torch.stack(
+            (depth * tx, depth * ty, torch.full_like(tx, depth)), dim=-1
         )
-        return rays
+        return self.sample_from_points(
+            points=points,
+            num_rays=spp,
+            wvln=wvln,
+            scale_pupil=scale_pupil,
+            pupil_sampling=pupil_sampling,
+            generator=generator,
+        )
 
     def optimize(
         self,
@@ -663,8 +839,21 @@ class GeoLensOptim:
         shape_control=True,
         sample_more_off_axis=False,
         result_dir=None,
+        *,
+        image_quality_loss="rms",
+        mtf_freqs=None,
+        mtf_rms_weight=0.25,
+        num_ring=None,
+        num_arm=None,
+        spp=None,
+        num_pupil=64,
+        wvln_list=None,
+        w_reg=0.1,
+        optim_surf_range=None,
+        pupil_sampling=None,
+        progress_callback=None,
     ):
-        """Optimise the lens by minimising RGB RMS spot errors.
+        """Optimize the lens with Adam and an image-quality objective.
 
         Runs a curriculum-learning training loop with Adam optimiser and cosine
         annealing. Periodically evaluates the lens, saves intermediate results,
@@ -686,6 +875,31 @@ class GeoLensOptim:
             result_dir (str, optional): Directory to save results. If None,
                 auto-generates a timestamped directory. Defaults to None.
 
+            image_quality_loss (str): "rms", "mtf", "mtf_pupil", or "wavefront".
+            mtf_freqs (sequence, optional): Positive frequencies in cycles/mm.
+            mtf_rms_weight (float): Weight of RMS in mm accompanying geometric MTF.
+            num_ring (int, optional): Number of field rings.
+            num_arm (int, optional): Azimuths per ring.
+            spp (int, optional): Pupil rays per field and wavelength.
+            num_pupil (int): Grid width for diffraction MTF.
+            wvln_list (sequence, optional): Override design wavelengths [µm].
+            w_reg (float): Physical regularization weight.
+            optim_surf_range (sequence, optional): Surfaces allowed to change.
+            pupil_sampling (str, optional): Override the pupil sampler for
+                geometric losses without changing the optimization schedule.
+            progress_callback (callable, optional): Receives (update, metrics).
+
+        Returns:
+            dict or None: The default RGB RMS path keeps its original schedule
+            and returns None. Other objectives, custom bands and explicit ray
+            counts use a fixed pupil between checkpoints and return pre-step
+            metrics indexed by update. They write JSON only when result_dir is set.
+
+        Raises:
+            ValueError: If a learning rate is negative or nonfinite.
+            FloatingPointError: If a loss, gradient or trainable parameter
+                becomes nonfinite. No further checkpoints are written.
+
         Note:
             Debug hints:
                 1. Slowly optimise with small learning rate.
@@ -694,6 +908,51 @@ class GeoLensOptim:
                 4. Higher aspheric order is better but more sensitive.
                 5. More iterations with larger ray sampling improves convergence.
         """
+        if not all(math.isfinite(lr) and lr >= 0 for lr in lrs):
+            raise ValueError("Learning rates must be finite and nonnegative.")
+        if (
+            image_quality_loss != "rms"
+            or any(
+                v is not None
+                for v in (
+                    mtf_freqs,
+                    num_ring,
+                    num_arm,
+                    spp,
+                    wvln_list,
+                    optim_surf_range,
+                )
+            )
+            or w_reg != 0.1
+            or self.design_wavelengths != tuple(self.wvln_rgb)
+        ):
+            return optimize_image(
+                self,
+                lrs=lrs,
+                iterations=iterations,
+                test_per_iter=test_per_iter,
+                optim_mat=optim_mat,
+                shape_control=shape_control,
+                sample_more_off_axis=sample_more_off_axis,
+                result_dir=result_dir,
+                image_quality_loss=image_quality_loss,
+                mtf_freqs=mtf_freqs,
+                mtf_rms_weight=mtf_rms_weight,
+                num_ring=8 if num_ring is None else num_ring,
+                num_arm=1 if num_arm is None else num_arm,
+                spp=1024 if spp is None else spp,
+                num_pupil=num_pupil,
+                wvln_list=wvln_list,
+                w_reg=w_reg,
+                optim_surf_range=optim_surf_range,
+                pupil_sampling=pupil_sampling,
+                progress_callback=progress_callback,
+            )
+        sampling = (
+            {}
+            if pupil_sampling is None
+            else {"pupil_sampling": check_pupil_sampling(pupil_sampling)}
+        )
         # Experiment settings
         depth = self.obj_depth
         num_ring = 32
@@ -730,6 +989,8 @@ class GeoLensOptim:
 
         # Optimizer and scheduler
         optimizer = self.get_optimizer(lrs, optim_mat=optim_mat)
+        parameters = [p for group in optimizer.param_groups for p in group["params"]]
+        _require_finite(parameters, "parameter", 0)
         scheduler = get_cosine_schedule_with_warmup(
             optimizer, num_warmup_steps=100, num_training_steps=iterations
         )
@@ -762,13 +1023,12 @@ class GeoLensOptim:
                             wvln=wv,
                             scale_pupil=1.05,
                             sample_more_off_axis=sample_more_off_axis,
+                            **sampling,
                         )
                         rays_backup.append(ray)
 
                     # Pinhole ideal for distortion reference (distortion-free).
-                    pinhole_ref = -self.psf_center(
-                        points_obj=ray.o[:, :, 0, :], method="pinhole"
-                    )
+                    pinhole_ref = self._pinhole_reference(rays_backup[1], depth)
 
             # Iteration 0 is the baseline state. Stop after evaluating iteration
             # ``iterations`` so the public count equals the number of optimizer
@@ -835,15 +1095,29 @@ class GeoLensOptim:
 
             # Total loss
             w_reg = 0.1
-            loss_reg, loss_dict = self.loss_reg()
+            loss_reg, loss_dict = self.loss_reg(**sampling)
             L_total = loss_rms + w_reg * (loss_reg + loss_distortion)
 
             # Back-propagation
+            if not torch.isfinite(L_total):
+                raise FloatingPointError(f"Nonfinite loss at optimization step {i}.")
             optimizer.zero_grad()
             L_total.backward()
+            _require_finite((p.grad for p in parameters), "gradient", i)
             optimizer.step()
+            _require_finite(parameters, "parameter", i + 1)
             scheduler.step()
 
+            if progress_callback is not None:
+                progress_callback(
+                    i,
+                    dict(
+                        loss_total=L_total.item(),
+                        loss_rms=loss_rms.item(),
+                        loss_dist=loss_distortion.item(),
+                        **loss_dict,
+                    ),
+                )
             pbar.set_postfix(
                 loss_rms=loss_rms.item(),
                 loss_dist=loss_distortion.item(),
@@ -893,6 +1167,7 @@ class GeoLensOptim:
             lrs (list, optional): Learning rates for the [d_next, c, k, a] parameter
                 groups. Defaults to [1e-4, 1e-4, 1e-2, 1e-4].
             optim_mat (bool, optional): Whether to optimize material parameters.
+                Measured tables and out-of-visible-band designs stay fixed.
                 Defaults to False.
             optim_surf_range (list or None, optional): Surface indices to
                 optimize. When None, all surfaces are used. Defaults to None.
@@ -912,12 +1187,17 @@ class GeoLensOptim:
         params = []
         for surf_idx in optim_surf_range:
             surf = self.surfaces[surf_idx]
+            train_glass = (
+                optim_mat
+                and surf.mat2.dispersion != "interp"
+                and all(0.38 <= w <= 0.78 for w in self.design_wavelengths)
+            )
 
             if isinstance(surf, Aperture):
                 params += surf.get_optimizer_params(lrs=[lrs[0]])
 
             elif isinstance(surf, Aspheric):
-                params += surf.get_optimizer_params(lrs=lrs[:4], optim_mat=optim_mat)
+                params += surf.get_optimizer_params(lrs=lrs[:4], optim_mat=train_glass)
 
             elif isinstance(surf, Phase):
                 # Phase surfaces take [d_lr, coeff_lr]. Use a dedicated 5th lr
@@ -932,20 +1212,20 @@ class GeoLensOptim:
             # elif isinstance(surf, NURBS):
             #     params += surf.get_optimizer_params(lrs=lr, optim_mat=optim_mat)
 
+            elif isinstance(surf, ThinLens):
+                params += surf.get_optimizer_params(
+                    lrs=[lrs[0], lrs[1]], optim_mat=train_glass
+                )
+
             elif isinstance(surf, Plane):
-                params += surf.get_optimizer_params(lrs=[lrs[0]], optim_mat=optim_mat)
+                params += surf.get_optimizer_params(lrs=[lrs[0]], optim_mat=train_glass)
 
             # elif isinstance(surf, PolyEven):
             #     params += surf.get_optimizer_params(lrs=lr, optim_mat=optim_mat)
 
             elif isinstance(surf, Spheric):
                 params += surf.get_optimizer_params(
-                    lrs=[lrs[0], lrs[1]], optim_mat=optim_mat
-                )
-
-            elif isinstance(surf, ThinLens):
-                params += surf.get_optimizer_params(
-                    lrs=[lrs[0], lrs[1]], optim_mat=optim_mat
+                    lrs=[lrs[0], lrs[1]], optim_mat=train_glass
                 )
 
             else:

@@ -33,6 +33,8 @@ Commercial optical design software (Zemax, Code V, etc.) is built for a human de
 | **Agent-scriptable**   | Plain Python, no GUI in the loop            | GUI-centric                |
 | **License**            | Free, Apache-2.0                            | Commercial                 |
 
+See the [GeoLens design guide](deeplens/geolens_pkg/README.md) for spectral designs, pupil sampling, off-axis diffraction, MTF and expanded Levenberg-Marquardt optimization.
+
 ## Applications
 
 #### 1. Lens Analysis and Image Simulation
@@ -131,6 +133,126 @@ Additional examples are in [`scripts/`](scripts/). Run them from the repository 
 
 ```bash
 python -m scripts.1_design_geolens
+```
+
+## Use DeepLens with an Agent through MCP
+
+The optional [Model Context Protocol](https://modelcontextprotocol.io/) server lets an agent discover and call local DeepLens analysis tools. The agent starts a Python process over stdio; no hosted endpoint or LLM API key is required by the server.
+
+### One-command installation and registration
+
+Distribute the server through the `deeplens-core` Python package; a hosted DeepLens service is not needed. The commands below require [uv](https://docs.astral.sh/uv/getting-started/installation/) and the corresponding client CLI on `PATH`. They use macOS/Linux shell syntax. Without `--workspace`, the server uses the directory the client starts it in: Claude Code starts it in your current project, so one user-scope registration works in every project. The Codex commands pin the workspace to the directory you run them from.
+
+**Release status:** The MCP interface in this checkout is not yet available in the published PyPI package. These PyPI commands require a new release containing the `mcp` extra and `deeplens-mcp` entry point. Until then, use the source-checkout instructions below.
+
+For Codex desktop, CLI, or IDE on the same host:
+
+```bash
+uv tool install --python 3.12 'deeplens-core[mcp]' && codex mcp add deeplens -- "$(uv tool dir --bin)/deeplens-mcp" --workspace "$PWD"
+```
+
+For Claude Code, registered for your user account:
+
+```bash
+uv tool install --python 3.12 'deeplens-core[mcp]' && claude mcp add --scope user deeplens -- "$(uv tool dir --bin)/deeplens-mcp"
+```
+
+`uv tool install` prepares an isolated Python environment and installs the dependencies before the agent connects. Registration saves an absolute executable path, so desktop apps do not depend on your activated shell environment. CPU and float64 are the server defaults; Claude Code defaults to stdio. For release-specific instructions, pin the tested package version in the installation command.
+
+If DeepLens is already installed, only registration is needed:
+
+```bash
+codex mcp add deeplens -- "$(uv tool dir --bin)/deeplens-mcp" --workspace "$PWD"
+claude mcp add --scope user deeplens -- "$(uv tool dir --bin)/deeplens-mcp"
+```
+
+In Codex desktop, open **Settings → MCP servers**, then restart the connection after registration. Codex clients on the same host share their MCP configuration. In Claude Code, restart the session or reconnect through `/mcp`. Check that `deeplens` connects and exposes the ten tools below. Installation and registration are handled by the shell command; reconnection is an action in the running client. See the [Codex MCP documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) and [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp).
+
+### Install from a source checkout
+
+From this checkout, activate your Python 3.12+ environment and install:
+
+```bash
+python -m pip install -e ".[mcp]"
+```
+
+Use an existing workspace directory for lens files and generated results. Launch manually with either command, or let your agent launch it using the registration commands below:
+
+```bash
+deeplens-mcp --workspace /absolute/path/to/optics-work --device cpu --precision float64
+python -m deeplens_mcp --workspace /absolute/path/to/optics-work --device cpu
+```
+
+The default precision is `float64`. A manual launch waits for MCP messages on stdin. Agent applications should use the environment's **absolute Python path**, because desktop apps may not inherit an activated conda environment.
+
+For Codex:
+
+```bash
+codex mcp add deeplens -- /absolute/path/to/env/bin/python \
+  -m deeplens_mcp --workspace /absolute/path/to/optics-work --device cpu
+codex mcp list
+```
+
+For Claude Code:
+
+```bash
+claude mcp add --transport stdio deeplens -- /absolute/path/to/env/bin/python \
+  -m deeplens_mcp --workspace /absolute/path/to/optics-work --device cpu
+claude mcp list
+```
+
+Restart or reconnect your agent after registration, and check `/mcp` in Codex CLI or Claude Code. Put a lens file such as `lens.json` (DeepLens JSON, Zemax `.zmx`, or Code V `.seq`) in the workspace, then ask:
+
+> Use DeepLens to inspect `lens.json` and show its layout. Compute its geometric PSF on axis and meridional MTF at relative field 0.7, at 550 nm. Explain the sampling settings and any warnings.
+
+| Tool | Result |
+| --- | --- |
+| `inspect_lens` | Prescription and derived properties with units: focal length, F-number, FoV, total track, back focal length, sensor Nyquist, diffraction cutoff and Airy radius, and the sensor's offset from best focus at the object distance |
+| `plot_layout` | Lens layout and traced rays, with element, group and surface counts |
+| `analyze_spots` | Polychromatic spot radii and ray throughput per field, with their minimum and maximum over fields; `spot_diagram=true` adds the spot diagram |
+| `compute_psf` | Geometric PSF at a normalized `field_xy` position, with the Airy radius |
+| `plot_psf_map` | RGB geometric PSFs on a grid across the sensor, in one image |
+| `compute_mtf_fields` | MTF at several relative fields and every RGB wavelength in one call, with the minimum and maximum over fields, wavelengths and orientations at each frequency (geometric and with diffraction) and where each occurs |
+| `compute_distortion` | Chief-ray distortion and lateral colour (each RGB wavelength's image height minus the primary's) per field, axis to corner, for an object at infinity, for the file as saved and refocused for infinity, with their ranges over fields and the worst values in µm, pixels and against the Airy radius |
+| `compare_refocus` | The file as saved and a copy refocused for the object distance, measured at the same fields: spot RMS and MTF with diffraction per field, wavelength and orientation, every value that gets worse, and the refocused copy saved for the other tools |
+| `compute_mtf` | Tangential and sagittal MTF curves at a relative field (fraction of the half-diagonal FoV, 1 = corner) or a field angle, their values at chosen frequencies (default sensor Nyquist/4, /2, /1), the diffraction-limited MTF there and its product with the geometric MTF (the estimate to check specs against), and the field's angle |
+| `generate_camera_rays` | Camera-local rays, validity, pixel mapping, and geometric weights for an external renderer |
+
+The server accepts any lens file that `GeoLens` loads (`.json`, `.zmx`, or `.seq`, at most 1 MiB) inside the workspace, or inside the system temporary directories where agents keep scratch copies; start it with `--workspace-only` to read the workspace alone. `lens_path` is relative to the workspace or absolute; omitted, it is the workspace's only top-level lens file (or `lens.json`). `inspect_lens` also saves the lens as native DeepLens JSON, which converts Zemax and Code V files. Use `wavelength_nm` for monochromatic calculations and positive `object_distance_mm` for object distance; omitting the distance uses the prescription. `field_xy` gives normalized sensor x/y coordinates for PSF. MTF's `relative_field` in [0, 1] is the object angle over the half-diagonal FoV, so 1 means the full field at the sensor corner, as in spot analysis; `field_angle_deg` sets the angle instead, and results report each field's angle. `ray_aiming=true` aims collimated bundles at the stop for wide-angle lenses with a small stop. Spot analysis uses the same relative fields, up to the real half-diagonal FoV, and reports each angle in degrees. A `seed` controls repeatable sampling.
+
+For finite object distances, the MTF tools and `compute_psf` use the working F-number for each field and wavelength when supported. The on-axis prescription values from `inspect_lens` use the nominal F-number. At infinity and for unsupported aperture models the nominal approximation applies.
+
+Use `object_distance_mm=1e9` for infinity. At infinity, spot analysis, geometric PSFs and MTF use collimated rays and respect `ray_aiming`. Finite object points use point-source rays. `compare_refocus` keeps the saved lens's object angles fixed and flags angles outside the refocused sensor field. Check `metadata.assumed_sensor_fields` and the warnings before using pixel-based results.
+
+Analysis calculations are bounded: at most 16,384 PSF rays per field and wavelength, a 128 × 128 PSF kernel, nine spot fields, six fields by four wavelengths per multi-field MTF call, nine fields by four wavelengths per refocus comparison, a 9 × 9 PSF map, and 41 distortion fields. Results include numerical summaries that name the lens file measured and its sensor offset from best focus (`lens_state`) and PNG previews where applicable; full artifacts are saved under `<workspace>/.deeplens-mcp`. Zero surviving rays are reported as unavailable measurements. Lens files are read only. Optimization, coherent PSF, arbitrary code execution, and hosted access are outside the MCP interface's scope. The examples above use CPU; they make no CUDA performance claim. Tool results passed to an agent's hosted model may leave your machine.
+
+### Use a real lens in Blender or another renderer
+
+`generate_camera_rays` accepts the renderer's **active sensor width/height in mm**, **full output resolution**, **focus distance**, **wavelength**, and a **pixel tile/sample budget**. DeepLens refocuses a temporary lens and traces backward from its sensor into the scene. The tool returns a non-pickled NPZ bundle of outgoing origins/directions, validity, geometric weights, and pixel/sample indices, capped at 65,536 rays per call. Splitting an image into tiles with the same seed and samples per pixel preserves the samples.
+
+Example MCP arguments:
+
+```json
+{
+  "lens_path": "lens.json",
+  "sensor_size_mm": [6.0, 4.5],
+  "resolution_px": [640, 480],
+  "focus_distance_mm": 1000.0,
+  "wavelength_nm": 550.0,
+  "tile_px": [304, 224, 32, 32],
+  "samples_per_pixel": 16
+}
+```
+
+Rays use camera-local **+X right, +Y up, −Z toward the scene**, with the first lens vertex as origin; positions are in **mm**. The renderer applies camera extrinsics and world-unit conversion, then continues scene shading/light transport. Positive focus distance is axial from this origin; `null` requests infinity. Lens aperture comes from the prescription. Invalid rays retain zero weight and must remain in the attempted-sample denominator.
+
+The [renderer contract](deeplens_mcp/RENDERER_CONTRACT.md) defines every parameter, array, coordinate and weight. The [Blender example](examples/blender_camera_rays.py) extracts camera inputs and continues exported rays through `scene.ray_cast`, producing a linear world-normal diagnostic EXR. It does not replace the stock Cycles camera or evaluate Cycles materials; a production renderer integrates the ray bundle at its own camera interface. The geometric weights omit coating/Fresnel losses and use an approximate exit-pupil sampling domain.
+
+To run the focused checks after installing the MCP extra and pytest:
+
+```bash
+python -m pip install pytest
+python -m pytest test/test_mcp*.py test/test_design_constraints.py test/test_sensor_ray_sampling.py
 ```
 
 ## In-House Extensions

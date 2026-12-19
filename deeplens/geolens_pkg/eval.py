@@ -46,6 +46,7 @@ Functions:
     Distortion:
         calc_distortion_radial: Fractional distortion at evenly-spaced field
             angles along the meridional direction
+        distortion_ftan: Parabasal F-Tan or F-Theta distortion curves and sensor grid.
         draw_distortion_radial: Distortion-vs-field-angle curve (Zemax style).
         calc_distortion_map: 2-D grid of actual-vs-ideal image positions.
         calc_inv_distortion_map: Inverse grid for applying distortion with
@@ -54,7 +55,13 @@ Functions:
         distortion_center: Normalized chief-ray image positions for arbitrary
             object points (used for warp/unwarp).
 
+    Lateral Colour:
+        calc_lateral_color: Chief-ray image height at each wavelength minus
+            the primary wavelength's, at evenly-spaced field angles.
+
     MTF (Modulation Transfer Function):
+        relative_field_to_sensor_y: Normalized sensor y of the PSF point for a
+            relative field (fraction of the half-diagonal FoV; 1 = corner).
         mtf: Geometric MTF (tangential + sagittal) at a single field position
             via PSF → FFT.
         psf2mtf: Static utility converting a 2-D PSF array to tangential and
@@ -64,7 +71,7 @@ Functions:
 
     Vignetting:
         vignetting: Fractional ray-throughput map across the field.
-        draw_vignetting: Grayscale image of relative illumination.
+        draw_vignetting: Grayscale image of the transmitted ray fraction.
 
     Chief Ray:
         calc_chief_ray: Extract the real sampled ray closest to the physical
@@ -92,11 +99,18 @@ from PIL import Image
 from ..config import (
     EPSILON,
     GEO_GRID,
+    INFINITY_DISTANCE,
     SPP_CALC,
     SPP_PSF,
     SPP_RENDER,
 )
 from ..light import Ray
+from ..projection import (
+    ideal_image_xy,
+    image_height_ratio,
+    normalize_projection,
+    object_slopes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -606,7 +620,8 @@ class GeoLensEval:
             num_grid (int | tuple[int, int]): Spatial resolution of the field
                 sampling grid. Defaults to 32.
             depth (float): Object distance in mm. When ``None`` (default),
-                falls back to ``self.obj_depth``.
+                falls back to ``self.obj_depth``. ``float('inf')`` traces
+                collimated bundles at each grid cell's field angle.
             wvln (float): Wavelength in µm. When ``None`` (default), falls
                 back to ``self.primary_wvln``.
             center (torch.Tensor | None): External reference centroid with shape
@@ -625,9 +640,22 @@ class GeoLensEval:
         if isinstance(num_grid, int):
             num_grid = (num_grid, num_grid)
 
-        # Generate physical grid points and trace rays to sensor
-        points = self.point_source_grid(depth=depth, grid=num_grid, normalized=False)
-        ray = self.spot_points(points, num_rays=SPP_PSF, wvln=wvln)
+        if math.isinf(depth) or depth <= -INFINITY_DISTANCE:
+            grid_xy = self.point_source_grid(depth=-1.0, grid=num_grid)[..., :2]
+            image = grid_xy * grid_xy.new_tensor(self.sensor_size) / 2
+            # In a fisheye the slope depends on the full radial field. Pair
+            # the angles per cell rather than taking independent row/column cuts.
+            slopes = -object_slopes(image, self.foclen, self.projection)
+            ray = self._sample_collimated(
+                slopes[..., 0].atan(), slopes[..., 1].atan(), SPP_PSF, wvln
+            )
+            ray = self.trace2sensor(ray)
+        else:
+            # Generate physical grid points and trace rays to sensor
+            points = self.point_source_grid(
+                depth=depth, grid=num_grid, normalized=False
+            )
+            ray = self.spot_points(points, num_rays=SPP_PSF, wvln=wvln)
 
         # Reuse Ray.centroid() — shape [grid_h, grid_w, 3], slice to [grid_h, grid_w, 2]
         centroid = ray.centroid()[..., :2]
@@ -698,6 +726,109 @@ class GeoLensEval:
     # Distortion
     # ================================================================
     @torch.no_grad()
+    def distortion_ftan(
+        self,
+        wvln_list=None,
+        grid_wvln=None,
+        num_points=64,
+        num_grid=16,
+        depth=None,
+        projection=None,
+    ):
+        """Return F-Tan or F-Theta distortion relative to the near-axis scale.
+
+        Args:
+            wvln_list: Wavelengths in µm, defaulting to the primary.
+            grid_wvln: Wavelength of the two-dimensional grid in µm.
+            num_points: Number of meridional angles.
+            num_grid: Number of grid samples along either sensor axis.
+            depth: Object coordinate in mm, negative or infinite.
+            projection: Optional per-call override of the ideal image mapping.
+
+        Returns:
+            Dictionary of field angles in degrees, distortion curves in percent
+            keyed by wavelength, ideal and actual grid points in sensor half-size
+            units, and radial grid distortion in percent. Lost rays give NaN.
+            The reference ray passes through the entrance-pupil center. Its
+            image at 1% field sets the near-axis scale for each wavelength.
+        """
+        mode = normalize_projection(
+            self.projection if projection is None else projection
+        )
+        depth = float(self.obj_depth if depth is None else depth)
+        if not (math.isinf(depth) or depth < 0):
+            raise ValueError("Object depth must be negative or infinite.")
+        if num_points < 2 or num_grid < 2:
+            raise ValueError("Require at least two samples for each distortion axis.")
+        wavelengths = [self.primary_wvln] if wvln_list is None else list(wvln_list)
+        grid_wvln = self.primary_wvln if grid_wvln is None else grid_wvln
+        z, _ = self.get_entrance_pupil()
+        if depth == z:
+            raise ValueError("Field undefined in entrance pupil plane.")
+
+        def hits(slopes, wavelength):
+            d = torch.cat((slopes, torch.ones_like(slopes[:, :1])), dim=-1)
+            o = torch.zeros_like(d)
+            o[:, 2] = z
+            # The image-side reference is a signed intercept at the sensor.
+            ray = self.trace2sensor(
+                Ray(o - d * (z + 1), d, wavelength, device=self.device)
+            )
+            return torch.where(ray.is_valid[:, None] > 0, ray.o[:, :2], torch.nan)
+
+        upper = min(89.0, abs(math.degrees(float(self.rfov))))
+        angles = torch.linspace(
+            0, upper, num_points, device=self.device, dtype=self.dtype
+        )
+        theta = angles.deg2rad()
+        para = theta.new_tensor(math.radians(0.01 * max(upper, 0.1)))
+        y = torch.cat((para[None], theta)).tan()
+        slopes = torch.stack((torch.zeros_like(y), y), -1)
+        curves = {}
+        for wavelength in dict.fromkeys([*wavelengths, grid_wvln]):
+            positions = hits(slopes, wavelength)
+            scale = positions[0, 1] / para.tan()
+            if wavelength == grid_wvln:
+                grid_scale = scale
+            if wavelength in wavelengths:
+                ref = (scale * image_height_ratio(theta, mode)).abs()
+                pct = 100 * (positions[1:].norm(dim=-1) / ref - 1)
+                if scale.isfinite() and scale != 0:
+                    pct[0] = 0.0
+                curves[wavelength] = pct.cpu().numpy()
+        axis = torch.linspace(-1, 1, num_grid, device=self.device, dtype=self.dtype)
+        ideal = torch.stack(
+            torch.meshgrid(axis, axis.flip(0), indexing="xy"), -1
+        ).reshape(-1, 2)
+        half = ideal.new_tensor(self.sensor_size) / 2
+        xy = ideal * half
+        ok = torch.full_like(xy[:, 0], True, dtype=torch.bool)
+        if mode == "ftheta":
+            ok &= xy.norm(dim=-1) <= math.radians(89) * grid_scale.abs()
+        if grid_scale.isfinite() and grid_scale != 0:
+            origins = object_slopes(torch.where(ok[:, None], xy, 0.0), grid_scale, mode)
+            actual = hits(origins, grid_wvln)
+            actual[~ok] = torch.nan
+        else:
+            actual = torch.full_like(xy, torch.nan)
+        pct = 100 * (actual.norm(dim=-1) / xy.norm(dim=-1) - 1)
+        pct[xy.norm(dim=-1) == 0] = torch.nan
+        values = pct[pct.isfinite()]
+        return dict(
+            fov_deg=angles.cpu().numpy(),
+            curves=curves,
+            num_grid=num_grid,
+            grid_wvln=grid_wvln,
+            ideal=ideal.cpu().numpy(),
+            actual=(actual / half).cpu().numpy(),
+            grid_pct=pct.cpu().numpy(),
+            max_pct=float(values[values.abs().argmax()])
+            if values.numel()
+            else math.nan,
+            projection=mode,
+        )
+
+    @torch.no_grad()
     def calc_distortion_radial(
         self,
         num_points=GEO_GRID,
@@ -708,7 +839,7 @@ class GeoLensEval:
         """Compute fractional distortion at evenly-spaced field angles along the meridional direction.
 
         Distortion is defined as ``(h_actual - h_ideal) / h_ideal``, where
-        ``h_ideal = f * tan(theta)`` (rectilinear projection) and ``h_actual``
+        ``h_ideal = f * tan(theta)`` or ``f * theta`` (F-Theta) and ``h_actual``
         is the chief-ray image height on the sensor.  A positive value means
         pincushion distortion; negative means barrel distortion.
 
@@ -720,14 +851,20 @@ class GeoLensEval:
         Algorithm:
             1. Derive ``rfov_deg`` from ``self.rfov`` (radians → degrees).
             2. Sample ``num_points`` field angles uniformly in
-               ``[0, rfov_deg]``.  The on-axis sample (0°) is replaced by a
-               tiny positive angle to avoid 0/0.
-            3. Compute ``h_ideal = foclen * tan(angle)`` for each sample.
+               ``[0, rfov_deg]``.  The on-axis value is the limit as the
+               angle goes to 0, extrapolated from helper angles at 5% and
+               10% of the field (distortion is even in the angle,
+               ``D ~ D0 + a theta^2``).
+            3. Compute ideal image heights from the selected projection.
             4. Compute the physical-stop chief ray at the sensor via
                ``calc_chief_ray(fov=...)``.
             5. Extract ``h_actual`` from the appropriate transverse coordinate
                (x for sagittal, y for meridional).
             6. Return ``(h_actual - h_ideal) / h_ideal``.
+
+        Measuring the on-axis point at a tiny angle instead would divide the
+        chief-ray sampling error by a near-zero ideal height, so its value
+        swung by percent between calls while the other samples were stable.
 
         Args:
             num_points (int): Number of evenly-spaced field-angle samples from
@@ -748,29 +885,28 @@ class GeoLensEval:
                 ``[num_points]``.
             distortions (np.ndarray): Fractional distortion at each angle, shape
                 ``[num_points]``.  Dimensionless (multiply by 100 for
-                percent).
+                percent). Clipped chief rays have NaN distortion. The on-axis
+                estimate is unavailable if either helper ray is clipped.
         """
         wvln = self.primary_wvln if wvln is None else wvln
         rfov_deg = self.rfov * 180 / torch.pi
 
         # Sample field angles uniformly from 0 to rfov_deg.
-        # For the on-axis point (FOV=0), distortion is 0/0.  We compute it at a
-        # tiny positive angle to obtain the correct limit, which may be non-zero
-        # when the sensor is not at the paraxial focus.
-        rfov_samples = torch.linspace(0, rfov_deg, num_points)
-        rfov_compute = rfov_samples.clone()
-        if rfov_compute[0] == 0:
-            # Guard rfov_samples[1] for the single-sample case (num_points == 1).
-            tiny = (
-                rfov_samples[1].item() * 0.01
-                if len(rfov_samples) > 1
-                else min(0.01, float(rfov_deg) * 0.01)
-            )
-            rfov_compute[0] = min(0.01, tiny)
+        # For the on-axis point (FOV=0), distortion is 0/0. Its limit may be
+        # non-zero when the sensor is not at the paraxial focus.
+        rfov_samples = torch.linspace(0, rfov_deg, num_points, dtype=self.dtype)
+        on_axis = rfov_samples == 0
+        if float(rfov_deg) <= 0:
+            return rfov_samples.numpy(), np.zeros(num_points)
+        # Two helper angles near the axis (5% and 10% of the field) for the
+        # on-axis limit, traced together with the requested off-axis samples.
+        helpers = rfov_samples.new_tensor([0.05, 0.1]) * float(rfov_deg)
+        rfov_compute = torch.cat((rfov_samples[~on_axis], helpers))
 
-        # Ideal image height: h_ideal = f * tan(theta)
         eff_foclen = float(self.foclen)
-        ideal_imgh = eff_foclen * np.tan(rfov_compute.numpy() * np.pi / 180)
+        ideal_imgh = (
+            eff_foclen * self.image_height_ratio(rfov_compute.deg2rad()).numpy()
+        )
 
         # Actual image height from the physical-stop chief ray at the sensor.
         if plane == "sagittal":
@@ -783,13 +919,16 @@ class GeoLensEval:
             fov=rfov_compute, plane=plane, wvln=wvln, num_rays=num_rays
         )
         actual_imgh = chief_ray.o[..., 0, axis].abs().cpu().numpy()
+        computed = (actual_imgh - ideal_imgh) / ideal_imgh
+        valid = chief_ray.is_valid[..., 0].cpu().numpy() > 0
+        computed[~valid | ~np.isfinite(computed)] = np.nan
 
-        # Fractional distortion, with safe handling of the on-axis singularity
-        ideal_imgh = np.asarray(ideal_imgh)
-        mask = np.abs(ideal_imgh) < EPSILON
-        distortions = np.where(
-            mask, 0.0, (actual_imgh - ideal_imgh) / np.where(mask, 1.0, ideal_imgh)
-        )
+        # Distortion is even in theta, D(theta) ~ D0 + a theta^2: extrapolate
+        # the on-axis limit from the two helper angles.
+        (d1, d2), (t1, t2) = computed[-2:], np.radians(helpers.numpy()) ** 2
+        d0 = (d1 * t2 - d2 * t1) / (t2 - t1)
+        distortions = np.full(num_points, d0)
+        distortions[~on_axis.numpy()] = computed[:-2]
 
         return rfov_samples.numpy(), distortions
 
@@ -832,8 +971,8 @@ class GeoLensEval:
             num_points=num_points, wvln=wvln, plane=plane
         )
 
-        # Convert to percentage and handle NaN
-        values = np.nan_to_num(distortions * 100, nan=0.0).tolist()
+        # Missing measurements leave gaps in the plotted curve.
+        values = distortions * 100
 
         # Create figure
         fig, ax = plt.subplots(figsize=(8, 8))
@@ -849,7 +988,7 @@ class GeoLensEval:
         ax.grid(True, color="gray", linestyle="-", linewidth=0.5, alpha=1)
 
         # Dynamically adjust x-axis range
-        value = max(abs(v) for v in values)
+        value = np.abs(values[np.isfinite(values)]).max(initial=0.0)
         margin = value * 0.2  # 20% margin
         x_min, x_max = -max(0.2, value + margin), max(0.2, value + margin)
 
@@ -966,8 +1105,12 @@ class GeoLensEval:
         # Convert grid_sample output coordinates to physical sensor positions.
         # Distortion maps use negated sensor positions as image coordinates.
         x, y = torch.meshgrid(
-            torch.linspace(sensor_w / 2, -sensor_w / 2, grid_w, device=device),
-            torch.linspace(sensor_h / 2, -sensor_h / 2, grid_h, device=device),
+            torch.linspace(
+                sensor_w / 2, -sensor_w / 2, grid_w, device=device, dtype=self.dtype
+            ),
+            torch.linspace(
+                sensor_h / 2, -sensor_h / 2, grid_h, device=device, dtype=self.dtype
+            ),
             indexing="xy",
         )
         z = torch.full_like(x, self.d_sensor.item())
@@ -987,11 +1130,13 @@ class GeoLensEval:
         # the forward distortion map. Centroid fallback for invalid fields.
         point_obj = self._chief_or_centroid_xy(ray)
 
-        scale = self.calc_scale(depth)
-        x_ideal = point_obj[..., 0] / (scale * sensor_w / 2)
-        y_ideal = point_obj[..., 1] / (scale * sensor_h / 2)
-        inv_distortion_grid = torch.stack((x_ideal, y_ideal), dim=-1)
-        return inv_distortion_grid
+        ideal = ideal_image_xy(
+            -point_obj[..., 0] / depth,
+            -point_obj[..., 1] / depth,
+            self.foclen,
+            self.projection,
+        )
+        return ideal / (ideal.new_tensor((sensor_w, sensor_h)) / 2)
 
     def distortion_center(self, points):
         """Compute the distorted image position for arbitrary normalized object points.
@@ -1022,12 +1167,7 @@ class GeoLensEval:
         """
         sensor_w, sensor_h = self.sensor_size
 
-        # Convert normalized points to object space coordinates
-        depth = points[..., 2]
-        scale = self.calc_scale(depth)
-        points_obj_x = points[..., 0] * scale * sensor_w / 2
-        points_obj_y = points[..., 1] * scale * sensor_h / 2
-        points_obj = torch.stack([points_obj_x, points_obj_y, depth], dim=-1)
+        points_obj = self._ideal_object_points(points)
 
         # Sample rays and trace to sensor
         ray = self.sample_from_points(points=points_obj)
@@ -1105,8 +1245,110 @@ class GeoLensEval:
         plt.close(fig)
 
     # ================================================================
+    # Lateral colour
+    # ================================================================
+    @torch.no_grad()
+    def calc_lateral_color(
+        self,
+        num_points=GEO_GRID,
+        wvln=None,
+        plane="meridional",
+        num_rays=SPP_PSF,
+        seed=0,
+    ):
+        """Compute chief-ray lateral colour at evenly-spaced field angles.
+
+        Lateral colour (transverse chromatic aberration) at a field angle is
+        the chief-ray image height at each wavelength minus the chief-ray
+        image height at ``self.primary_wvln``, for an object at infinity, as in
+        Zemax's lateral color plot. A positive value means that wavelength
+        images farther from the axis. The difference between the shortest
+        and longest wavelengths' rows is the usual short-minus-long value.
+
+        Field angles match ``calc_distortion_radial``: ``num_points`` samples
+        from 0 to ``self.rfov``. Spot centroids and recentered PSFs cannot
+        show this shift, because each wavelength is referenced to its own
+        centre.
+
+        Every wavelength traces the same pupil samples, drawn from ``seed``
+        without changing the caller's random state, so the selected
+        near-chief rays share a pupil position and their sampling residuals
+        cancel in the difference (scatter under 0.1 µm at 8192 rays on
+        ``cellphone68deg``, where independent samples scatter about twice as
+        much).
+
+        Args:
+            num_points (int): Number of evenly-spaced field-angle samples from
+                on-axis (0°) to full-field (``self.rfov``).
+                Defaults to ``GEO_GRID``.
+            wvln (list[float] | None): Wavelengths in µm. When ``None``
+                (default), uses ``self.wvln_rgb``.
+            plane (str): ``'meridional'`` (y-axis) or ``'sagittal'`` (x-axis).
+                Defaults to ``'meridional'``.
+            num_rays (int): Pupil samples per field angle for chief-ray
+                selection. Defaults to ``SPP_PSF``.
+            seed (int): Seed for the shared pupil samples. Defaults to 0.
+
+        Returns:
+            rfov_samples (np.ndarray): Field angles in degrees, shape
+                ``[num_points]``.
+            lateral (np.ndarray): Chief-ray height at each wavelength minus
+                that at the primary wavelength, in mm, shape
+                ``[len(wvln), num_points]``. NaN where a chief ray is clipped.
+        """
+        wvln = self.wvln_rgb if wvln is None else list(wvln)
+        if plane == "sagittal":
+            axis = 0
+        elif plane == "meridional":
+            axis = 1
+        else:
+            raise ValueError(f"Invalid plane: {plane}")
+        rfov_samples = torch.linspace(
+            0, float(self.rfov) * 180 / math.pi, num_points, dtype=self.dtype
+        )
+
+        devices = (
+            list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+        )
+        heights = []
+        with torch.random.fork_rng(devices=devices):
+            for wv in [self.primary_wvln, *wvln]:
+                torch.manual_seed(seed)
+                chief_ray = self.calc_chief_ray(
+                    fov=rfov_samples, plane=plane, wvln=wv, num_rays=num_rays
+                )
+                height = chief_ray.o[..., 0, axis].abs().cpu().numpy()
+                valid = chief_ray.is_valid[..., 0].cpu().numpy() > 0
+                heights.append(np.where(valid, height, np.nan))
+        lateral = np.stack(heights[1:]) - heights[0]
+        return rfov_samples.numpy(), lateral
+
+    # ================================================================
     # MTF
     # ================================================================
+    def relative_field_to_sensor_y(self, relative_field):
+        """Map a relative field to the normalized sensor y of its PSF point.
+
+        A relative field is the object angle as a fraction of the half-diagonal
+        field of view. The normalized height uses the selected ideal projection,
+        $y = f \\tan(\\theta)/(h/2)$ for rectilinear imaging and
+        $y = f \\theta/(h/2)$ for F-Theta. It may exceed one because the
+        diagonal field extends beyond the sensor half-height.
+
+        Args:
+            relative_field (float): Fraction of the half-diagonal FoV, >= 0.
+
+        Returns:
+            sensor_y (float): Normalized sensor y for a PSF point (positive;
+                pass ``-sensor_y`` for the conventional downward field).
+        """
+        theta = float(relative_field) * float(self.rfov)
+        return (
+            float(self.foclen)
+            * self.image_height_ratio(theta)
+            / (self.sensor_size[1] / 2)
+        )
+
     def mtf(self, fov, wvln=None):
         """Compute the geometric MTF at a single field position.
 
@@ -1125,8 +1367,9 @@ class GeoLensEval:
         between the two indicates astigmatism.
 
         Args:
-            fov (float): Field angle in radians.  Internally mapped to a
-                normalized point ``[0, -fov/rfov, self.obj_depth]``.
+            fov (float): Field angle in radians. The object is placed at that
+                angle, so ``fov=self.rfov`` is the full field at the sensor
+                corner (see ``relative_field_to_sensor_y``).
             wvln (float): Wavelength in µm. When ``None`` (default), falls
                 back to ``self.primary_wvln``.
 
@@ -1138,7 +1381,8 @@ class GeoLensEval:
             mtf_sag (np.ndarray): Sagittal MTF values, same normalization.
         """
         wvln = self.primary_wvln if wvln is None else wvln
-        point = [0, -fov / self.rfov, self.obj_depth]
+        sensor_y = self.relative_field_to_sensor_y(fov / float(self.rfov))
+        point = [0, -sensor_y, self.obj_depth]
         psf = self.psf(points=point, recenter=True, wvln=wvln)
         freq, mtf_tan, mtf_sag = self.psf2mtf(psf, pixel_size=self.pixel_size)
         return freq, mtf_tan, mtf_sag
@@ -1240,12 +1484,11 @@ class GeoLensEval:
             save_name (str): File path for the output PNG.
                 Defaults to ``'./lens_mtf.png'``.
             relative_fov_list (list[float]): Relative field positions in
-                ``[0, 1]``, where 0 = on-axis and 1 = full field.
+                ``[0, 1]`` as fractions of the half-diagonal FoV, where 0 =
+                on-axis and 1 = full field at the sensor corner.
                 Defaults to ``[0.0, 0.7, 1.0]``.
-            depth_list (list[float]): Object distances in mm.
-                ``float('inf')`` is automatically replaced by
-                ``self.obj_depth``.  When ``None`` (default), uses
-                ``[self.obj_depth]``.
+            depth_list (list[float]): Object depths in mm. Infinity uses
+                collimated bundles. Defaults to ``[self.obj_depth]``.
             psf_ks (int): PSF kernel size in pixels (controls frequency
                 resolution of the resulting MTF). Defaults to 128.
             show (bool): If ``True``, display interactively. Defaults to ``False``.
@@ -1255,10 +1498,6 @@ class GeoLensEval:
         pixel_size = self.pixel_size
         nyquist_freq = 0.5 / pixel_size
         num_fovs = len(relative_fov_list)
-        if float("inf") in depth_list:
-            depth_list = [
-                self.obj_depth if x == float("inf") else x for x in depth_list
-            ]
         num_depths = len(depth_list)
 
         # Create figure and subplots (num_depths * num_fovs subplots)
@@ -1270,17 +1509,25 @@ class GeoLensEval:
         for depth_idx, depth in enumerate(depth_list):
             for fov_idx, fov_relative in enumerate(relative_fov_list):
                 # Calculate rgb PSF
-                point = [0, -fov_relative, depth]
+                point = [0, -self.relative_field_to_sensor_y(fov_relative), depth]
                 psf_rgb = self.psf_rgb(points=point, ks=psf_ks, recenter=True)
+                ax = axs[depth_idx, fov_idx]
 
                 # Calculate MTF curves for rgb wavelengths
                 for wvln_idx, wvln in enumerate(self.wvln_rgb):
                     # Calculate tangential + sagittal MTF curves from PSF
                     psf = psf_rgb[wvln_idx]
+                    if not torch.isfinite(psf).all() or psf.sum() <= 0:
+                        ax.plot(
+                            [],
+                            [],
+                            color=RGB_COLORS[wvln_idx],
+                            label=f"{wvln * 1000:g} nm unavailable",
+                        )
+                        continue
                     freq, mtf_tan, mtf_sag = self.psf2mtf(psf, pixel_size)
 
                     # Plot MTF curves (tangential solid, sagittal dashed)
-                    ax = axs[depth_idx, fov_idx]
                     color = RGB_COLORS[wvln_idx % len(RGB_COLORS)]
                     wvln_label = RGB_LABELS[wvln_idx % len(RGB_LABELS)]
                     wvln_nm = int(wvln * 1000)
@@ -1310,8 +1557,12 @@ class GeoLensEval:
 
                 # Set title and label for subplot
                 fov_deg = round(fov_relative * self.rfov * 180 / np.pi, 1)
-                depth_str = "inf" if depth == float("inf") else f"{depth}"
-                ax.set_title(f"FOV: {fov_deg}deg, Depth: {depth_str}mm", fontsize=8)
+                depth_str = (
+                    "infinity"
+                    if math.isinf(depth) or depth <= -INFINITY_DISTANCE
+                    else f"{depth} mm"
+                )
+                ax.set_title(f"FOV: {fov_deg}deg, Depth: {depth_str}", fontsize=8)
                 ax.set_xlabel("Spatial Frequency [cycles/mm]", fontsize=8)
                 ax.set_ylabel("MTF", fontsize=8)
                 ax.legend(fontsize=6)
@@ -1332,24 +1583,12 @@ class GeoLensEval:
     # ================================================================
     @torch.no_grad()
     def vignetting(self, depth=None, num_grid=32, num_rays=512):
-        """Compute the relative-illumination (vignetting) map across the field.
+        """Compute the fraction of rays transmitted at each field position.
 
-        Vignetting measures how much light is lost at each field position due to
-        rays being clipped by lens apertures or barrel edges.  It is computed as
-        the fraction of traced rays that remain valid (not vignetted) at each
-        grid cell, normalized by the total number of launched rays.
-
-        A value of 1.0 means all rays reach the sensor (no vignetting); 0.0
-        means complete light blockage.  Real lenses typically show 1.0 on-axis
-        and fall off toward the field edges due to mechanical vignetting and the
-        cos⁴ illumination law.
-
-        Algorithm:
-            1. ``self.sample_grid_rays()`` with ``uniform_fov=False`` (uniform
-               image-space sampling) to ensure correct sensor-plane mapping.
-            2. ``self.trace2sensor()`` propagates rays and marks clipped ones as
-               invalid.
-            3. Per-cell throughput = ``count(valid) / num_rays``.
+        Each cell counts the valid rays at the sensor plane and divides by
+        the number launched. A value of 1 means every ray passed through the
+        lens. This fraction excludes the angular weighting needed to measure
+        relative illumination.
 
         Args:
             depth (float): Object distance in mm. When ``None`` (default),
@@ -1406,7 +1645,7 @@ class GeoLensEval:
         ).squeeze()
 
         fig, ax = plt.subplots()
-        ax.set_title("Relative Illumination (Vignetting)")
+        ax.set_title("Vignetting (fraction of rays transmitted)")
         im = ax.imshow(vignetting.cpu().numpy(), cmap="gray", vmin=0.0, vmax=1.0)
         fig.colorbar(im, ax=ax, ticks=[0.0, 0.25, 0.5, 0.75, 1.0])
 
@@ -1551,7 +1790,7 @@ class GeoLensEval:
         return img_render
 
     @torch.no_grad()
-    def analysis_spot(self, num_field=3, depth=float("inf")):
+    def analysis_spot(self, num_field=3, depth=float("inf"), *, fov_max=None):
         """Compute RGB spot radii and ray throughput at multiple field positions.
 
         Traces rays at ``num_field`` evenly-spaced field positions along the
@@ -1577,6 +1816,9 @@ class GeoLensEval:
                 to full-field. Defaults to 3.
             depth (float): Object distance in mm.  Use ``float('inf')`` for
                 collimated light. Defaults to ``float('inf')``.
+            fov_max (float, optional): Maximum object angle in radians. Defaults
+                to the lens's current half-diagonal FoV. Supply a fixed angle
+                to compare sensor positions at the same physical fields.
 
         Returns:
             rms_results (dict[str, dict[str, float]]): Spot analysis results
@@ -1596,7 +1838,7 @@ class GeoLensEval:
                 depth=depth,
                 num_rays=SPP_PSF,
                 wvln=wvln,
-                fov_max=self.rfov,
+                fov_max=self.rfov if fov_max is None else fov_max,
             )
             ray = self.trace2sensor(ray)
             xy_list.append(ray.o[..., :2])

@@ -4,7 +4,9 @@
     "Sellmeier": "Sellmeier equation parameters. References: https://en.wikipedia.org/wiki/Sellmeier_equation, https://shop.schott.com/advanced_optics/,  https://refractiveindex.info, nd at 589.3 [nm]",
     "Schott": "Schott equation parameters. References: https://shop.schott.com/advanced_optics/, https://refractiveindex.info/.",
     "Interp": "Refractive indices from 0.4um to 0.7um for interpolation, 0.01um step size. References: https://refractiveindex.info/.",
-    "CDMGs": "Cheng Du Guang Ming is a glass company in China. I select the most common glasses with stock (MA category) from their catalog. Some glasses may have different names, for example, BK7 glass uses another name in the catalog."
+    "CDMGs": "Cheng Du Guang Ming is a glass company in China. I select the most common glasses with stock (MA category) from their catalog. Some glasses may have different names, for example, BK7 glass uses another name in the catalog.",
+    "Patent glasses": "MATERIAL_TABLE rows after sf11: HOYA and Hikari grades named by patent prescriptions that neither the AGF catalogs nor refractiveindex_data.json define, at the nd/Vd the patents print (Cauchy approximation). Do not add a name refractiveindex_data.json already has: MATERIAL_TABLE is checked first and would replace its dispersion formula.",
+    "Alias": "ALIAS_TABLE maps a variant grade (HOYA L/-W) that prints the same nd/Vd as a refractiveindex_data.json grade to that grade, so it keeps the dispersion formula instead of a Cauchy fit (which is off by up to 1e-2 at 0.4 um for these glasses). The variant name is kept as the material name."
   },
   "MATERIAL_TABLE": {
     "air": [1.0000, 1e38],
@@ -20,7 +22,7 @@
     "coc": [1.5337, 56.22],
     "s-til6": [1.5317, 48.84],
     "apl5014cl": [1.5445, 55.99],
-    "hk51": [1.5501, 58.64],
+    "hk51": [1.5231, 58.64],
     "n-bak4": [1.5688, 55.98],
     "n-balf4": [1.5796, 53.86],
     "s-bal42": [1.5831, 59.37],
@@ -55,7 +57,32 @@
     "s-lah55vs": [1.8348, 42.74],
     "n-sf57": [1.8467, 23.78],
     "sf59": [1.8467, 23.83],
-    "sf11": [1.8745, 25.68]
+    "sf11": [1.8745, 25.68],
+    "fds20-w": [1.86966, 20.02],
+    "j-kzfh10": [1.78880, 28.42],
+    "j-kzfh9": [1.73800, 32.26],
+    "j-sfh4": [1.66382, 27.35],
+    "laf45": [1.61396, 44.29],
+    "nbfd25": [1.85451, 25.15],
+    "nbfd27": [1.90110, 27.06],
+    "nbfd29": [1.77047, 29.74],
+    "nbfd30": [1.85883, 30.00],
+    "nbfd32": [1.73037, 32.23],
+    "tac8p": [1.72916, 54.54],
+    "tafd34": [1.85033, 42.70]
+  },
+  "ALIAS_TABLE": {
+    "e-fd10l": "e-fd10",
+    "e-fd15l": "e-fd15",
+    "e-fd1l": "e-fd1",
+    "e-fd4l": "e-fd4",
+    "fds24-w": "fds24",
+    "tac6l": "tac6",
+    "tafd35l": "tafd35",
+    "tafd40-w": "tafd40",
+    "tafd40l-w": "tafd40",
+    "tafd45l": "tafd45",
+    "tafd55-w": "tafd55"
   },
   "SELLMEIER_TABLE": {
     "air": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],

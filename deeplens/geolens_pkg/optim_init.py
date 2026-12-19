@@ -18,7 +18,8 @@ import numpy as np
 import torch
 
 from ..geometric_surface import Aperture, Aspheric, Plane, Spheric, ThinLens
-from ..material import MATERIAL_data
+from ..material import Material, MATERIAL_data
+from ..projection import image_height_ratio, normalize_projection
 
 # Common optical glasses for random material selection
 COMMON_GLASSES = [
@@ -52,6 +53,13 @@ def create_lens(
     thickness=None,
     surf_list=None,
     save_dir="./",
+    *,
+    design_wavelengths=None,
+    primary_wvln=None,
+    projection="rectilinear",
+    pupil_sampling="random",
+    device=None,
+    dtype=torch.float32,
 ):
     """Create a lens design starting point with flat surfaces.
 
@@ -75,7 +83,15 @@ def create_lens(
         surf_list (list or None, optional): List of element specs; each element is a string
             ("Aperture") or a list of surface types. Defaults to None, in which case
             `[["Spheric", "Spheric"], ["Aperture"], ["Spheric", "Aspheric"]]` is used.
-        save_dir (str, optional): Directory to save the lens JSON and analysis. Defaults to "./".
+        save_dir (str, optional): Directory for lens JSON and analysis. Use
+            None to construct the lens in memory.
+        design_wavelengths: Sequence in µm. Starter glasses must cover the full band.
+        primary_wvln: Reference wavelength in µm. Defaults to the middle entry.
+        projection: F-Tan or F-Theta. For F-Theta, imgh = foclen times the
+            half field in radians. The full field must be at most 178 degrees.
+        pupil_sampling: Default sampler, "random" or "uniform".
+        device: Device for the new lens.
+        dtype: Floating point precision for generated surfaces and rays.
 
     Returns:
         lens (GeoLens): The constructed lens with a dummy 2000x2000 sensor.
@@ -92,12 +108,16 @@ def create_lens(
 
     # Resolve foclen / imgh
     half_fov = np.deg2rad(fov / 2)
+    projection = normalize_projection(projection)
+    if not 0 < fov < 180 or (projection == "ftheta" and fov > 178):
+        raise ValueError("Invalid full field for this projection.")
+    ratio = image_height_ratio(half_fov, projection)
     if foclen is not None and imgh is not None:
         raise ValueError("Specify exactly one of foclen or imgh, not both.")
     elif foclen is not None:
-        imgh = round(foclen * float(np.tan(half_fov)), 2)
+        imgh = round(foclen * ratio, 2)
     elif imgh is not None:
-        foclen = round(imgh / float(np.tan(half_fov)), 4)
+        foclen = round(imgh / ratio, 4)
     else:
         raise ValueError("Specify exactly one of foclen or imgh.")
 
@@ -107,11 +127,33 @@ def create_lens(
         thickness = foclen + bfl
     d_opt = thickness - bfl
 
-    # Materials: use common glasses instead of the full 700+ catalog
+    lens = GeoLens(
+        device=device,
+        dtype=dtype,
+        design_wavelengths=design_wavelengths,
+        primary_wvln=primary_wvln,
+        projection=projection,
+        pupil_sampling=pupil_sampling,
+    )
     mat_names = [m for m in COMMON_GLASSES if m in MATERIAL_data]
+    if design_wavelengths is not None or primary_wvln is not None:
+        waves = (*lens.design_wavelengths, lens.primary_wvln)
 
-    # Create lens
-    lens = GeoLens()
+        def covers_band(name):
+            glass = Material(name)
+            return glass.wvln_range is not None and all(
+                glass.covers_wavelength(w) for w in waves
+            )
+
+        mat_names = [m for m in mat_names if covers_band(m)]
+        if not mat_names:
+            mat_names = [
+                m
+                for m in ("f_silica", "caf2", "n-fk5", "n-fk58", "lithosil-q")
+                if m in MATERIAL_data and covers_band(m)
+            ]
+        if not mat_names:
+            raise ValueError(f"No starter glass covers the requested band {waves} µm.")
     surfaces = lens.surfaces
 
     for elem_type in surf_list:
@@ -167,7 +209,7 @@ def create_lens(
             s.r = aper_r + abs(d_i - d_stop) * float(np.tan(half_fov))
 
     # Lens sensor (dummy sensor resolution)
-    lens = lens.to(lens.device)
+    lens = lens.to(lens.device).astype(dtype)
     lens.r_sensor = imgh
     lens.set_sensor_res(sensor_res=(2000, 2000))
 
@@ -176,6 +218,9 @@ def create_lens(
     lens.float_foclen = False
     lens.float_rfov = False
     lens.post_computation()
+
+    if save_dir is None:
+        return lens
 
     # Save lens
     os.makedirs(save_dir, exist_ok=True)

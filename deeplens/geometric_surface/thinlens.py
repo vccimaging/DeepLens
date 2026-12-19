@@ -159,29 +159,14 @@ class ThinLens(Plane):
 
         # Optical path length change
         if ray.is_coherent:
-            valid = ray.is_valid > 0
-            if forward:
-                new_opl = (
-                    ray.opl
-                    - (ray.o[..., 0] ** 2 + ray.o[..., 1] ** 2)
-                    / self.f
-                    / 2
-                    / ray.d[..., 2]
-                )
-                ray.opl = torch.where(valid.unsqueeze(-1), new_opl, ray.opl)
-            else:
-                new_opl = (
-                    ray.opl
-                    + (ray.o[..., 0] ** 2 + ray.o[..., 1] ** 2)
-                    / self.f
-                    / 2
-                    / ray.d[..., 2]
-                )
-                ray.opl = torch.where(valid.unsqueeze(-1), new_opl, ray.opl)
+            radius_sq = ray.o[..., :2].square().sum(dim=-1, keepdim=True)
+            phase_path = radius_sq / self.f / 2 / ray.d[..., 2:]
+            new_opl = ray.opl - phase_path if forward else ray.opl + phase_path
+            ray.opl = torch.where(ray.is_valid[..., None] > 0, new_opl, ray.opl)
 
         return ray
 
-    def paraxial_power(self, n1, n2):
+    def paraxial_power(self, n1, n2, wvln=None):
         """Return the paraxial optical power of this thin lens [1/mm].
 
         A thin lens is defined by its focal length, so its power is `1 / f`
@@ -190,6 +175,8 @@ class ThinLens(Plane):
         Args:
             n1 (torch.Tensor): Refractive index of the incident medium.
             n2 (torch.Tensor): Refractive index of the transmission medium.
+            wvln (float, optional): Wavelength [µm]. Unused by refractive
+                surfaces, which see it only through `n1`/`n2`.
 
         Returns:
             power (torch.Tensor): Surface power `1 / f` [1/mm], scalar.

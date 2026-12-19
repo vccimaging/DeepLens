@@ -10,6 +10,9 @@ import numpy as np
 # ===========================================
 
 DEPTH = -20000.0  # approximate infinity [mm]
+INFINITY_DISTANCE = (
+    1e9  # positive distance [mm] denoting collimated light in lens files
+)
 
 SPP_PSF = 2 << 12  # 8192 — samples per pixel for PSF calculation
 SPP_COHERENT = 2 << 23  # ~16.7 M — samples for coherent optics
