@@ -280,6 +280,11 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
 
     def _pair_distances(self):
         """Yield `(is_air, center, edge_low, edge_high)` for each surface pair."""
+        for air, center, low, high, _, _ in self._pair_geometry():
+            yield air, center, low, high
+
+    def _pair_geometry(self):
+        """Keep physical clearance and the two-rim bracket separate for LM."""
         for i in range(len(self.surfaces) - 1):
             current_surf = self.surfaces[i]
             next_surf = self.surfaces[i + 1]
@@ -317,12 +322,14 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
                 valid_check=False,
                 d=self.surf_d(i),
             )
-            dist_edges = torch.cat((dist_edges, rim_gap.reshape(1)))
+            bracket = torch.cat((dist_edges, rim_gap.reshape(1)))
             yield (
                 current_surf.mat2.name == "air",
                 dist_center,
+                torch.min(bracket),
+                torch.max(bracket),
                 torch.min(dist_edges),
-                torch.max(dist_edges),
+                rim_gap,
             )
 
     def _bfl_range(self):
@@ -503,12 +510,11 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
                 overall assembly growing beyond its spatial budget.  Returned
                 separately so callers can weight the two independently.
         """
-        clear, envelope, _ = self._bound_terms()
-        return clear, envelope
+        return self._bound_terms()[:2]
 
     def _bound_terms(self):
-        """Return bound losses and signed per-interface minima from one trace."""
-        gaps = []
+        """Return bound losses, shared-radius minima and rim gaps in one pass."""
+        gaps, rims = [], []
         # Min bounds (clearance)
         air_center_min = self.air_center_min
         air_edge_min = self.air_edge_min
@@ -534,8 +540,16 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
         bfl_range = bfl_max - bfl_min
         ttl_range = ttl_max - ttl_min
 
-        for is_air, dist_center, dist_edge_lo, dist_edge_hi in self._pair_distances():
-            gaps.append(dist_edge_lo)
+        for (
+            is_air,
+            dist_center,
+            dist_edge_lo,
+            dist_edge_hi,
+            gap,
+            rim,
+        ) in self._pair_geometry():
+            gaps.append(gap)
+            rims.append(rim)
             if is_air:
                 loss_clearance += relu((air_center_min - dist_center) / air_c_range)
                 loss_clearance += relu((air_edge_min - dist_edge_lo) / air_e_range)
@@ -557,7 +571,12 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
         loss_clearance += relu((ttl_min - ttl) / ttl_range)
         loss_envelope += relu((ttl - ttl_max) / ttl_range)
 
-        return loss_clearance, loss_envelope, torch.stack([*gaps, bfl_lo])
+        return (
+            loss_clearance,
+            loss_envelope,
+            torch.stack([*gaps, bfl_lo]),
+            torch.stack(rims) if rims else bfl_lo.new_empty(0),
+        )
 
     def loss_cra(self, *, pupil_sampling=None):
         """Penalize chief ray angle at sensor exceeding chief_ray_angle_max.

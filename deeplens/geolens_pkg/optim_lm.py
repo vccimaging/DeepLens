@@ -90,7 +90,7 @@ def _has_chiefs(lens, ray):
 
 def _penalties(lens, traced, valid, ideal, primary, bounds, recovery):
     """Use fixed training rays for constraints, also during damping trials."""
-    clear, envelope, gaps = bounds
+    clear, envelope, gaps, _ = bounds
     profile = lens.loss_profile()
     ref = traced[primary]
     ok = valid[primary]
@@ -310,11 +310,16 @@ def _contrast_rows(offset, valid, directions, freqs, limits):
 
 
 @torch.no_grad()
-def _clearances(lens):
-    """Minimum signed gap per interface, including the last face to the sensor."""
-    gaps = [low for _, _, low, _ in lens._pair_distances()]
-    gaps.append(lens._bfl_range()[0])
-    return torch.stack(gaps)
+def _clearances(lens, *, with_rims=False):
+    """Sample physical gaps through the sensor and optionally the rim brackets."""
+    gaps, rims = [], []
+    for *_, gap, rim in lens._pair_geometry():
+        gaps.append(gap)
+        rims.append(rim)
+    physical = torch.stack([*gaps, lens._bfl_range()[0]])
+    if with_rims:
+        return physical, torch.stack(rims) if rims else physical.new_empty(0)
+    return physical
 
 
 class _GapRecovery:
@@ -366,10 +371,9 @@ class _RayMerit:
         if not _has_chiefs(lens, traced[self.primary]):
             raise ValueError("Missing primary chief ray at a sampled field.")
         self.counts = valid.sum(-1)
-        gaps = _clearances(lens)
-        self.minimum_gaps = gaps.clamp_max(0)
+        self.accept_geometry(lens)
         if w_reg:
-            self.recovery = _GapRecovery(lens, gaps)
+            self.recovery = _GapRecovery(lens, self.minimum_gaps)
         start = (offset.square().sum((0, -2, -1)) / count).mean().sqrt().item()
         self.scale = max(2 * start, float(lens.pixel_size))
         self.image_rows = offset.numel() * (
@@ -378,13 +382,20 @@ class _RayMerit:
 
     def accept_geometry(self, lens):
         """Each accepted improvement becomes the new floor, up to contact."""
-        self.minimum_gaps = _clearances(lens).clamp_max(0)
+        gaps, rims = _clearances(lens, with_rims=True)
+        self.minimum_gaps = gaps.clamp_max(0)
+        self.minimum_rims = rims.clamp_max(0)
 
     def rows(self, model, check=True):
         bounds = model._bound_terms() if self.w_reg else None
         if check:
-            gaps = bounds[2] if bounds is not None else _clearances(model)
-            if not bool((gaps.isfinite() & (gaps >= self.minimum_gaps)).all()):
+            gaps, rims = (
+                bounds[2:] if bounds is not None else _clearances(model, with_rims=True)
+            )
+            if not bool(
+                (gaps.isfinite() & (gaps >= self.minimum_gaps)).all()
+                & (rims.isfinite() & (rims >= self.minimum_rims)).all()
+            ):
                 return None
         traced, valid, count, offset = _trace(model, self.rays)
         if check and (
