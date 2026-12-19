@@ -12,7 +12,7 @@ from pathlib import Path
 
 import torch
 
-from .eval_mtf import diffraction_mtf
+from .eval_mtf import ring_mtf_limits
 from .objectives import image_directions, mtf_frequencies
 
 
@@ -76,9 +76,21 @@ def _penalty_root(cost):
     return cost.masked_fill(zero, 1.0).sqrt().masked_fill(zero, 0.0)
 
 
-def _penalties(lens, traced, valid, ideal, primary):
+def _chief_sample(ray):
+    """Select at the stop, then test whether that same ray reached the sensor."""
+    stop = ray.stop_dist.masked_fill(ray.stop_dist.isnan(), torch.inf)
+    distance, index = stop.min(dim=-1, keepdim=True)
+    live = distance.isfinite() & (ray.is_valid.gather(-1, index) > 0)
+    return index, live
+
+
+def _has_chiefs(lens, ray):
+    return lens.aper_idx is None or bool(_chief_sample(ray)[1].all())
+
+
+def _penalties(lens, traced, valid, ideal, primary, bounds, recovery):
     """Use fixed training rays for constraints, also during damping trials."""
-    clear, envelope = lens.loss_bound()
+    clear, envelope, gaps = bounds
     profile = lens.loss_profile()
     ref = traced[primary]
     ok = valid[primary]
@@ -89,9 +101,13 @@ def _penalties(lens, traced, valid, ideal, primary):
     distortion = torch.where(
         height > 1e-12, (distortion / lens.distortion_max - 1).relu(), 0.0
     )
-    chief = ref.stop_dist.masked_fill(~ok, torch.inf).argmin(-1, keepdim=True)
-    cosine = ref.d[..., 2].gather(-1, chief).squeeze(-1)
-    cra = (math.cos(math.radians(lens.chief_ray_angle_max)) - cosine).relu()
+    if lens.aper_idx is None:
+        cra = torch.zeros_like(height)
+    else:
+        chief, live = _chief_sample(ref)
+        cosine = ref.d[..., 2].gather(-1, chief)
+        cra = (math.cos(math.radians(lens.chief_ray_angle_max)) - cosine).relu()
+        cra = cra.masked_fill(~live, torch.inf)
     bend = torch.where(ok, ref.bend_penalty[..., 0], 0.0) / ok.sum().clamp_min(1)
     return torch.cat(
         [
@@ -99,6 +115,7 @@ def _penalties(lens, traced, valid, ideal, primary):
             distortion.flatten() / height.numel(),
             cra.flatten() / height.numel(),
             bend.flatten(),
+            *recovery.costs(gaps),
         ]
     )
 
@@ -173,6 +190,8 @@ def optimize_image(
         sample_more_off_axis=sample_more_off_axis,
     )
     geometric = image_quality_loss in ("rms", "mtf")
+    if w_reg:
+        recovery = _GapRecovery(lens, _clearances(lens))
     for i in range(iterations):
         checkpoint = i % test_per_iter == 0
         if checkpoint:
@@ -189,11 +208,22 @@ def optimize_image(
                     pupil_sampling,
                     sample_more_off_axis,
                 )
+            if image_quality_loss == "mtf":
+                frequencies = mtf_frequencies(lens, mtf_freqs, (0.125, 0.25, 0.5))
+                limits = ring_mtf_limits(
+                    lens,
+                    waves,
+                    frequencies,
+                    num_ring,
+                    sample_more_off_axis=sample_more_off_axis,
+                )
         optimizer.zero_grad()
         if geometric or w_reg:
             traced, valid, count, offset = _trace(lens, rays)
             if not bool(valid.any(-1).all()):
                 raise ValueError("No valid ray at a sampled field and wavelength.")
+            if w_reg and not _has_chiefs(lens, traced[primary]):
+                raise ValueError("Missing primary chief ray at a sampled field.")
             rms = (
                 (offset.square().sum((0, -2, -1)) / count)
                 .clamp_min(1e-18)
@@ -206,12 +236,17 @@ def optimize_image(
             image = lens.loss_wavefront_rms(num_rays=spp, **common)
         elif image_quality_loss == "mtf":
             image = (
-                lens.loss_mtf_from_rays(traced, freqs=mtf_freqs) + mtf_rms_weight * rms
+                lens.loss_mtf_from_rays(
+                    traced, freqs=frequencies, diffraction_limits=limits
+                )
+                + mtf_rms_weight * rms
             )
         else:
             image = rms
         reg = (
-            _penalties(lens, traced, valid, ideal, primary).sum()
+            _penalties(
+                lens, traced, valid, ideal, primary, lens._bound_terms(), recovery
+            ).sum()
             if w_reg
             else image.new_zeros(())
         )
@@ -255,15 +290,15 @@ def _contrast_rows(offset, valid, directions, freqs, limits):
 
     For weights q and OTF phase psi, 2 q sin²((phase - psi)/2) sums to
     sum(q) - |OTF|. Each field, frequency, T/S direction and wavelength
-    retains one residual per ray. A common phase shift leaves these rows
-    unchanged.
+    retains one residual per ray. A common phase shift preserves the squared merit. A phase wrap can
+    reverse all signs in one group.
     """
     uv = offset @ directions.transpose(-1, -2)
     phase = 2 * math.pi * uv.unsqueeze(-3) * freqs[:, None, None]
     # Shape [wavelength, ring, arm, frequency, ray, axis].
     fraction = valid.to(offset.dtype) / valid.sum(-1, keepdim=True).clamp_min(1)
     q = (
-        limits[:, None, None, :, None, None]
+        limits.reshape(len(limits), -1, 1, len(freqs), 1, 1)
         * fraction[..., None, :, None]
         / len(limits)
     )
@@ -274,12 +309,38 @@ def _contrast_rows(offset, valid, directions, freqs, limits):
     return (2 * q / re.numel()).sqrt() * torch.sin((phase - psi) / 2)
 
 
-def _no_overlap(lens):
-    """Check sampled interfaces and the final sensor gap for intersections."""
+@torch.no_grad()
+def _clearances(lens):
+    """Minimum signed gap per interface, including the last face to the sensor."""
     gaps = [low for _, _, low, _ in lens._pair_distances()]
     gaps.append(lens._bfl_range()[0])
-    low = torch.stack(gaps)
-    return bool((low.isfinite() & (low >= 0.0)).all())
+    return torch.stack(gaps)
+
+
+class _GapRecovery:
+    """Fixed scales for distinct penetration and minimum-clearance residuals.
+
+    A negative gap must first recover its initial penetration. Keep the
+    configured lower bound active after the surfaces separate so the solver
+    has an incentive to move away from contact. Scaling by at least one pixel
+    bounds the weight of very small starting intersections.
+    """
+
+    def __init__(self, lens, gaps):
+        pixel = float(lens.pixel_size)
+        self.scale = (-gaps).clamp_min(pixel)
+        self.crossed = gaps < 0
+        targets = [
+            lens.air_edge_min if face.mat2.name == "air" else lens.thick_edge_min
+            for face in lens.surfaces[:-1]
+        ]
+        self.target = gaps.new_tensor([*targets, lens.bfl_min])
+        self.target_scale = self.target.clamp_min(pixel)
+
+    def costs(self, gaps):
+        penetration = (-gaps).relu() / self.scale
+        shortfall = (self.target - gaps).relu() / self.target_scale
+        return penetration, shortfall.square() * self.crossed
 
 
 class _RayMerit:
@@ -296,27 +357,40 @@ class _RayMerit:
         if mtf:
             self.freqs = mtf_frequencies(lens, freqs, (0.125, 0.25, 0.5))
             self.directions = image_directions(ideal, lens.r_sensor)
-            self.limits = diffraction_mtf(
-                self.freqs, self.freqs.new_tensor(waves)[:, None], abs(float(lens.fnum))
-            )
+            self.limits = ring_mtf_limits(lens, waves, self.freqs, ideal.shape[0])
             if not bool((self.limits > 0).any()):
                 raise ValueError("All MTF frequencies exceed the diffraction cutoff.")
-        _, valid, count, offset = _trace(lens, rays)
+        traced, valid, count, offset = _trace(lens, rays)
         if not bool(valid.any(-1).all()):
             raise ValueError("No valid ray at a sampled field and wavelength.")
+        if not _has_chiefs(lens, traced[self.primary]):
+            raise ValueError("Missing primary chief ray at a sampled field.")
         self.counts = valid.sum(-1)
-        self.clearance_gate = _no_overlap(lens)
+        gaps = _clearances(lens)
+        self.minimum_gaps = gaps.clamp_max(0)
+        if w_reg:
+            self.recovery = _GapRecovery(lens, gaps)
         start = (offset.square().sum((0, -2, -1)) / count).mean().sqrt().item()
         self.scale = max(2 * start, float(lens.pixel_size))
         self.image_rows = offset.numel() * (
             int(self.rms_weight > 0) + (len(self.freqs) if mtf else 0)
         )
 
+    def accept_geometry(self, lens):
+        """Each accepted improvement becomes the new floor, up to contact."""
+        self.minimum_gaps = _clearances(lens).clamp_max(0)
+
     def rows(self, model, check=True):
-        if check and self.clearance_gate and not _no_overlap(model):
-            return None
+        bounds = model._bound_terms() if self.w_reg else None
+        if check:
+            gaps = bounds[2] if bounds is not None else _clearances(model)
+            if not bool((gaps.isfinite() & (gaps >= self.minimum_gaps)).all()):
+                return None
         traced, valid, count, offset = _trace(model, self.rays)
-        if check and not bool((valid.sum(-1) >= 0.95 * self.counts).all()):
+        if check and (
+            not bool((valid.sum(-1) >= 0.95 * self.counts).all())
+            or not _has_chiefs(model, traced[self.primary])
+        ):
             return None
         terms = []
         if self.rms_weight:
@@ -331,7 +405,9 @@ class _RayMerit:
                 ).flatten()
             )
         if self.w_reg:
-            penalty = _penalties(model, traced, valid, self.ideal, self.primary)
+            penalty = _penalties(
+                model, traced, valid, self.ideal, self.primary, bounds, self.recovery
+            )
             terms.append(_penalty_root(self.w_reg * penalty))
         rows = torch.cat(terms)
         if check and not bool(rows.isfinite().all()):
@@ -506,7 +582,9 @@ class GeoLensLM:
         per ray per frequency. Each field uses the pooled polychromatic
         centroid. All trials in a cycle share the same rays. Trials must
         reduce the merit and retain 95% of the starting valid sample count
-        per wavelength and field. Rejected trials leave the lens unchanged.
+        per wavelength and field. With a stop, each field's sampled primary
+        chief ray must also reach the sensor. Rejected trials leave the lens
+        unchanged.
 
         Args:
             lrs: Positive entries activate spacing, curvature, conic and
@@ -595,74 +673,80 @@ class GeoLensLM:
         if rows is None:
             raise ValueError("The initial lens has nonfinite residuals.")
         history = {}
-        for i in range(iterations + 1):
-            entry = {
-                "loss_total": rows.double().square().sum().item(),
-                "lambda": damping,
-                "accepted": False,
-                "trials": 0,
-                "image_rows": merit.image_rows,
-                "jacobian_rows": rows.numel(),
-                "jacobian_columns": x.numel(),
-            }
-            if i:
-                prev = entry["loss_total"]
-                x, rows, damping, accepted, attempts = _lm_step(
-                    trial,
-                    merit,
-                    x,
-                    rows,
-                    damping,
-                    damping_factor,
-                    max_trials,
-                    jacobian_chunk_size,
-                )
-                if accepted and not merit.clearance_gate:
-                    merit.clearance_gate = _no_overlap(self)
-                if accepted and shape_control and i % reshape_interval == 0:
-                    # Evaluate resized copies on exactly the current reference rays.
-                    candidate = trial.at(x)
-                    try:
-                        candidate.correct_shape()
-                        resized = merit.rows(candidate)
-                    except ValueError:
-                        resized = None
-                    if (
-                        resized is not None
-                        and resized.double().square().sum()
-                        < rows.double().square().sum()
-                    ):
-                        for surface, staged, new in zip(
-                            self.surfaces,
-                            model.surfaces,
-                            candidate.surfaces,
-                            strict=True,
+        accepted_any = False
+        try:
+            for i in range(iterations + 1):
+                entry = {
+                    "loss_total": rows.double().square().sum().item(),
+                    "lambda": damping,
+                    "accepted": False,
+                    "trials": 0,
+                    "image_rows": merit.image_rows,
+                    "jacobian_rows": rows.numel(),
+                    "jacobian_columns": x.numel(),
+                }
+                if i:
+                    prev = entry["loss_total"]
+                    x, rows, damping, accepted, attempts = _lm_step(
+                        trial,
+                        merit,
+                        x,
+                        rows,
+                        damping,
+                        damping_factor,
+                        max_trials,
+                        jacobian_chunk_size,
+                    )
+                    accepted_any |= accepted
+                    if accepted:
+                        merit.accept_geometry(self)
+                    if accepted and shape_control and i % reshape_interval == 0:
+                        # Evaluate resized copies on exactly the current reference rays.
+                        candidate = trial.at(x)
+                        try:
+                            candidate.correct_shape()
+                            resized = merit.rows(candidate)
+                        except ValueError:
+                            resized = None
+                        if (
+                            resized is not None
+                            and resized.double().square().sum()
+                            < rows.double().square().sum()
                         ):
-                            if surface.r != new.r:
-                                surface.update_r(new.r)
-                                staged.update_r(new.r)
-                        rows = resized
-                    else:
-                        trial = _TrialLens(model, groups, self)
-                entry.update(
-                    loss_total=rows.double().square().sum().item(),
-                    accepted=accepted,
-                    trials=attempts,
-                    **{"lambda": damping},
+                            for surface, staged, new in zip(
+                                self.surfaces,
+                                model.surfaces,
+                                candidate.surfaces,
+                                strict=True,
+                            ):
+                                if surface.r != new.r:
+                                    surface.update_r(new.r)
+                                    staged.update_r(new.r)
+                            rows = resized
+                            merit.accept_geometry(self)
+                        else:
+                            trial = _TrialLens(model, groups, self)
+                    entry.update(
+                        loss_total=rows.double().square().sum().item(),
+                        accepted=accepted,
+                        trials=attempts,
+                        **{"lambda": damping},
+                    )
+                _record(
+                    self,
+                    history,
+                    i,
+                    entry,
+                    progress_callback,
+                    result_dir,
+                    i % test_per_iter == 0,
                 )
-            _record(
-                self,
-                history,
-                i,
-                entry,
-                progress_callback,
-                result_dir,
-                i % test_per_iter == 0,
-            )
-            if i and (not accepted or prev - entry["loss_total"] <= rel_tol * prev):
-                break
-        if any(row["accepted"] for row in history.values()):
-            _finish(self, result_dir)
-        elif result_dir is not None:
+                if i and (not accepted or prev - entry["loss_total"] <= rel_tol * prev):
+                    break
+        finally:
+            # A failed trial or callback leaves earlier accepted geometry in place.
+            if accepted_any:
+                _finish(self, None)
+        if result_dir is not None:
             self.write_lens_json(str(Path(result_dir) / "final.json"))
         return history

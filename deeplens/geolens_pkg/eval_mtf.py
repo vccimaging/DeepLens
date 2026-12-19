@@ -38,6 +38,62 @@ def diffraction_mtf(freq, wvln_um, fnum):
     return torch.where(ratio < 1, value, 0.0)
 
 
+@torch.no_grad()
+def _field_f_numbers(lens, waves, angles, depth):
+    """Circular cone numbers and sampled pupil fractions, [wavelength, field].
+
+    Preserve the nominal reference at infinity and on unsupported lens types.
+    A missing cone on a supported system stays NaN. A zero nominal F-number
+    explicitly disables the cap.
+    """
+    fields = torch.as_tensor(angles, dtype=lens.dtype, device=lens.device)
+    nominal = float(lens.fnum)
+    nominal = nominal if math.isfinite(nominal) and nominal > 0 else 0.0
+    if (
+        depth > -INFINITY_DISTANCE
+        and depth < 0
+        and nominal
+        and lens.aper_idx is not None
+    ):
+        # sample_from_fov and the ring sampler reference the first vertex,
+        # whereas working_f_number specifies fields at the entrance pupil.
+        ep_z, _ = lens.calc_pupil_paraxial(reverse=True)
+        if ep_z == depth:
+            raise ValueError("Object on the entrance pupil has no defined field angle.")
+        at_pupil = (fields.deg2rad().tan() / (1 - ep_z / depth)).atan().rad2deg()
+        try:
+            cones = [
+                lens.working_f_number(at_pupil, wvln=w, depth=depth) for w in waves
+            ]
+        except NotImplementedError:
+            pass
+        else:
+            return (
+                torch.stack([c["working_f_number"] for c in cones]),
+                torch.stack([c["pupil_fraction"] for c in cones]),
+            )
+    return fields.new_full((len(waves), len(fields)), nominal), None
+
+
+@torch.no_grad()
+def ring_mtf_limits(
+    lens, waves, freqs, num_ring, *, depth=None, sample_more_off_axis=False
+):
+    """Freeze circular diffraction caps [wavelength, ring, frequency] for a ray grid."""
+    depth = float(lens.obj_depth if depth is None else depth)
+    rings = torch.linspace(0.0, 1.0, num_ring, device=lens.device, dtype=lens.dtype)
+    if sample_more_off_axis:
+        rings = rings.sqrt()
+    numbers, _ = _field_f_numbers(lens, waves, rings * math.degrees(lens.rfov), depth)
+    if not bool(numbers.isfinite().all()):
+        raise ValueError(
+            "No measurable diffraction cone at a sampled field and wavelength."
+        )
+    return diffraction_mtf(
+        freqs, freqs.new_tensor(waves)[:, None, None], numbers[..., None]
+    )
+
+
 def geometric_otf(hits, valid, freq, *, center=None):
     """Direct Fourier sums for two image directions about a common centroid.
 
@@ -226,10 +282,12 @@ class GeoLensMTF:
         """Measure tangential and sagittal polychromatic MTF at several fields.
 
         Geometric mode takes the Fourier sum of ray intercepts and multiplies
-        each color by its circular-pupil diffraction limit. Diffraction mode
-        autocorrelates the measured exit pupil against a common primary-chief
-        reference sphere. Both average complex OTFs before taking magnitudes,
-        retaining lateral color.
+        each color by its circular-pupil diffraction limit. At finite object
+        distances the limit uses the measured working F-number at each field.
+        A collimated object or unsupported cone model uses the nominal F-number.
+        Diffraction mode autocorrelates the measured exit pupil against a
+        common primary-chief reference sphere. Both average complex OTFs
+        before taking magnitudes, retaining lateral color.
 
         Args:
             relative_fov_list: Meridional angles as fractions of the lens half-field.
@@ -247,6 +305,13 @@ class GeoLensMTF:
         Returns:
             dict: NumPy vectors `freq`, `fov_deg` and `diff_limit`, arrays
             `tan` and `sag` [field, frequency], and measurement metadata.
+            `diff_limit` is the on-axis reference, `field_diff_limit` contains
+            the per-field limits [field, frequency], and `diff_limit_model`
+            identifies working or nominal F-numbers. `pupil_fraction` reports
+            [wavelength, field] aperture fractions for working cones (None for
+            nominal). Values between zero and one indicate extrapolation,
+            zero marks an unmeasurable cone and NaN marks a zero-weight color.
+            `fnum` is always the nominal F-number.
             Unmeasurable fields return NaN. Diffraction results include fit
             quality, with fits above 0.05 waves RMS flagged as undersampled.
         """
@@ -290,7 +355,6 @@ class GeoLensMTF:
             raise ValueError("Frequencies must be nonnegative.")
         fnum = float(self.fnum)
         fnum = fnum if math.isfinite(fnum) and fnum > 0 else 0.0
-        caps = diffraction_mtf(freq[None, :], waves[:, None], fnum)
         lens = self
         if torch.device(self.device).type == "mps":
             lens = self.clone().to("cpu")
@@ -298,6 +362,23 @@ class GeoLensMTF:
             if lens is self:
                 lens = self.clone()
             lens.astype(torch.float64)
+
+        # Keep a one-dimensional on-axis reference even if the requested
+        # fields omit the axis. Omit colors with no cone from each reference.
+        active = weights > 0
+        numbers, fractions = _field_f_numbers(
+            lens, waves[active], np.r_[0.0, angles], depth
+        )
+        caps = diffraction_mtf(
+            freq, waves[active, None, None], numbers.cpu().numpy()[..., None]
+        )
+        mass = weights[active] @ np.isfinite(caps[..., 0])
+        ideal = np.nansum(weights[active, None, None] * caps, axis=0)
+        ideal /= np.where(mass > 0, mass, np.nan)[:, None]
+        pupil_fraction = None
+        if fractions is not None:
+            pupil_fraction = np.full((len(waves), len(angles)), np.nan)
+            pupil_fraction[active] = fractions[:, 1:].cpu().numpy()
 
         def sample(wave):
             # A local generator keeps analysis independent of the training RNG.
@@ -320,9 +401,9 @@ class GeoLensMTF:
             chief = lens.calc_chief_ray(
                 ray=lens.trace2sensor(sample(lens.primary_wvln))
             )
-        for wave, weight, cap in zip(waves, weights, caps, strict=True):
-            if not weight:
-                continue
+        for wave, weight, cap in zip(
+            waves[active], weights[active], caps[:, 1:], strict=True
+        ):
             rays = sample(wave)
             if method == "geometric":
                 hits = lens.trace2sensor(rays)
@@ -332,8 +413,10 @@ class GeoLensMTF:
                 spectrum, num = geometric_otf(
                     xy[None], hits.is_valid[None], freq, center=xy.new_zeros(2)
                 )
-                otf += (weight * cap[:, None]) * spectrum[0].cpu().numpy()
-                live = num[0].cpu().numpy() > 0
+                live = (num[0].cpu().numpy() > 0) & np.isfinite(cap).all(-1)
+                otf[live] += (
+                    weight * cap[live, :, None] * spectrum[0].cpu().numpy()[live]
+                )
             else:
                 rays.is_coherent = True
                 if math.isinf(depth):
@@ -351,7 +434,10 @@ class GeoLensMTF:
             "fov_deg": angles,
             "tan": mtf[..., 1],
             "sag": mtf[..., 0],
-            "diff_limit": (weights[:, None] * caps).sum(0),
+            "diff_limit": ideal[0],
+            "field_diff_limit": ideal[1:],
+            "diff_limit_model": "working" if fractions is not None else "nominal",
+            "pupil_fraction": pupil_fraction,
             "nyquist": nyquist,
             "fnum": fnum,
             "method": method,
@@ -373,7 +459,11 @@ class GeoLensMTF:
             (line,) = ax.plot(freq, data["tan"][idx], label=f"{degree:.2f}°")
             ax.plot(freq, data["sag"][idx], "--", color=line.get_color())
         ax.plot(
-            freq, data["diff_limit"], "-.", color="0.25", label="Ideal circular pupil"
+            freq,
+            data["diff_limit"],
+            "-.",
+            color="0.25",
+            label="Ideal on-axis circular pupil",
         )
         if data["nyquist"] <= freq.max():
             ax.axvline(data["nyquist"], ls=":", color="0.4", label="Nyquist")

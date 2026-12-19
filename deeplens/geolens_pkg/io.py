@@ -1595,7 +1595,7 @@ SURF 0
             raise ValueError(
                 "primary_wvln must be a scalar satisfying 0.1 < wavelength < 10 µm."
             )
-        if wvln_rgb.numel() != 3 or not bool(
+        if wvln_rgb.shape != (3,) or not bool(
             ((wvln_rgb > 0.1) & (wvln_rgb < 10.0)).all().item()
         ):
             raise ValueError("wvln_rgb must contain three wavelengths in (0.1, 10) µm.")
@@ -1604,12 +1604,13 @@ SURF 0
         ):
             raise ValueError("obj_depth must be a finite negative distance [mm].")
         self.primary_wvln = primary_wvln.item()
-        self.wvln_rgb = wvln_rgb.tolist()
         self.obj_depth = obj_depth.item()
         if "design_wavelengths" in data:
             self.set_design_wavelengths(
                 data["design_wavelengths"], data.get("primary_wvln")
             )
+        if "wvln_rgb" in data:
+            self.wvln_rgb = wvln_rgb.tolist()
         self.projection = normalize_projection(data.get("projection", self.projection))
         self.enpd = data.get("enpd", None)
         self.float_enpd = True if self.enpd is None else False

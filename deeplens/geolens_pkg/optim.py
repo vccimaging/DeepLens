@@ -59,6 +59,7 @@ from ..phase_surface import Phase
 from ..projection import ideal_image_xy
 from .objectives import GeoLensObjectives
 from .optim_lm import GeoLensLM, optimize_image
+from .pupil_sampling import check_pupil_sampling
 
 # Per-bound defaults for cellphone and camera lenses, respectively.
 _CONSTRAINT_PRESETS = {
@@ -341,6 +342,8 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
         w_clearance=1.0,
         w_envelope=1.0,
         w_profile=1.0,
+        *,
+        pupil_sampling=None,
     ):
         """Compute combined regularization loss for lens design.
 
@@ -357,6 +360,7 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
                 (max air gap, max thickness, max BFL, max TTL). Defaults to 1.0.
             w_profile (float, optional): Weight for per-surface profile
                 feasibility (sag, slope). Defaults to 1.0.
+            pupil_sampling (str, optional): Local sampler for CRA and bend rays.
 
         Returns:
             loss_reg (torch.Tensor): Scalar combined regularization loss.
@@ -364,8 +368,8 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
         """
         # Loss functions for regularization
         # loss_focus = self.loss_infocus()
-        loss_cra = self.loss_cra()
-        loss_ray_bend = self.loss_ray_bend()
+        loss_cra = self.loss_cra(pupil_sampling=pupil_sampling)
+        loss_ray_bend = self.loss_ray_bend(pupil_sampling=pupil_sampling)
         loss_clearance, loss_envelope = self.loss_bound()
         loss_profile = self.loss_profile()
         # loss_mat = self.loss_mat()
@@ -499,6 +503,12 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
                 overall assembly growing beyond its spatial budget.  Returned
                 separately so callers can weight the two independently.
         """
+        clear, envelope, _ = self._bound_terms()
+        return clear, envelope
+
+    def _bound_terms(self):
+        """Return bound losses and signed per-interface minima from one trace."""
+        gaps = []
         # Min bounds (clearance)
         air_center_min = self.air_center_min
         air_edge_min = self.air_edge_min
@@ -525,6 +535,7 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
         ttl_range = ttl_max - ttl_min
 
         for is_air, dist_center, dist_edge_lo, dist_edge_hi in self._pair_distances():
+            gaps.append(dist_edge_lo)
             if is_air:
                 loss_clearance += relu((air_center_min - dist_center) / air_c_range)
                 loss_clearance += relu((air_edge_min - dist_edge_lo) / air_e_range)
@@ -546,14 +557,17 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
         loss_clearance += relu((ttl_min - ttl) / ttl_range)
         loss_envelope += relu((ttl - ttl_max) / ttl_range)
 
-        return loss_clearance, loss_envelope
+        return loss_clearance, loss_envelope, torch.stack([*gaps, bfl_lo])
 
-    def loss_cra(self):
+    def loss_cra(self, *, pupil_sampling=None):
         """Penalize chief ray angle at sensor exceeding chief_ray_angle_max.
 
         Uses a near-paraxial pupil sample (scale_pupil=0.2) over the full FoV.
         The penalty is $\\mathrm{relu}(\\cos\\theta_\\text{ref} - \\cos\\theta_\\text{CRA})$,
         valid-ray averaged, where $\\cos\\theta = $ `ray.d[..., 2]`.
+
+        Args:
+            pupil_sampling (str, optional): Override the lens sampler for this loss.
 
         Returns:
             loss (torch.Tensor): Scalar CRA penalty (at least 0).
@@ -561,7 +575,11 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
         cos_cra_ref = float(np.cos(np.deg2rad(self.chief_ray_angle_max)))
 
         ray = self.sample_ring_arm_rays(
-            num_ring=8, num_arm=2, spp=SPP_CALC, scale_pupil=0.2
+            num_ring=8,
+            num_arm=2,
+            spp=SPP_CALC,
+            scale_pupil=0.2,
+            pupil_sampling=pupil_sampling,
         )
         ray = self.trace2sensor(ray)
         cos_cra = ray.d[..., 2]
@@ -569,7 +587,7 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
         penalty_cra = relu(cos_cra_ref - cos_cra)
         return (penalty_cra * valid).sum() / (valid.sum() + EPSILON)
 
-    def loss_ray_bend(self):
+    def loss_ray_bend(self, *, pupil_sampling=None):
         """Penalize accumulated per-surface bend angles exceeding bend_angle_max.
 
         Reads ``ray.bend_penalty``, an additive sum of per-surface relu
@@ -577,11 +595,18 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
         contributes independently, so large bends at one surface are not hidden
         by small bends at another.  Uses a full-pupil sample (scale_pupil=1.0).
 
+        Args:
+            pupil_sampling (str, optional): Override the lens sampler for this loss.
+
         Returns:
             loss (torch.Tensor): Scalar bend penalty (at least 0).
         """
         ray = self.sample_ring_arm_rays(
-            num_ring=8, num_arm=2, spp=SPP_CALC, scale_pupil=1.0
+            num_ring=8,
+            num_arm=2,
+            spp=SPP_CALC,
+            scale_pupil=1.0,
+            pupil_sampling=pupil_sampling,
         )
         ray = self.trace2sensor(ray)
         bend_penalty = ray.bend_penalty.squeeze(-1)
@@ -841,13 +866,14 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
             wvln_list (sequence, optional): Override design wavelengths [µm].
             w_reg (float): Physical regularization weight.
             optim_surf_range (sequence, optional): Surfaces allowed to change.
-            pupil_sampling (str, optional): Pupil sampler for geometric losses.
+            pupil_sampling (str, optional): Override the pupil sampler for
+                geometric losses without changing the optimization schedule.
             progress_callback (callable, optional): Receives (update, metrics).
 
         Returns:
             dict or None: The default RGB RMS path keeps its original schedule
-            and returns None. Explicit objectives, custom bands or sampling
-            options use a fixed pupil between checkpoints and return pre-step
+            and returns None. Other objectives, custom bands and explicit ray
+            counts use a fixed pupil between checkpoints and return pre-step
             metrics indexed by update. They write JSON only when result_dir is set.
 
         Raises:
@@ -876,7 +902,6 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
                     spp,
                     wvln_list,
                     optim_surf_range,
-                    pupil_sampling,
                 )
             )
             or w_reg != 0.1
@@ -904,6 +929,11 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
                 pupil_sampling=pupil_sampling,
                 progress_callback=progress_callback,
             )
+        sampling = (
+            {}
+            if pupil_sampling is None
+            else {"pupil_sampling": check_pupil_sampling(pupil_sampling)}
+        )
         # Experiment settings
         depth = self.obj_depth
         num_ring = 32
@@ -974,6 +1004,7 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
                             wvln=wv,
                             scale_pupil=1.05,
                             sample_more_off_axis=sample_more_off_axis,
+                            **sampling,
                         )
                         rays_backup.append(ray)
 
@@ -1045,7 +1076,7 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
 
             # Total loss
             w_reg = 0.1
-            loss_reg, loss_dict = self.loss_reg()
+            loss_reg, loss_dict = self.loss_reg(**sampling)
             L_total = loss_rms + w_reg * (loss_reg + loss_distortion)
 
             # Back-propagation
@@ -1162,6 +1193,11 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
             # elif isinstance(surf, NURBS):
             #     params += surf.get_optimizer_params(lrs=lr, optim_mat=optim_mat)
 
+            elif isinstance(surf, ThinLens):
+                params += surf.get_optimizer_params(
+                    lrs=[lrs[0], lrs[1]], optim_mat=train_glass
+                )
+
             elif isinstance(surf, Plane):
                 params += surf.get_optimizer_params(lrs=[lrs[0]], optim_mat=train_glass)
 
@@ -1169,11 +1205,6 @@ class GeoLensOptim(GeoLensObjectives, GeoLensLM):
             #     params += surf.get_optimizer_params(lrs=lr, optim_mat=optim_mat)
 
             elif isinstance(surf, Spheric):
-                params += surf.get_optimizer_params(
-                    lrs=[lrs[0], lrs[1]], optim_mat=train_glass
-                )
-
-            elif isinstance(surf, ThinLens):
                 params += surf.get_optimizer_params(
                     lrs=[lrs[0], lrs[1]], optim_mat=train_glass
                 )

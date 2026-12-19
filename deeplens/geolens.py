@@ -203,15 +203,7 @@ class GeoLens(
         primary = band[len(band) // 2] if primary_wvln is None else float(primary_wvln)
         if not 0.1 < primary < 10:
             raise ValueError("Primary wavelength must be in (0.1, 10) µm.")
-        for i, surface in enumerate(self.surfaces):
-            for w in (*band, primary):
-                material = surface.mat2
-                if material.wvln_range is not None:
-                    lo, hi = material.wvln_range
-                    if not lo <= w <= hi:
-                        raise ValueError(
-                            f"Surface {i} material {material.name} does not cover {w} µm."
-                        )
+        self._check_material_wavelengths((*band, primary))
         self._design_wavelengths = band
         self.primary_wvln = primary
         self.wvln_rgb = [max(band), primary, min(band)]
@@ -220,6 +212,16 @@ class GeoLens(
             self.calc_pupil()
             self.calc_fov()
         return self
+
+    def _check_material_wavelengths(self, wavelengths):
+        """Validate the resolved glass stack without changing rendering channels."""
+        for i, surface in enumerate(self.surfaces):
+            material = surface.mat2
+            for w in wavelengths:
+                if not material.covers_wavelength(w):
+                    raise ValueError(
+                        f"Surface {i} material {material.name} does not cover {w} µm."
+                    )
 
     def image_height_ratio(self, angle):
         """Return h/f at an object angle in radians."""
@@ -318,8 +320,12 @@ class GeoLens(
         elif candidate._design_wavelengths is not None:
             # Sequential headers precede surface construction. Check every
             # design wavelength against the fully resolved glass stack.
-            candidate.set_design_wavelengths(
-                candidate.design_wavelengths, candidate.primary_wvln
+            candidate._check_material_wavelengths(
+                (
+                    *candidate.design_wavelengths,
+                    candidate.primary_wvln,
+                    *candidate.wvln_rgb,
+                )
             )
         if projection is not None:
             candidate.projection = normalize_projection(projection)

@@ -13,7 +13,7 @@ from torch.nn import functional as F
 
 from ..config import INFINITY_DISTANCE
 from ..light import Ray
-from .eval_mtf import diffraction_mtf, geometric_otf
+from .eval_mtf import diffraction_mtf, geometric_otf, ring_mtf_limits
 from .pupil_sampling import uniform_unit_disk, uniform_unit_square
 
 
@@ -186,6 +186,13 @@ class GeoLensObjectives:
         Pass frequencies and weighting options to loss_mtf_from_rays. The
         default uniform pupil is shared across wavelengths and fields.
         """
+        waves = self._quality_wavelengths(wvlns)
+        freqs = mtf_frequencies(
+            self,
+            kwargs.pop("freqs", None),
+            kwargs.pop("nyquist_fractions", (0.125, 0.25, 0.5)),
+        )
+        caps = ring_mtf_limits(self, waves, freqs, num_ring, depth=depth)
         rays = [
             self.trace2sensor(
                 self.sample_ring_arm_rays(
@@ -198,9 +205,11 @@ class GeoLensObjectives:
                     sample_more_off_axis=False,
                 )
             )
-            for w in self._quality_wavelengths(wvlns)
+            for w in waves
         ]
-        return self.loss_mtf_from_rays(rays, **kwargs)
+        return self.loss_mtf_from_rays(
+            rays, freqs=freqs, diffraction_limits=caps, **kwargs
+        )
 
     def loss_mtf_from_rays(
         self,
@@ -210,6 +219,8 @@ class GeoLensObjectives:
         use_weight_mask=True,
         radial_weight_mask=(2.0, 1.0),
         return_mtf=False,
+        *,
+        diffraction_limits=None,
     ):
         """Return the geometric MTF deficit from traced sensor bundles.
 
@@ -220,6 +231,10 @@ class GeoLensObjectives:
             use_weight_mask: Weight fields by detached primary spot RMS.
             radial_weight_mask: Axis and edge weights or None for uniform rings.
             return_mtf: Also return [..., frequencies, 2] MTF, tangential first.
+            diffraction_limits: Optional frozen limits [wavelength, ring, frequency]
+                for ring-arm rays. Raw rays lack field and depth information,
+                so the default uses nominal F-number. Use loss_mtf for a
+                finite-conjugate ring grid with measured working F-numbers.
 
         Complex OTFs share an origin to retain lateral color and are multiplied
         by the circular diffraction limit before averaging. A missing color
@@ -239,8 +254,19 @@ class GeoLensObjectives:
             directions = image_directions(center, self.r_sensor)
         projected = hits @ directions.transpose(-1, -2)
         otf, count = geometric_otf(projected, valid, frequencies)
-        limit = diffraction_mtf(frequencies, waves[:, None], abs(float(self.fnum)))
-        limits = limit.view(len(traced_rays), *([1] * rms.ndim), -1, 1)
+        if diffraction_limits is None:
+            limit = diffraction_mtf(frequencies, waves[:, None], abs(float(self.fnum)))
+            limits = limit.view(len(traced_rays), *([1] * rms.ndim), -1, 1)
+        else:
+            if rms.ndim != 2 or diffraction_limits.shape != (
+                len(waves),
+                rms.shape[0],
+                len(frequencies),
+            ):
+                raise ValueError(
+                    "Expected diffraction limits [wavelength, ring, frequency]."
+                )
+            limits = diffraction_limits.to(hits)[:, :, None, :, None]
         mtf = (otf * limits).mean(dim=0).abs().clamp_max(1)
         loss = _mtf_loss(
             mtf, rms, count[primary] == 0, use_weight_mask, radial_weight_mask
