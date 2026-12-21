@@ -12,6 +12,7 @@ from .io import (
 )
 from .mtf import ThermalMTFResult
 from .thermo_optic import ThermalMaterialData, get_thermal_material
+from .yield_study import ThermalYield, run_thermal_monte_carlo
 from .zmx_reference import ZmxReference, load_zmx_reference
 
 __all__ = [
@@ -28,6 +29,8 @@ __all__ = [
     "get_thermal_material",
     "ThermalMTFResult",
     "ThermalResult",
+    "ThermalYield",
+    "run_thermal_monte_carlo",
     "read_thermal",
     "update_thermal",
     "write_thermal",
