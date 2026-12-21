@@ -11,6 +11,7 @@ from deeplens.config import EPSILON
 
 from .assembly import Assembly
 from .environment import REFERENCE_C, finite
+from .mtf import ThermalMTFResult, _MTFGrid, _temperatures
 
 
 @dataclass(frozen=True)
@@ -129,3 +130,48 @@ class ThermalModel:
                 )
             )
         return results
+
+    @torch.no_grad()
+    def _measure_mtf(self, lens, temperature, grid, refocus):
+        case = self.apply(lens, temperature)
+        adjustment = 0.0
+        if refocus:
+            focus, _, _ = _measure(case)
+            mounted = float(case.d_sensor)
+            case.d_sensor = focus
+            case.refresh_optics()
+            adjustment = float(case.d_sensor) - mounted
+        return grid.measure(case, temperature, adjustment)
+
+    def sweep_mtf(
+        self,
+        lens: GeoLens,
+        temperatures_c: Iterable[float],
+        *,
+        freq_lpmm,
+        relative_fov=(0.0, 0.25, 0.5, 0.75, 1.0),
+        wavelengths_um=None,
+        weights=None,
+        spp=2048,
+        method="geometric",
+        refocus=False,
+    ) -> list[ThermalMTFResult]:
+        """Measure polychromatic MTF at fixed nominal field angles at infinity.
+
+        Frequencies are in cycles/mm. Optionally move the sensor independently
+        at each temperature to minimize the primary on-axis RMS. Incomplete
+        spectral fits are flagged and both orientations become NaN.
+        """
+        if type(refocus) is not bool:
+            raise TypeError("refocus must be a boolean.")
+        temperatures = _temperatures(temperatures_c)
+        grid = _MTFGrid(
+            lens,
+            freq_lpmm=freq_lpmm,
+            relative_fov=relative_fov,
+            wavelengths_um=wavelengths_um,
+            weights=weights,
+            spp=spp,
+            method=method,
+        )
+        return [self._measure_mtf(lens, t, grid, refocus) for t in temperatures]
