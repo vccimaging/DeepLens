@@ -129,10 +129,10 @@ Run the demo code:
 python 0_hello_geolens.py
 ```
 
-Additional examples are in [`scripts/`](scripts/). Run them from the repository root as modules:
+Additional examples are in [`examples/`](examples/). Run them as modules from the repository root.
 
 ```bash
-python -m scripts.1_design_geolens
+python -m examples.1_design_geolens
 ```
 
 ## Use DeepLens with an Agent through MCP

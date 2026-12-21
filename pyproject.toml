@@ -57,8 +57,8 @@ dev = [
     "jupyter>=1.0.0",
     "notebook>=7.0.0",
     "ipywidgets>=8.0.0",
-    # Needed by the config-driven scripts (scripts/1_design_hybridlens.py,
-    # scripts/2_autolens_rms.py) and to regenerate
+    # Needed by the config-driven examples (examples/1_design_hybridlens.py,
+    # examples/2_autolens_rms.py) and to regenerate
     # material/refractiveindex_data.json; not a library runtime dependency.
     "pyyaml>=6.0",
 ]
