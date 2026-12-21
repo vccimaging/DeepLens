@@ -1,6 +1,7 @@
 """Expansion of glass elements, spacers and the sensor mount."""
 
 import math
+import warnings
 from dataclasses import dataclass
 from typing import Literal
 
@@ -8,7 +9,12 @@ from deeplens.geometric_surface import Aperture, Aspheric, Plane, Spheric
 
 from .environment import MAX_WAVE_UM, MIN_WAVE_UM, REFERENCE_C, finite
 from .expansion import expand_face, rim_sags
-from .thermo_optic import ThermalGlass, thermal_records
+from .thermo_optic import (
+    ThermalGlass,
+    ThermalMaterialData,
+    _overrides,
+    get_thermal_material,
+)
 
 
 def _scale(cte, delta):
@@ -28,7 +34,7 @@ def _pairs(pairs, label):
     return tuple(values.items())
 
 
-def _glass_records(faces):
+def _glass_records(faces, overrides):
     """Validate the sequential stack and identify each solid segment."""
     records = {}
     for i, face in enumerate(faces):
@@ -52,8 +58,63 @@ def _glass_records(faces):
             raise ValueError(
                 f"Glass at surface {i} needs positive thickness and a refractive exit face."
             )
-        records[i] = thermal_records(face.mat2)
+        records[i] = get_thermal_material(face.mat2, overrides)
+        if records[i].uncertainty_note:
+            warnings.warn(records[i].uncertainty_note, UserWarning, stacklevel=3)
     return records
+
+
+@dataclass(frozen=True)
+class BarrelGroup:
+    """Housing spanning complete elements from start_surface through end_surface.
+
+    Indices are zero-based and inclusive. Stacked spacers use the assembly
+    gap model. A datum fixes the front-to-front or rear-to-rear pitch of
+    adjacent elements to the expansion of the housing.
+    """
+
+    start_surface: int
+    end_surface: int
+    cte_ppm_k: float
+    seat: Literal["stacked", "front_datum", "rear_datum"] = "stacked"
+
+    def __post_init__(self):
+        if (
+            type(self.start_surface) is not int
+            or type(self.end_surface) is not int
+            or not 0 <= self.start_surface < self.end_surface
+        ):
+            raise ValueError("Expected an increasing barrel surface interval.")
+        if self.seat not in ("stacked", "front_datum", "rear_datum"):
+            raise ValueError("Unknown barrel seat.")
+        finite(self.cte_ppm_k, "Barrel CTE")
+
+
+@dataclass(frozen=True)
+class SensorMount:
+    """Mount the sensor relative to an expanded surface vertex or rim."""
+
+    cte_ppm_k: float
+    anchor_surface: int = 0
+    anchor_contact: Literal["vertex", "rim"] = "vertex"
+
+    def __post_init__(self):
+        if type(self.anchor_surface) is not int or self.anchor_surface < 0:
+            raise ValueError("Expected a nonnegative sensor anchor index.")
+        if self.anchor_contact not in ("vertex", "rim"):
+            raise ValueError("Unknown sensor mount contact.")
+        finite(self.cte_ppm_k, "Sensor mount CTE")
+
+
+def _datum_gap(faces, solids, i, scale, seat):
+    # On the front datum keep the pitch across the solid on the left
+    # and its gap. The rear datum includes the solid on the right.
+    j, step = (i - 1, -1) if seat == "front_datum" else (i + 1, 1)
+    gap = float(faces[i].d_next) * scale
+    while j in solids:
+        gap += float(faces[j].d_next) * (scale - solids[j])
+        j += step
+    return gap
 
 
 @dataclass(frozen=True)
@@ -71,8 +132,30 @@ class Assembly:
     gap_cte_ppm_k: tuple[tuple[int, float], ...] = ()
     gap_model: Literal["vertex", "rim_clamped", "rim_moving"] = "vertex"
     mechanical_radii_mm: tuple[tuple[int, float], ...] = ()
+    material_overrides: tuple[tuple[str, ThermalMaterialData], ...] = ()
+
+    barrel_groups: tuple[BarrelGroup, ...] = ()
+    sensor_mount: SensorMount | None = None
 
     def __post_init__(self):
+        groups = tuple(self.barrel_groups)
+        if any(not isinstance(g, BarrelGroup) for g in groups):
+            raise TypeError("Expected BarrelGroup instances.")
+        if any(a.end_surface >= b.start_surface for a, b in zip(groups, groups[1:])):
+            raise ValueError("Barrel groups must be ordered and disjoint.")
+        object.__setattr__(self, "barrel_groups", groups)
+        if self.sensor_mount is not None:
+            if not isinstance(self.sensor_mount, SensorMount):
+                raise TypeError("Expected a SensorMount.")
+            if self.mount_cte_ppm_k is not None:
+                raise ValueError(
+                    "Use one sensor constraint. Set mount_cte_ppm_k=None for SensorMount."
+                )
+        object.__setattr__(
+            self,
+            "material_overrides",
+            tuple(_overrides(self.material_overrides).items()),
+        )
         finite(self.spacer_cte_ppm_k, "Spacer CTE")
         if self.mount_cte_ppm_k is not None:
             finite(self.mount_cte_ppm_k, "Mount CTE")
@@ -84,10 +167,73 @@ class Assembly:
             "mechanical_radii_mm",
             _pairs(self.mechanical_radii_mm, "Mechanical radius"),
         )
-        if self.mechanical_radii_mm and self.gap_model == "vertex":
+        if (
+            self.mechanical_radii_mm
+            and self.gap_model == "vertex"
+            and not (self.sensor_mount and self.sensor_mount.anchor_contact == "rim")
+        ):
             raise ValueError("Mechanical radii require a rim contact model.")
         if any(r < 0 for _, r in self.mechanical_radii_mm):
             raise ValueError("Mechanical radii must be nonnegative.")
+
+    @classmethod
+    def from_groups(cls, groups, *, sensor_mount=None, **kwargs):
+        """Build a grouped assembly with independent gaps or a sensor flange."""
+        return cls(
+            mount_cte_ppm_k=None,
+            barrel_groups=tuple(groups),
+            sensor_mount=sensor_mount,
+            **kwargs,
+        )
+
+    def _group_gaps(self, faces, solids):
+        mapping = {}
+        for group in self.barrel_groups:
+            start, end = group.start_surface, group.end_surface
+            if end >= len(faces) or start - 1 in solids or end in solids:
+                raise ValueError(
+                    "A barrel group must span complete elements within the lens."
+                )
+            gaps = [i for i in range(start, end) if i not in solids]
+            if not gaps:
+                raise ValueError("A barrel group must span at least one air gap.")
+            for i in gaps:
+                mapping[i] = group
+        if any(i in mapping for i, _ in self.gap_cte_ppm_k):
+            raise ValueError(
+                "An air gap cannot have both a barrel and an individual CTE."
+            )
+        if self.sensor_mount is not None:
+            anchor = self.sensor_mount.anchor_surface
+            if anchor >= len(faces) or (anchor in solids and anchor - 1 in solids):
+                raise ValueError("Invalid or buried sensor anchor.")
+        return mapping
+
+    def _sensor_gap(self, faces, scales, gaps, solids, delta):
+        mount = self.sensor_mount
+        anchor = mount.anchor_surface
+        scale = _scale(mount.cte_ppm_k, delta)
+        # Work in the anchor frame so upstream translation cancels.
+        distance = math.fsum(float(face.d_next) for face in faces[anchor:])
+        correction = 0.0
+        if mount.anchor_contact == "rim":
+            face = faces[anchor]
+            radius = dict(self.mechanical_radii_mm).get(anchor, face.r)
+            cold, hot = rim_sags(
+                face,
+                radius,
+                scales[anchor],
+                scale,
+                clamp=self.gap_model != "rim_moving",
+            )
+            if cold >= distance:
+                raise ValueError("Sensor must lie beyond its rim anchor.")
+            correction = hot - cold * scale
+        downstream = math.fsum(
+            float(faces[i].d_next) * solids[i] if i in solids else gaps[i]
+            for i in range(anchor, len(faces) - 1)
+        )
+        return distance * scale + correction - downstream
 
     @classmethod
     def from_thermal_data(
@@ -119,8 +265,12 @@ class Assembly:
         for i, _ in self.gap_cte_ppm_k:
             if i >= len(faces) or faces[i].mat2.name != "air":
                 raise ValueError(f"Gap CTE requires an air spacing at surface {i}.")
-            if i == len(faces) - 1 and self.mount_cte_ppm_k is not None:
-                raise ValueError("A final gap CTE requires mount_cte_ppm_k=None.")
+            if i == len(faces) - 1 and (
+                self.mount_cte_ppm_k is not None or self.sensor_mount is not None
+            ):
+                raise ValueError(
+                    "A final gap CTE requires an independently spaced sensor."
+                )
         if any(i >= len(faces) for i, _ in self.mechanical_radii_mm):
             raise ValueError("Mechanical radius index outside the lens.")
 
@@ -129,7 +279,9 @@ class Assembly:
         overrides = dict(self.gap_cte_ppm_k)
         radii = dict(self.mechanical_radii_mm)
         gaps = {}
-        end = len(faces) if self.mount_cte_ppm_k is None else len(faces) - 1
+        groups = self._group_gaps(faces, solids)
+        independent = self.mount_cte_ppm_k is None and self.sensor_mount is None
+        end = len(faces) if independent else len(faces) - 1
 
         def contact(j, scale):
             if j == len(faces):
@@ -145,7 +297,12 @@ class Assembly:
         for i in range(end):
             if i in solids:
                 continue
-            scale = _scale(overrides.get(i, self.spacer_cte_ppm_k), delta)
+            group = groups.get(i)
+            cte = group.cte_ppm_k if group else overrides.get(i, self.spacer_cte_ppm_k)
+            scale = _scale(cte, delta)
+            if group and group.seat != "stacked":
+                gaps[i] = _datum_gap(faces, solids, i, scale, group.seat)
+                continue
             gap = float(faces[i].d_next)
             if self.gap_model == "vertex":
                 gaps[i] = gap * scale
@@ -157,6 +314,8 @@ class Assembly:
             if length < 0:
                 raise ValueError(f"Negative edge spacing at surface {i}.")
             gaps[i] = length * scale + hot_left - hot_right
+        if self.sensor_mount is not None:
+            gaps[len(faces) - 1] = self._sensor_gap(faces, scales, gaps, solids, delta)
         return gaps
 
     def _expand(self, case, temperature_c, pressure_atm):
@@ -170,9 +329,9 @@ class Assembly:
                 f"Thermal wavelengths must be in [{MIN_WAVE_UM}, {MAX_WAVE_UM}] µm."
             )
         self._check_indices(faces)
-        records = _glass_records(faces)
+        records = _glass_records(faces, self.material_overrides)
         delta = (temperature_c - REFERENCE_C) * 1e-6
-        solids = {i: _scale(cte, delta) for i, (cte, _) in records.items()}
+        solids = {i: _scale(data.cte_ppm_k, delta) for i, data in records.items()}
         # A cemented interface belongs to the following solid. At an exit
         # into air the preceding solid sets the surface shape.
         scales = [solids.get(i, solids.get(i - 1, 1.0)) for i in range(len(faces))]
@@ -180,11 +339,11 @@ class Assembly:
         if self.mount_cte_ppm_k is not None:
             sensor_z = float(case.d_sensor) * _scale(self.mount_cte_ppm_k, delta)
 
-        for i, (_, td) in records.items():
+        for i, data in records.items():
             face = faces[i]
             if delta or pressure_atm != 1:
                 face.mat2 = ThermalGlass(
-                    face.mat2, td, temperature_c, pressure_atm, face.d_next
+                    face.mat2, data, temperature_c, pressure_atm, face.d_next
                 )
         case._check_material_wavelengths(waves)
         if delta:
