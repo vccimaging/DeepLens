@@ -68,28 +68,34 @@ def _measure(case):
 
 @dataclass(frozen=True)
 class ThermalModel:
-    """Uniform temperature and dry-air pressure for air-spaced catalog lenses.
+    """Uniform temperature and dry-air pressure for catalog lenses.
 
     Start with a reference prescription at 20 °C and 1 atm. The assembly
     defines the axial spacer and sensor mount response. Pressure is absolute
-    in atmospheres, with zero representing vacuum.
+    in atmospheres, with zero representing vacuum. Explicit extrapolation
+    extends the first catalog expansion coefficient and thermal index model
+    to 100 °C for comparison with stored high-temperature configurations.
     """
 
     assembly: Assembly = Assembly()
     pressure_atm: float = 1.0
+    allow_extrapolation: bool = False
 
     def __post_init__(self):
         if finite(self.pressure_atm, "Pressure") < 0:
             raise ValueError("Pressure in atm must be nonnegative.")
+        if type(self.allow_extrapolation) is not bool:
+            raise TypeError("allow_extrapolation must be a boolean.")
         if not isinstance(self.assembly, Assembly):
             raise TypeError("Expected an Assembly.")
 
     @torch.no_grad()
     def apply(self, lens: GeoLens, temperature_c: float) -> GeoLens:
-        """Return an independent, uniformly sampled prescription at −30 to 70 °C."""
+        """Return an independent, uniformly sampled prescription at the requested °C."""
         temperature_c = finite(temperature_c, "Temperature")
-        if not -30 <= temperature_c <= 70:
-            raise ValueError("Thermal expansion requires -30 to 70 °C.")
+        maximum = 100 if self.allow_extrapolation else 70
+        if not -30 <= temperature_c <= maximum:
+            raise ValueError(f"Thermal expansion requires -30 to {maximum} °C.")
         case = lens.clone()
         case.pupil_sampling = "uniform"
         self.assembly._expand(case, temperature_c, self.pressure_atm)
@@ -107,7 +113,7 @@ class ThermalModel:
         """
         if not isinstance(refocus, bool):
             raise TypeError("refocus must be a boolean.")
-        reference = ThermalModel().apply(lens, REFERENCE_C)
+        reference = ThermalModel(self.assembly).apply(lens, REFERENCE_C)
         z0, _, _ = _measure(reference)
         results = []
         for t in temperatures_c:

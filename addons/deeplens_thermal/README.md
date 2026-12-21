@@ -1,6 +1,6 @@
 # Thermal analysis for GeoLens
 
-Use `addons.deeplens_thermal` from the root of a DeepLens checkout. Start with an air-spaced prescription at **20 °C and 1 atm**. Each case is an independent `GeoLens` with refreshed focal length, pupils and field of view. The original prescription, design constraints and sampling settings stay intact. Each returned case uses uniform pupil sampling.
+Use `addons.deeplens_thermal` from the root of a DeepLens checkout. Start with an air-spaced or cemented prescription at **20 °C and 1 atm**. Each case is an independent `GeoLens` with refreshed focal length, pupils and field of view. The original prescription, design constraints and sampling settings stay intact. Each returned case uses uniform pupil sampling.
 
 ## Measure focus and spot radius
 
@@ -48,12 +48,61 @@ trial_hot = model.apply(trial, temperature_c=60)
 
 The trial supplies the starting geometry and dispersion, including melt deviations. Each sweep measures shifts from that trial's own reference focus. Always restart from the reference trial for a new temperature. Save the original prescription, trial errors and thermal settings together. Exporting a thermally changed material under the original catalog name is blocked.
 
+## Cemented groups and air spacers
+
+Each glass thickness follows that glass's coefficient of thermal expansion (CTE). At a cemented interface, the glass **after** the face determines the curvature, aspheric coefficients and clear radius. At a glass-to-air exit the preceding glass controls the face. For a cemented doublet with glasses A and B, the three faces therefore use A, B and B. This follows the [OpticStudio curvature convention](https://ansyshelp.ansys.com/public/Views/Secured/Zemax/v252/en/OpticStudio_User_Guide/OpticStudio_Help/topics/Radius_of_Curvature_CRVT_Values.html). It ignores adhesive thickness and stress.
+
+Use a numeric `mount_cte_ppm_k` to set the expansion of the entire first-vertex-to-sensor distance. The default of zero keeps that distance fixed. The last air gap absorbs the difference. Set `mount_cte_ppm_k=None` to let each spacing, including the last gap, determine the sensor position.
+
+```python
+from addons.deeplens_thermal import Assembly, ThermalModel
+from deeplens import GeoLens
+
+lens = GeoLens("datasets/lenses/singlet/example1.json")
+assembly = Assembly(
+    mount_cte_ppm_k=None,
+    gap_cte_ppm_k=((1, 23.5),),
+    gap_model="rim_clamped",
+)
+hot = ThermalModel(assembly).apply(lens, 60)
+```
+
+Python overrides are pairs of a **zero-based surface index** and a value. The example sets the air gap following the second surface to 23.5 ppm/K. Other air gaps use `spacer_cte_ppm_k`. A final gap override requires the independent spacing mode.
+
+| `gap_model` | How the center spacing is calculated |
+| --- | --- |
+| `"vertex"` (default) | Scale the distance between vertices directly. |
+| `"rim_clamped"` | Expand the spacer axially and radially. Limit its contact points to the expanded mechanical radii. |
+| `"rim_moving"` | Use the spacer's full radial expansion. This reproduces older ZMX configurations that evaluate sag beyond the expanded lens rim. |
+
+The rim modes assume centered, untilted circular surfaces. Each end of the spacer starts at its own surface's mechanical radius. Supply `mechanical_radii_mm=((index, radius_mm), ...)` when the physical radii differ from the clear radii. The sensor is flat. Even a spacer with zero CTE can change the vertex gap as the contacting surfaces change shape. See the [OpticStudio edge thickness model](https://ansyshelp.ansys.com/public/Views/Secured/Zemax/v251/en/OpticStudio_User_Guide/OpticStudio_Help/topics/Thickness_THIC_Values.html).
+
+### Use thermal spacings from a Zemax prescription
+
+```python
+import torch
+from addons.deeplens_thermal import Assembly, ThermalModel, read_thermal
+from deeplens import GeoLens
+
+path = "reference.zmx"
+data = read_thermal(path)
+lens = GeoLens(device="cpu", dtype=torch.float64, extended_formats=True)
+lens.read_lens_zmx(path)
+assembly = Assembly.from_thermal_data(data, lens, gap_model="rim_moving")
+model = ThermalModel(assembly, allow_extrapolation=True)
+hot = model.apply(lens, temperature_c=100)
+```
+
+The factory maps one-based `TCED` records to the corresponding air spacings and uses independent gaps. The default contact model for this factory is `rim_clamped`. It requires a matching lens in file surface order and an explicit 20 °C, 1 atm header. For a lens saved hot, first obtain the reference geometry. Changing the header alone would heat the same geometry twice. The factory does not execute pickups or select a configuration.
+
+`allow_extrapolation=True` extends the upper limit to 100 °C using the same linear expansion coefficient and thermal index polynomial. Use this option for numerical comparisons. Verify material coefficients with the manufacturer before relying on extrapolated optical results. See the [OpticStudio TCE definition](https://ansyshelp.ansys.com/public/Views/Secured/Zemax/v251/en/OpticStudio_User_Guide/OpticStudio_Help/topics/TCE.html).
+
 ## Model and limits
 
-- Use a uniform temperature from −30 to 70 °C and absolute dry-air pressure in atm. Zero pressure models vacuum. Pressure changes refractive index only. Wavelengths in system air must be within 0.365–1.014 µm and map into the glass's dispersion range.
-- Supported elements have plane, spherical or even-aspheric faces with air between elements. Separate aperture stops are supported. The bundled SCHOTT and CDGM glasses must have valid expansion and thermal index data at the reference temperature. Unsupported glasses, cemented interfaces and missing coefficients raise errors.
-- The first vertex stays fixed. Each glass expands isotropically, including center thickness, clear radii and surface sag. The spacer coefficient scales internal air gaps. The mount coefficient scales the full first-vertex-to-sensor distance. The last air gap absorbs the difference and must stay positive. Both coefficients default to zero and use ppm/K.
-- Lateral alignment, tilt, stop openings and sensor dimensions stay fixed. This model omits stress, temperature gradients and mechanical contact. Check edge clearances and available sensor travel separately.
+- By default, use a uniform temperature from −30 to 70 °C and absolute dry-air pressure in atm. Zero pressure models vacuum. Pressure changes refractive index only. Wavelengths in system air must be within 0.365–1.014 µm and map into the glass's dispersion range.
+- Supported elements have plane, spherical or even-aspheric faces. Separate aperture stops are supported. The bundled SCHOTT and CDGM glasses must have valid expansion and thermal index data at the reference temperature. Unsupported glasses and missing coefficients raise errors.
+- The first vertex stays fixed. The last air gap must stay positive. The spacer and mount coefficients default to zero and use ppm/K.
+- Lateral alignment, tilt, stop openings and sensor dimensions stay fixed. This model omits stress, temperature gradients and elastic deformation. Check edge clearances and available sensor travel separately.
 
 The implementation reads the first expansion coefficient and thermal polynomial from the [AGF ED and TD fields](https://ansyshelp.ansys.com/public/Views/Secured/Zemax/v251/en/OpticStudio_User_Guide/OpticStudio_Help/topics/The_AGF_BGF_File_Formats.html). It converts ambient wavelengths to reference air, applies the change in absolute glass index and converts back to the system-air index following the [OpticStudio thermal model and BK7 worked example](https://optics.ansys.com/hc/en-us/articles/42661799783443-How-OpticStudio-calculates-refractive-index-at-arbitrary-temperatures-and-pressures).
 

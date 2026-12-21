@@ -5,11 +5,11 @@ import math
 import pytest
 import torch
 
-from addons.deeplens_thermal import Assembly, ThermalModel
+from addons.deeplens_thermal import Assembly, ThermalModel, read_thermal
 from addons.deeplens_thermal.analysis import _measure
 from addons.deeplens_tolerance.manufacturing import ManufacturingPlan
 from deeplens import GeoLens, Material
-from deeplens.geometric_surface import Aperture, Aspheric, Plane, ThinLens
+from deeplens.geometric_surface import Aperture, Aspheric, Plane, Spheric, ThinLens
 
 
 @pytest.fixture
@@ -205,7 +205,7 @@ def test_unsupported_assembly(singlet):
     with pytest.raises(ValueError, match="populated"):
         ThermalModel().apply(GeoLens(device="cpu"), 20)
     singlet.surfaces[1].mat2 = Material("n-bk7")
-    with pytest.raises(ValueError, match="air-spaced"):
+    with pytest.raises(ValueError, match="refractive exit"):
         ThermalModel().apply(singlet, 20)
     singlet.surfaces = [ThinLens(r=2, d_next=5, f=5)]
     with pytest.raises(ValueError, match="Unsupported"):
@@ -281,3 +281,178 @@ def test_cooke_glass_stack_and_internal_stop():
             assert new.r == old.r
     row = model.sweep(lens, [60], refocus=True)[0]
     assert 0 < row.rms_mm < row.fixed_rms_mm
+
+
+def _doublet(lens, crown="n-bk7", flint="f2"):
+    """Create a synthetic cemented pair, with an independent final spacing."""
+    lens.surfaces = [
+        Spheric(r=8, c=0.022, d_next=lens.d_sensor.new_tensor(5), mat2=crown),
+        Spheric(r=8, c=-0.031, d_next=lens.d_sensor.new_tensor(2.5), mat2=flint),
+        Spheric(r=8, c=-0.014, d_next=lens.d_sensor.new_tensor(61), mat2="air"),
+    ]
+    lens.refresh_optics()
+    return lens
+
+
+def _sphere_sag(c, r):
+    """Signed axial sag obtained from the center and the spherical radius."""
+    radius = 1 / c
+    return radius - math.copysign(math.sqrt(radius**2 - r**2), radius)
+
+
+@pytest.mark.parametrize(
+    "crown,flint,cte1,cte2", [("n-bk7", "f2", 7.1, 8.2), ("n-baf51", "sf6", 8.37, 8.1)]
+)
+def test_cemented_doublet_scales_each_face_once(singlet, crown, flint, cte1, cte2):
+    lens = _doublet(singlet, crown, flint)
+    model = ThermalModel()
+    reference = model.apply(lens, 20)
+    assert reference.efl == lens.efl
+    for temperature in (-20, 60):
+        hot = model.apply(lens, temperature)
+        for i, cte in enumerate((cte1, cte2, cte2)):
+            before, after = lens.surfaces[i], hot.surfaces[i]
+            s = 1 + cte * 1e-6 * (temperature - 20)
+            assert after.r == pytest.approx(before.r * s, abs=1e-12)
+            assert float(after.c) == pytest.approx(float(before.c) / s, abs=1e-14)
+            if i < 2:
+                assert float(after.d_next) == pytest.approx(
+                    float(before.d_next) * s, abs=1e-12
+                )
+                assert after.mat2.ior(0.55) != before.mat2.ior(0.55)
+        assert float(hot.d_sensor) == pytest.approx(68.5, abs=1e-12)
+    assert lens.surfaces[1].r == 8
+    cold, ref, hot = model.sweep(lens, [-20, 20, 60], refocus=True)
+    assert ref.focus_shift_mm == 0
+    assert cold.focus_shift_mm != hot.focus_shift_mm
+    assert 0 < hot.rms_mm < hot.fixed_rms_mm
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_cemented_triplet_with_shared_asphere(singlet, dtype):
+    lens = _doublet(singlet)
+    lens.surfaces[1] = Aspheric(
+        r=8,
+        c=-0.031,
+        k=-0.1,
+        ai=[1e-6, -3e-9],
+        d_next=lens.d_sensor.new_tensor(2.5),
+        mat2="f2",
+    )
+    lens.surfaces[2].mat2 = Material("sf6")
+    lens.surfaces[2].d_next.fill_(3)
+    lens.surfaces.append(
+        Spheric(r=8, c=-0.018, d_next=lens.d_sensor.new_tensor(40), mat2="air")
+    )
+    lens.astype(dtype)
+    lens.refresh_optics()
+    model = ThermalModel()
+    hot = model.apply(lens, 65)
+    original, shared = lens.surfaces[1], hot.surfaces[1]
+    s = 1 + 45 * 8.2e-6
+    x = torch.linspace(0.0, 7.0, 9, dtype=dtype)
+    torch.testing.assert_close(shared.sag(s * x, 0.0), s * original.sag(x, 0.0))
+    assert shared.ai4.item() == pytest.approx(1e-6 / s**3, abs=1e-12)
+    assert hot.surfaces[2].r == hot.surfaces[3].r == 8 * (1 + 45 * 8.1e-6)
+    assert float(hot.d_sensor) == pytest.approx(float(lens.d_sensor))
+    assert float(original.ai4) == pytest.approx(1e-6)
+
+
+def test_zemax_spacer_and_extrapolation_are_explicit(singlet, tmp_path):
+    lens = _doublet(singlet)
+    path = tmp_path / "mount.zmx"
+    path.write_text("ENVD 20 1 1\nSURF 3\n  TCED 24 0 0\n")
+    data = read_thermal(path)
+    assembly = Assembly.from_thermal_data(data, lens, gap_model="rim_moving")
+    with pytest.raises(ValueError, match="70"):
+        ThermalModel(assembly).apply(lens, 100)
+    model = ThermalModel(assembly, allow_extrapolation=True)
+    hot = model.apply(lens, 100)
+    glass = 1 + 8.2e-6 * 80
+    spacer = 1 + 24e-6 * 80
+    cold_edge = 61 - _sphere_sag(-0.014, 8)
+    for mode, radius in [("rim_moving", 8 * spacer), ("rim_clamped", 8 * glass)]:
+        assembly = Assembly.from_thermal_data(data, lens, gap_model=mode)
+        case = ThermalModel(assembly, allow_extrapolation=True).apply(lens, 100)
+        expected = cold_edge * spacer + _sphere_sag(-0.014 / glass, radius)
+        assert float(case.surfaces[2].d_next) == pytest.approx(expected, abs=1e-11)
+    assert float(case.d_sensor) > float(hot.d_sensor)
+    with pytest.raises(ValueError, match="100"):
+        model.apply(lens, 101)
+    with pytest.raises(TypeError):
+        ThermalModel(allow_extrapolation="yes")
+    path.write_text("ENVD 100 1 1\nSURF 3\n  TCED 24 0 0\n")
+    with pytest.raises(ValueError, match="reference"):
+        Assembly.from_thermal_data(read_thermal(path), lens)
+
+
+def test_rim_gap_between_two_curved_faces(singlet):
+    # The two glass radii and the intervening barrel expand independently.
+    lens = _doublet(singlet)
+    lens.surfaces[1].mat2 = Material("air")
+    lens.surfaces[1].d_next.fill_(4)
+    lens.surfaces[2].mat2 = Material("f2")
+    lens.surfaces[2].c.fill_(0.019)
+    lens.surfaces[2].d_next.fill_(3)
+    lens.surfaces.append(
+        Spheric(r=8, c=-0.018, d_next=lens.d_sensor.new_tensor(40), mat2="air")
+    )
+    assembly = Assembly(
+        mount_cte_ppm_k=None,
+        gap_cte_ppm_k=((1, 0.0), (3, 15.0)),
+        mechanical_radii_mm=((1, 7.0), (2, 6.0)),
+        gap_model="rim_moving",
+    )
+    hot = ThermalModel(assembly).apply(lens, 70)
+    left = 1 + 7.1e-6 * 50
+    right = 1 + 8.2e-6 * 50
+    expected = (
+        4
+        - _sphere_sag(-0.031, 7)
+        + _sphere_sag(0.019, 6)
+        + _sphere_sag(-0.031 / left, 7)
+        - _sphere_sag(0.019 / right, 6)
+    )
+    assert float(hot.surfaces[1].d_next) == pytest.approx(expected, abs=1e-11)
+    assert expected != 4
+    assert float(lens.surfaces[1].d_next) == 4
+
+
+def test_independent_final_gap_preserves_dummy_plane(singlet):
+    lens = _doublet(singlet)
+    lens.surfaces.append(Plane(4, lens.d_sensor.new_tensor(3e-8), "air"))
+    assembly = Assembly(mount_cte_ppm_k=None, gap_cte_ppm_k=((2, 17.0),))
+    hot = ThermalModel(assembly).apply(lens, 60)
+    assert hot.surfaces[-1].r == 4
+    assert float(hot.surfaces[-1].d_next) == 3e-8
+    assert float(hot.surfaces[-2].d_next) == pytest.approx(
+        61 * (1 + 17e-6 * 40), abs=1e-11
+    )
+
+
+def test_bad_spacer_geometry_is_rejected(singlet):
+    with pytest.raises(ValueError, match="unique"):
+        Assembly(gap_cte_ppm_k=((1, 10.0), (1, 15.0)))
+    with pytest.raises(ValueError, match="gap model"):
+        Assembly(gap_model="unknown")
+    with pytest.raises(ValueError, match="final gap"):
+        ThermalModel(Assembly(gap_cte_ppm_k=((1, 5.0),))).apply(singlet, 40)
+    with pytest.raises(ValueError, match="air spacing"):
+        ThermalModel(Assembly(gap_cte_ppm_k=((0, 5.0),))).apply(singlet, 40)
+    with pytest.raises(ValueError, match="scale"):
+        ThermalModel(Assembly(mount_cte_ppm_k=None, gap_cte_ppm_k=((1, -1e6),))).apply(
+            singlet, 40
+        )
+    with pytest.raises(ValueError, match="sag domain"):
+        ThermalModel(
+            Assembly(
+                mount_cte_ppm_k=None,
+                gap_model="rim_moving",
+                mechanical_radii_mm=((1, 42.0),),
+            )
+        ).apply(singlet, 50)
+    singlet.surfaces[1].pos_x.fill_(0.01)
+    with pytest.raises(ValueError, match="centered"):
+        ThermalModel(Assembly(mount_cte_ppm_k=None, gap_model="rim_clamped")).apply(
+            singlet, 40
+        )
