@@ -213,7 +213,8 @@ def tolerancing_monte_carlo(
         fov_points: Scored fractions of the nominal half-field angle in [0, 1].
             Defaults to 21 points. Repeats give that field extra weight.
         compensation: `fixed_sensor` holds the original global plane.
-            `refocus` shares the primary on-axis focus across all colors.
+            `refocus` shares the primary band's minimum-RMS on-axis
+            image plane across all colors.
         depth: Negative object coordinate in mm or positive infinity.
             Defaults to the lens object distance.
         seed: Default seed for both independent local random streams.

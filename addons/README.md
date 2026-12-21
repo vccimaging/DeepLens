@@ -25,7 +25,7 @@ print(report["metric_nominal"], report["sample_mean"], report["sample_std"])
 
 - `objective="mtf"` averages tangential and sagittal MTF over the requested fields. Supply `mtf_freq` in cycles/mm or `mtf_freq_nyquist` as a fraction of sensor Nyquist. The default is one quarter of Nyquist. The calculation combines complex OTFs across transmitted colors with the nominal F-number for diffraction. At finite object distances the general MTF chart can use working F-numbers.
 - `objective="rms"` averages the polychromatic RMS spot radius in µm. Each field uses one centroid across all transmitted wavelengths.
-- `fixed_sensor` keeps the nominal global sensor position. `refocus` uses one on-axis focus for all three colors, selected at the wavelength closest to the primary. A blocked focus fan uses the nominal focus.
+- `fixed_sensor` keeps the nominal global sensor position. `refocus` minimizes the on-axis RMS spot radius about its own centroid at the wavelength closest to the primary. All three colors share this plane. A blocked or parallel trial fan falls back to the nominal focus.
 - Fields are fractions of the nominal half-field angle. Repeated fields increase their weight in the mean. Opposite-side samples extend the signed MTF curves. Neither the additional mirrored samples nor an extra on-axis focus sample contributes to the mean.
 
 Set `threshold` to a minimum MTF or maximum RMS to obtain `yield_fraction`. The threshold is inclusive. The report also contains individual orientations and signed MTF curves with separate weakest-field statistics. To apply your own acceptance policy, use `return_samples=True` or supply a measurement callback. Use `plot_monte_carlo(report, path)` to draw a saved report that includes samples.

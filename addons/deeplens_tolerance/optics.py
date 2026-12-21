@@ -6,6 +6,7 @@ import torch
 
 from deeplens import Ray
 from deeplens.analysis.mtf import diffraction_mtf, geometric_otf
+from deeplens.config import EPSILON
 from deeplens.geometric_surface import (
     Aperture,
     Aspheric,
@@ -38,15 +39,31 @@ def _symmetric(lens):
 
 
 def _focus(ray, row, fallback):
-    """Mean axial intercept, excluding parallel rays which have no unique intercept."""
+    """Find the plane of minimum RMS radius about the fan's own centroid.
+
+    Each transverse hit varies linearly with z as intercept + z * slope.
+    Center both terms over the same valid rays so that a displaced image
+    does not pull the fitted focus toward the global optical axis.
+    """
     o, d = ray.o[row], ray.d[row]
-    slope2 = d[:, :2].square().sum(-1)
-    t = -(o[:, :2] * d[:, :2]).sum(-1) / slope2.masked_fill(slope2 == 0, 1)
-    z = o[:, 2] + t * d[:, 2]
-    usable = (ray.is_valid[row] > 0) & (slope2 > 0) & torch.isfinite(z) & (z > 0)
-    count = usable.sum()
-    mean = torch.where(usable, z, 0.0).sum() / count.clamp_min(1)
-    return torch.where(count > 0, mean, fallback)
+    valid = (ray.is_valid[row] > 0) & (d[:, 2].abs() > EPSILON)
+    valid &= torch.isfinite(o).all(-1) & torch.isfinite(d).all(-1)
+    count = valid.sum()
+    slope = d[:, :2] / torch.where(valid[:, None], d[:, 2:], 1.0)
+    intercept = o[:, :2] - o[:, 2:] * slope
+
+    def centered(values):
+        clean = torch.where(valid[:, None], values, 0.0)
+        mean = clean.sum(0) / count.clamp_min(1)
+        return torch.where(valid[:, None], clean - mean, 0.0)
+
+    ds = centered(slope)
+    spread = ds.square().sum()
+    # Identical oblique directions can leave a rounding residual in the mean.
+    scale = torch.where(valid[:, None], slope, 0.0).square().sum()
+    resolved = (count >= 2) & (spread > torch.finfo(ds.dtype).eps ** 2 * scale)
+    z = -(centered(intercept) * ds).sum() / torch.where(resolved, spread, 1.0)
+    return torch.where(resolved & torch.isfinite(z) & (z > 0), z, fallback)
 
 
 def _rms_um(xy, valid, radius):

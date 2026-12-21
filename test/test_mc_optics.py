@@ -6,7 +6,9 @@ import numpy as np
 import pytest
 import torch
 
-from addons.deeplens_tolerance.optics import OpticalBench
+from addons.deeplens_tolerance import SensorCompensator
+from addons.deeplens_tolerance.optics import OpticalBench, _focus
+from deeplens import Ray
 from deeplens.analysis.spot import spot_radii
 from deeplens.config import SPP_CALC, SPP_PSF
 
@@ -74,7 +76,7 @@ def test_shared_primary_focus_with_hidden_axis_and_repeated_fields(
     values, z, valid = bench.evaluate(lens)
     assert bench.fractions == [0.5, 1.0]
     assert bench.scored == [0, 1, 0]
-    torch.testing.assert_close(z, lens.calc_sensor_plane(depth))
+    torch.testing.assert_close(z, _minimum_from_defocus_scan(lens, depth))
     assert float(z) != pytest.approx(nominal_z)
     assert lens.d_sensor.item() == nominal_z
     # Compare with independent, per-color traces on the same physical sensor.
@@ -128,3 +130,61 @@ def test_asymmetric_fields_and_lost_mtf(sample_singlet_lens):
     trial, _, fraction = bench.evaluate(lens)
     assert fraction.count_nonzero() == trial.count_nonzero() == 0
     torch.testing.assert_close(bench.heights, heights)
+
+
+def _minimum_from_defocus_scan(lens, depth):
+    """Fit a parabola to squared spot radii at three physical sensor positions."""
+    launch = lens.sample_from_fov(0.0, 0.0, depth=depth, num_rays=SPP_CALC)
+    traced, _ = lens.trace(launch)
+    z = lens.d_sensor
+
+    def variance(plane):
+        rays = traced.clone().prop_to(plane)
+        xy = rays.o[rays.is_valid.bool(), :2]
+        return xy.var(0, correction=0).sum()
+
+    left, center, right = variance(z - 1), variance(z), variance(z + 1)
+    return z + (left - right) / (2 * (left + right - 2 * center))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_laterally_displaced_focus_with_nearly_axial_ray(dtype):
+    # All five rays meet 50 µm off axis. The first crosses the global axis
+    # thousands of millimeters beyond the actual focus.
+    origin = torch.tensor(
+        [[[0.0501, 0, 0], [5, 0, 0], [-5, 0, 0], [0, 5, 0], [0, -5, 0]]],
+        dtype=dtype,
+    )
+    focus = origin.new_tensor([0.05, 0.0, 50.0])
+    ray = Ray(origin, focus - origin, 0.55)
+    fallback = origin.new_tensor(41.0)
+    torch.testing.assert_close(_focus(ray, 0, fallback), focus[2])
+    ray.prop_to(46.0)
+    torch.testing.assert_close(_focus(ray, 0, fallback), focus[2])
+
+
+def test_decentered_refocus_matches_physical_spot_minimum(sample_singlet_lens):
+    lens = sample_singlet_lens.astype(torch.float64)
+    lens.pupil_sampling = "uniform"
+    bench = _bench(lens, compensation="refocus")
+    bench.evaluate(lens)
+    trial = lens.clone()
+    for face in trial.surfaces:
+        face.pos_x.add_(0.001)
+    expected = _minimum_from_defocus_scan(trial, math.inf)
+    _, sensor, _ = bench.evaluate(trial)
+    torch.testing.assert_close(sensor, expected)
+    SensorCompensator(limit_mm=2.0).apply(trial)
+    torch.testing.assert_close(trial.d_sensor, expected)
+
+
+@pytest.mark.parametrize("count", [0, 1, 5])
+def test_parallel_or_insufficient_focus_fan_uses_fallback(count):
+    o = torch.zeros((1, 5, 3), dtype=torch.float64)
+    o[0, :, 0] = torch.arange(5)
+    d = o.new_tensor([-0.1, 0, 1]).expand_as(o)
+    ray = Ray(o, d, 0.55)
+    ray.is_valid[0, count:] = 0
+    ray.o[0, count:] = torch.nan
+    fallback = o.new_tensor(17.0)
+    assert _focus(ray, 0, fallback) == fallback
