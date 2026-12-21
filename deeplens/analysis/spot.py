@@ -20,7 +20,7 @@ from ..config import (
 from ..light import Ray
 from ..projection import object_slopes
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("deeplens.geolens_pkg.eval")
 
 
 @torch.no_grad()
