@@ -24,8 +24,8 @@ stopped down to ``APERTURE_MM`` via ``point_wave(valid_r=...)`` -- keeping every
 surface well-sampled while still resolving the Airy spot and the DOE's blur.
 
 Run from the repository root:
-    python -m scripts.4f_system      # default device (CUDA on the GPU machine)
-    python -m scripts.4f_system cpu  # force CPU (local smoke test)
+    python -m examples.4f_system      # default device (CUDA on the GPU machine)
+    python -m examples.4f_system cpu  # force CPU (local smoke test)
 """
 
 import os

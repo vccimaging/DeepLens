@@ -119,10 +119,9 @@ class Phase(DeepObj):
 
     def _cache_rotation_matrices(self):
         """Pre-compute local/global rotation matrices for a static orientation."""
-        needs_rotation = (
-            torch.abs(torch.dot(self.vec_local, self.vec_global) - 1.0) > EPSILON
-        )
-        if needs_rotation:
+        # A small tilt can have a nonzero transverse component even when
+        # the float32 dot product with the optical axis rounds to one.
+        if not torch.equal(self.vec_local, self.vec_global):
             self._R_to_local = self._get_rotation_matrix(
                 self.vec_local, self.vec_global
             )
@@ -348,9 +347,6 @@ class Phase(DeepObj):
         vec_to = F.normalize(vec_to.to(self.device), p=2, dim=-1)
 
         dot_product = torch.dot(vec_from, vec_to)
-        if torch.abs(dot_product - 1.0) < EPSILON:
-            return torch.eye(3, device=self.device, dtype=vec_from.dtype)
-
         if torch.abs(dot_product + 1.0) < EPSILON:
             if torch.abs(vec_from[0]) < 0.9:
                 perpendicular = torch.tensor(

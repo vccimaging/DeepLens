@@ -361,12 +361,23 @@ class GeoLens(
             - Lens design constraints (edge/center thickness bounds, etc.)
 
         Note:
-            This method should be called after any changes to the lens geometry.
+            Use `refresh_optics()` for a trial that must retain its original limits.
         """
+        self.refresh_optics()
+        self.init_constraints()
+
+    def refresh_optics(self):
+        """Refresh surface poses and derived optics, preserving design limits.
+
+        Call this on an independent prescription after changing its geometry
+        or materials. Use `post_computation()` when loading a design that also
+        needs its constraint presets initialized.
+        """
+        for surface in self.surfaces:
+            surface._cache_rotation_matrices()
         self.calc_foclen()
         self.calc_pupil()
         self.calc_fov()
-        self.init_constraints()
 
     def __call__(self, ray):
         """Trace rays through the lens system (callable shorthand for `trace`).
