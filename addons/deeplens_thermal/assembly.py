@@ -276,14 +276,38 @@ class Assembly:
         if any(i >= len(faces) for i, _ in self.mechanical_radii_mm):
             raise ValueError("Mechanical radius index outside the lens.")
 
-    def _air_gaps(self, faces, scales, solids, delta):
-        """Measure spacers on the original profiles before scaling any face."""
+    def _spacers(self, faces, solids):
+        """Resolve the expansion coefficient and contact model for each free gap."""
         overrides = dict(self.gap_cte_ppm_k)
-        radii = dict(self.mechanical_radii_mm)
-        gaps = {}
         groups = self._group_gaps(faces, solids)
         independent = self.mount_cte_ppm_k is None and self.sensor_mount is None
         end = len(faces) if independent else len(faces) - 1
+        for i in range(end):
+            if i in solids:
+                continue
+            group = groups.get(i)
+            cte = group.cte_ppm_k if group else overrides.get(i, self.spacer_cte_ppm_k)
+            mode = group.seat if group and group.seat != "stacked" else self.gap_model
+            yield i, cte, mode
+
+    def _rim_contact_surfaces(self, faces):
+        """Identify the surfaces whose alignment the mechanical model relies on."""
+        self._check_indices(faces)
+        solids = {i for i, face in enumerate(faces) if face.mat2.name != "air"}
+        contacts = set()
+        for i, _, mode in self._spacers(faces, solids):
+            if mode in ("rim_moving", "rim_clamped"):
+                contacts.add(i)
+                if i + 1 < len(faces):
+                    contacts.add(i + 1)
+        if self.sensor_mount and self.sensor_mount.anchor_contact == "rim":
+            contacts.add(self.sensor_mount.anchor_surface)
+        return contacts
+
+    def _air_gaps(self, faces, scales, solids, delta):
+        """Measure spacers on the original profiles before scaling any face."""
+        radii = dict(self.mechanical_radii_mm)
+        gaps = {}
 
         def contact(j, scale):
             if j == len(faces):
@@ -296,17 +320,13 @@ class Assembly:
                 clamp=self.gap_model == "rim_clamped",
             )
 
-        for i in range(end):
-            if i in solids:
-                continue
-            group = groups.get(i)
-            cte = group.cte_ppm_k if group else overrides.get(i, self.spacer_cte_ppm_k)
+        for i, cte, mode in self._spacers(faces, solids):
             scale = _scale(cte, delta)
-            if group and group.seat != "stacked":
-                gaps[i] = _datum_gap(faces, solids, i, scale, group.seat)
+            if mode in ("front_datum", "rear_datum"):
+                gaps[i] = _datum_gap(faces, solids, i, scale, mode)
                 continue
             gap = float(faces[i].d_next)
-            if self.gap_model == "vertex":
+            if mode == "vertex":
                 gaps[i] = gap * scale
                 continue
 

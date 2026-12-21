@@ -6,14 +6,23 @@ import numpy as np
 import pytest
 import torch
 
-from addons.deeplens_thermal import ThermalModel, run_thermal_monte_carlo
+from addons.deeplens_thermal import (
+    Assembly,
+    BarrelGroup,
+    SensorMount,
+    ThermalModel,
+    run_thermal_monte_carlo,
+)
 from addons.deeplens_tolerance import (
     TOLERANCE_DEFAULTS,
+    SensorCompensator,
     Tolerance,
     perturb,
     sample_errors,
 )
+from addons.deeplens_tolerance.manufacturing import ManufacturingPlan
 from deeplens import GeoLens
+from deeplens.geometric_surface import Spheric
 
 
 @pytest.fixture
@@ -134,3 +143,132 @@ def test_manufacturing_plan_and_factory_compensation_only_once(lens):
 def test_bad_study_options(lens, values):
     with pytest.raises(ValueError):
         run_thermal_monte_carlo(lens, [], **(OPTIONS | values))
+
+
+@pytest.mark.parametrize("parameter, limit", [("mat2_n_tole", 0.0002), ("r_tole", 1.0)])
+def test_factory_compensation_replays_the_actual_manufactured_pupil(
+    lens, parameter, limit
+):
+    params = dict.fromkeys(TOLERANCE_DEFAULTS, 0.0)
+    params[parameter] = limit
+    comp = SensorCompensator(1.0)
+    opts = dict(
+        temperatures_c=[20],
+        relative_fov=[0, 0.6],
+        freq_lpmm=20,
+        min_mtf=0.138,
+        trials=2,
+        seed=42,
+        spp=256,
+        tolerance_params=params,
+        compensator=comp,
+    )
+    assert lens.pupil_sampling == "random"
+    state = torch.get_rng_state()
+    first = run_thermal_monte_carlo(lens, **opts)
+    second = run_thermal_monte_carlo(lens, **opts)
+    assert torch.equal(state, torch.get_rng_state())
+    assert lens.pupil_sampling == "random"
+    assert first.errors == second.errors
+    assert first.passed.tolist() == second.passed.tolist()
+    np.testing.assert_array_equal(first.sensor_shift_mm, second.sensor_shift_mm)
+    np.testing.assert_array_equal(first.minimum_mtf, second.minimum_mtf)
+
+    plan = ManufacturingPlan(lens, params)
+    for index, errors in enumerate(first.errors):
+        unit = plan.apply(errors)
+        unit.pupil_sampling = "uniform"
+        unit.refresh_optics()
+        shift = comp.apply(unit)
+        assert first.sensor_shift_mm[index] == pytest.approx(shift, abs=1e-10)
+        assert abs(shift) < comp.limit_mm
+        fields = first.nominal[0].fov_deg / math.degrees(unit.rfov)
+        data = unit.mtf_polychromatic(
+            relative_fov_list=fields, depth=math.inf, freq=[20], spp=256
+        )
+        np.testing.assert_allclose(
+            first.minimum_mtf[index, 0], [data["tan"].min(), data["sag"].min()]
+        )
+
+
+@pytest.mark.parametrize("mode", ["rim_moving", "rim_clamped"])
+def test_rim_preflight_before_sampling(lens, mode, monkeypatch):
+    model = ThermalModel(Assembly(gap_model=mode, mount_cte_ppm_k=None))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Incompatible study started sampling or tracing")
+
+    monkeypatch.setattr(ManufacturingPlan, "sample", unexpected)
+    monkeypatch.setattr(GeoLens, "sample_from_fov", unexpected)
+    for params in [
+        {},
+        {
+            **dict.fromkeys(TOLERANCE_DEFAULTS, 0.0),
+            "elements": [{"surface": 0, "element_tilt_tole": 1.0}],
+        },
+        {
+            **dict.fromkeys(TOLERANCE_DEFAULTS, 0.0),
+            "elements": [{"surface": 0, "decenter_tole": 0.001}],
+        },
+    ]:
+        with pytest.raises(ValueError, match="rim contact.*1"):
+            run_thermal_monte_carlo(
+                lens, model=model, tolerance_params=params, **OPTIONS
+            )
+    for spec in [
+        Tolerance((0, 1), "decenter_y_mm", 0.001),
+        Tolerance(1, "tilt_x_arcmin", 1.0),
+    ]:
+        with pytest.raises(ValueError, match="rim contact.*1"):
+            run_thermal_monte_carlo(lens, [spec], model=model, **OPTIONS)
+
+
+def test_rim_sensor_anchor_and_unaffected_surfaces(lens):
+    assembly = Assembly.from_groups([], sensor_mount=SensorMount(10, 0, "rim"))
+    config = OPTIONS | dict(
+        model=ThermalModel(assembly), temperatures_c=[35], trials=1, min_mtf=0.0
+    )
+    with pytest.raises(ValueError, match="rim contact.*0"):
+        run_thermal_monte_carlo(lens, [Tolerance(0, "decenter_x_mm", 0.001)], **config)
+    allowed = [
+        Tolerance(0, "tilt_y_arcmin", 0.0),
+        Tolerance(1, "decenter_x_mm", 0.001),
+        Tolerance(0, "d_next_mm", 0.002),
+    ]
+    assert run_thermal_monte_carlo(lens, allowed, **config).passed.all()
+    centered = dict(
+        decenter_tole=0, tilt_tole=0, element_decenter_tole=0, element_tilt_tole=0
+    )
+    assert run_thermal_monte_carlo(
+        lens, tolerance_params={"elements": [{"surface": 0, **centered}]}, **config
+    ).passed.all()
+
+
+def test_contact_on_both_sides_of_spacer_but_not_datum_gap(lens):
+    lens.surfaces[1].d_next.fill_(2.0)
+    lens.surfaces.extend(
+        [
+            Spheric(c=0.01, r=4.0, d_next=lens.d_sensor.new_tensor(3.0), mat2="n-bk7"),
+            Spheric(c=-0.01, r=4.0, d_next=lens.d_sensor.new_tensor(25.0), mat2="air"),
+        ]
+    )
+    lens.refresh_optics()
+    options = OPTIONS | dict(
+        temperatures_c=[30], trials=1, min_mtf=0.0, relative_fov=[0.0]
+    )
+    for i in (1, 2):
+        spec = Tolerance(i, "tilt_y_arcmin", 0.1)
+        with pytest.raises(ValueError, match=f"rim contact.*{i}"):
+            run_thermal_monte_carlo(
+                lens,
+                [spec],
+                model=ThermalModel(Assembly(gap_model="rim_clamped")),
+                **options,
+            )
+        datum = Assembly(
+            gap_model="rim_clamped",
+            barrel_groups=(BarrelGroup(0, 3, 15, "front_datum"),),
+        )
+        assert run_thermal_monte_carlo(
+            lens, [spec], model=ThermalModel(datum), **options
+        ).passed.all()

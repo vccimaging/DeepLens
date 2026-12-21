@@ -71,6 +71,9 @@ def run_thermal_monte_carlo(
     limit dictionary used by tolerancing_monte_carlo. A factory compensator,
     if supplied, adjusts a unit once at the reference state. Every subsequent
     sensor position follows the thermal assembly. No temperature is resampled.
+
+    Raises:
+        ValueError: A nonzero tilt or decenter tolerance acts on a rim contact.
     """
     from addons.deeplens_tolerance import perturb, sample_errors
     from addons.deeplens_tolerance.manufacturing import ManufacturingPlan
@@ -88,21 +91,17 @@ def run_thermal_monte_carlo(
     if not 0 <= threshold <= 1:
         raise ValueError("The MTF limit must be in [0,1].")
     temperatures = _temperatures(temperatures_c)
-    grid = _MTFGrid(
-        lens,
-        freq_lpmm=freq_lpmm,
-        relative_fov=relative_fov,
-        wavelengths_um=wavelengths_um,
-        weights=weights,
-        spp=spp,
-        method=method,
-    )
-    if (grid.freq <= 0).any():
-        raise ValueError("Yield requires positive spatial frequencies.")
+    contacts = model.assembly._rim_contact_surfaces(lens.surfaces)
     if tolerances is not None:
         specs = tuple(tolerances)
         if any(i >= len(lens.surfaces) for spec in specs for i in spec.indices):
             raise ValueError("Tolerance surface index outside the lens.")
+        moving = {
+            i
+            for spec in specs
+            if spec.sigma > 0 and spec.parameter.startswith(("decenter_", "tilt_"))
+            for i in spec.indices
+        }
         known = list(_overlap_pairs(lens))
         if allow_nominal_overlaps:
             raise ValueError(
@@ -114,14 +113,37 @@ def run_thermal_monte_carlo(
             return perturb(lens, specs, errors)
     else:
         plan = ManufacturingPlan(lens, tolerance_params)
+        moving = {
+            i
+            for indices, name, limit in plan.terms
+            if limit and name.removeprefix("element_") in ("dx", "dy", "tx", "ty")
+            for i in indices
+        }
         known = plan.nominal_overlaps
         rng = np.random.default_rng(seed)
         draws = (plan.sample(rng) for _ in range(trials))
         manufacture = plan.apply
+    if incompatible := contacts & moving:
+        raise ValueError(
+            f"Tilt or decenter is unsupported at rim contact surfaces {sorted(incompatible)} "
+            "(zero-based). Disable these motions or select compatible mounting constraints."
+        )
     if known and not allow_nominal_overlaps:
         raise ValueError(
             f"Nominal surface overlaps require mechanical review: {known}."
         )
+
+    grid = _MTFGrid(
+        lens,
+        freq_lpmm=freq_lpmm,
+        relative_fov=relative_fov,
+        wavelengths_um=wavelengths_um,
+        weights=weights,
+        spp=spp,
+        method=method,
+    )
+    if (grid.freq <= 0).any():
+        raise ValueError("Yield requires positive spatial frequencies.")
 
     def measure(unit, temperature):
         case = model.apply(unit, temperature)
@@ -138,6 +160,11 @@ def run_thermal_monte_carlo(
         try:
             unit = manufacture(errors)
             if compensator is not None:
+                if tolerance_params is not None:
+                    # ManufacturingPlan retains the nominal launch geometry for
+                    # its own bench. A compensator samples the manufactured pupil.
+                    unit.pupil_sampling = "uniform"
+                    unit.refresh_optics()
                 shifts[j] = finite(compensator.apply(unit), "Sensor adjustment")
         except (ValueError, NotImplementedError) as exc:
             failures.append((str(exc),) * len(temperatures))
