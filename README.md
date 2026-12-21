@@ -35,6 +35,8 @@ Commercial optical design software (Zemax, Code V, etc.) is built for a human de
 
 See the [GeoLens design guide](deeplens/geolens_pkg/README.md) for spectral designs, pupil sampling, off-axis diffraction, MTF and expanded Levenberg-Marquardt optimization.
 
+The [Monte Carlo tolerance add-on](addons/README.md) evaluates manufacturing errors against optical measurements or custom acceptance limits.
+
 ## Applications
 
 #### 1. Lens Analysis and Image Simulation
