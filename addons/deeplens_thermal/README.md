@@ -35,7 +35,44 @@ The sweep traces an on-axis object at infinity at the lens's primary wavelength.
 
 A positive adjustment moves the sensor farther from the first vertex. A lens with residual defocus at 20 °C can have zero focus shift and a nonzero adjustment. To reproduce the refocused 60 °C case above, run `hot.d_sensor += results[-1].adjustment_mm` and `hot.refresh_optics()` before further analysis. Travel is unconstrained.
 
-## Combine manufacturing and temperature
+## MTF over image height
+
+```python
+curves = model.sweep_mtf(
+    lens, [-10, 20, 60],
+    freq_lpmm=[10, 25],
+    relative_fov=[0, 0.5, 0.9],
+    spp=2048,
+)
+for row in curves:
+    print(row.temperature_c, row.image_height_mm, row.tan, row.sag)
+    print(row.field_valid, row.on_sensor)
+```
+
+The input fields are fractions of the reference half-field. Their physical angles and nominal primary-wavelength centroid radii stay fixed for every case. `actual_height_mm` tracks where those centroids land as the lens changes. `on_sensor` compares them to the sensor image-circle radius. A full-field centroid can lie just outside that radius even at reference temperature because the nominal field estimate uses a different sampling density.
+
+`tan` and `sag` are arrays indexed by field and frequency in cycles/mm. A lost positive-weight color, nonfinite result or poor pupil fit invalidates the field and returns NaN for both orientations. A measurable MTF can still fall outside the sensor. Check both masks. The default is the core geometric polychromatic MTF at infinity. Specify `wavelengths_um`, `weights` and `method="diffraction"` to change the spectrum and use the pupil-based fit. Use a dense pupil for diffraction. `refocus=True` moves the sensor to the primary best focus separately at each temperature.
+
+## Manufacturing yield across temperatures
+
+```python
+from addons.deeplens_thermal import run_thermal_monte_carlo
+from addons.deeplens_tolerance import Tolerance
+
+study = run_thermal_monte_carlo(
+    lens, [Tolerance(0, "d_next_mm", sigma=0.002)],
+    model=model, temperatures_c=[0, 20, 50],
+    freq_lpmm=[10, 25], relative_fov=[0, 0.5, 0.85],
+    min_mtf=0.1, trials=8, seed=42,
+)
+print(study.yield_by_temperature, study.yield_fraction)
+```
+
+Supply either explicit tolerances or `tolerance_params` using the [manufacturing limit dictionary](../README.md). Each unit receives a single error draw and, optionally, one factory adjustment by `compensator` at the reference state. All temperatures use that same unit, the same field directions and the same inclusive MTF floor. Every requested field, frequency, temperature and orientation must pass. Invalid cases remain in the denominator. `minimum_mtf[unit, temperature]` gives the tangential and sagittal minima. `failures`, `passed`, `errors` and `sensor_shift_mm` retain trial diagnostics.
+
+By default a centroid outside the image circle fails the unit. Set `require_on_sensor=False` only for an optical-plane study. Known nominal surface overlaps require separate mechanical review. With the dictionary interface, `allow_nominal_overlaps=True` explicitly accepts those pairs for optical comparisons and lists them in `nominal_overlaps`. Clearance screening cannot certify mechanical fit, especially for tilted elements. The rim model requires centered circular contacts, so use compatible manufacturing limits.
+
+### Apply a single error
 
 Create a manufacturing trial first. Pass that trial to `apply` or `sweep` for every temperature, keeping any optical acceptance limits fixed across trials.
 
@@ -77,6 +114,43 @@ Python overrides are pairs of a **zero-based surface index** and a value. The ex
 
 The rim modes assume centered, untilted circular surfaces. Each end of the spacer starts at its own surface's mechanical radius. Supply `mechanical_radii_mm=((index, radius_mm), ...)` when the physical radii differ from the clear radii. The sensor is flat. Even a spacer with zero CTE can change the vertex gap as the contacting surfaces change shape. See the [OpticStudio edge thickness model](https://ansyshelp.ansys.com/public/Views/Secured/Zemax/v251/en/OpticStudio_User_Guide/OpticStudio_Help/topics/Thickness_THIC_Values.html).
 
+### Barrel seats and sensor mounts
+
+```python
+from addons.deeplens_thermal import BarrelGroup, SensorMount
+
+housing = Assembly.from_groups(
+    [BarrelGroup(1, 6, 23, "front_datum"), BarrelGroup(7, 12, 11, "rear_datum")],
+    spacer_cte_ppm_k=15,
+    sensor_mount=SensorMount(16, anchor_surface=6),
+)
+```
+
+The example indices refer to the bundled 68° cellphone lens and the CTEs are illustrative. Each group spans complete elements in an inclusive zero-based range. Ordered groups cannot overlap or split cemented elements. `stacked` applies the group CTE to its internal spacers. `front_datum` and `rear_datum` set the pitch between corresponding vertices of adjacent elements, so glass expansion changes the intervening air gap. Spacings between groups use the ordinary gap settings.
+
+A sensor mount expands the distance from its chosen vertex or rim and follows that anchor as the upstream stack moves. Use `anchor_contact="rim"` for a rim seat. When gaps use vertex spacing, only the selected rim anchor accepts a mechanical radius. The sensor mount replaces the overall mount coefficient and controls the final gap. Conflicting constraints and negative spacings raise errors.
+
+### Optical plastics and measured grades
+
+`get_thermal_material("okp4")` returns the active material's CTE, thermal coefficients and source. The add-on uses validated 20 °C records from PLASTIC2022 and selected MISC plastics, including COC and polycarbonate. It rejects incomplete records and incompatible reference temperatures.
+
+The bundled PMMA entry contains placeholder thermal coefficients. Its default is a **generic estimate** of 70 ppm/K and a relative index slope of −1.2 × 10⁻⁴/K from [Kasarov, Kasarova and Sultanova, Table 2](https://bcc.bas.bg/BCC_Volumes/Volume_54_Special_B1_2022/bcc-54-b1-kasarov-58-63-0466.pdf#page=3). A warning flags this approximation. Applying the d-line slope to all wavelengths and outside 0–50 °C is an extrapolation. Verify a particular grade before using the predictions for acceptance.
+
+Supply a mapping in `Assembly(material_overrides=...)` keyed by material name. Each value is a `ThermalMaterialData` with `cte_ppm_k`, `source`, and exactly one of `dn_dt` (relative index slope at 1 atm) or `td` (seven AGF terms referenced to 20 °C). Overrides retain the nominal dispersion curve and sampled melt deviations.
+
+### Recover a reference saved at another temperature
+
+```python
+from addons.deeplens_thermal import load_zmx_reference
+
+reference = load_zmx_reference("lens.zmx", gap_model="rim_moving")
+model = ThermalModel(reference.assembly, allow_extrapolation=True)
+hot = model.apply(reference.lens, 100)
+print(reference.source_config, reference.reference_config)
+```
+
+The loader creates a new float64 reference lens. `reference.data` retains the original environment. For a hot sequential MM prescription it requires a unique stored 20 °C, 1 atm configuration, identifies the active configuration by matching the header and checks the active geometry before restoring the nominal curvatures, thicknesses and semi-diameters. The supported recovery subset uses circular standard surfaces, fixed glass identities and explicit stored numeric values. Unknown configuration operands, changes of glass, ambiguous environments and missing or stale dimensions raise errors. No vendor solve runs. A simple reference prescription needs no configuration table.
+
 ### Use thermal spacings from a Zemax prescription
 
 ```python
@@ -100,7 +174,7 @@ The factory maps one-based `TCED` records to the corresponding air spacings and 
 ## Model and limits
 
 - By default, use a uniform temperature from −30 to 70 °C and absolute dry-air pressure in atm. Zero pressure models vacuum. Pressure changes refractive index only. Wavelengths in system air must be within 0.365–1.014 µm and map into the glass's dispersion range.
-- Supported elements have plane, spherical or even-aspheric faces. Separate aperture stops are supported. The bundled SCHOTT and CDGM glasses must have valid expansion and thermal index data at the reference temperature. Unsupported glasses and missing coefficients raise errors.
+- Supported elements have plane, spherical or even-aspheric faces. Separate aperture stops are supported. Catalog materials require valid expansion and thermal index data or a specified material model. Unsupported glasses and missing coefficients raise errors.
 - The first vertex stays fixed. The last air gap must stay positive. The spacer and mount coefficients default to zero and use ppm/K.
 - Lateral alignment, tilt, stop openings and sensor dimensions stay fixed. This model omits stress, temperature gradients and elastic deformation. Check edge clearances and available sensor travel separately.
 

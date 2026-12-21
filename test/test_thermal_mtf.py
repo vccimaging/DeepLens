@@ -109,3 +109,22 @@ def test_incomplete_color_or_fit_marks_both_orientations_invalid(lens, monkeypat
 def test_bad_grid(lens, args):
     with pytest.raises((TypeError, ValueError)):
         ThermalModel().sweep_mtf(lens, [20], **({"freq_lpmm": [10]} | args))
+
+
+@pytest.mark.parametrize("temp", [20, 45])
+def test_custom_active_wavelengths_follow_the_same_thermal_limits(lens, temp):
+    from addons.deeplens_thermal import run_thermal_monte_carlo
+
+    options = dict(
+        temperatures_c=[temp], freq_lpmm=10, wavelengths_um=[0.55, 1.10], spp=128
+    )
+    with pytest.raises(ValueError, match="wavelength"):
+        ThermalModel().sweep_mtf(lens, **options)
+    with pytest.raises(ValueError, match="wavelength"):
+        run_thermal_monte_carlo(lens, [], min_mtf=0.1, trials=1, seed=42, **options)
+    row = ThermalModel().sweep_mtf(lens, weights=[1, 0], **options)[0]
+    assert row.active_wavelength_count == 1 and row.all_valid
+    lens.surfaces[0].mat2.wvln_range = (0.45, 0.7)
+    options["wavelengths_um"] = [0.8]
+    with pytest.raises(ValueError, match="cover"):
+        ThermalModel().sweep_mtf(lens, **options)

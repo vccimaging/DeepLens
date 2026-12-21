@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from .environment import finite
+from .environment import MAX_WAVE_UM, MIN_WAVE_UM, finite
 
 
 @dataclass(frozen=True)
@@ -106,7 +106,15 @@ class _MTFGrid:
             )
         self.spp = spp
         self.method = method
-        self.active = int((self.weights > 0).sum())
+        self.active_waves = self.waves[self.weights > 0]
+        if np.any(
+            (self.active_waves < MIN_WAVE_UM) | (self.active_waves > MAX_WAVE_UM)
+        ):
+            raise ValueError(
+                f"Active thermal wavelengths must be within [{MIN_WAVE_UM}, {MAX_WAVE_UM}] µm."
+            )
+        lens._check_material_wavelengths(self.active_waves)
+        self.active = len(self.active_waves)
         half = math.degrees(float(lens.rfov))
         if not 0 < half < 90:
             raise ValueError("The reference has no usable field of view.")
@@ -116,6 +124,7 @@ class _MTFGrid:
 
     @torch.no_grad()
     def measure(self, case, temperature, adjustment):
+        case._check_material_wavelengths(self.active_waves)
         half = math.degrees(float(case.rfov))
         if not 0 < half < 90 or not math.isfinite(case.fnum) or case.fnum <= 0:
             raise ValueError("Unmeasurable thermal field or F-number.")

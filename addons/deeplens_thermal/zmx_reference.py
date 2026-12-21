@@ -12,7 +12,7 @@ from deeplens.geometric_surface import Aperture, Plane, Spheric
 
 from .assembly import Assembly
 from .environment import REFERENCE_C
-from .io import ThermalData, _read
+from .io import _FIXED, ThermalData, _read
 
 
 @dataclass(frozen=True)
@@ -46,9 +46,11 @@ def _geometry(data, lens):
     for line in data.native_records:
         key, *args = line.split()
         key = key.upper()
-        if key == "GTCE" and args and all(float(v) == 0 for v in args[1:]):
+        if key == "GTCE" and len(args) > 1 and all(float(v) == 0 for v in args[1:]):
             continue
         if key in ("TEMP", "PRES"):
+            if args[3:] and tuple(map(float, args[3:])) != _FIXED:
+                raise ValueError(f"Only fixed {key} environments can be reconstructed.")
             identifier = (key, int(args[1]))
             if identifier in environments or table or int(args[0]) != 0:
                 raise ValueError(
@@ -86,8 +88,8 @@ def _geometry(data, lens):
     return table
 
 
-def _restore(lens, data, active, reference):
-    table = _geometry(data, lens)
+def _restore(lens, table, active, reference):
+    """Check the selected body even if it already claims to be nominal."""
     for i, face in enumerate(lens.surfaces, 1):
         if face.is_square or type(face) not in (Spheric, Plane, Aperture):
             raise ValueError(
@@ -97,7 +99,14 @@ def _restore(lens, data, active, reference):
             values = table.get((key, i))
             if values is None:
                 # A plane in air may carry only its axial spacing.
-                if key == "THIC" or isinstance(face, Spheric):
+                glass_boundary = face.mat2.name != "air" or (
+                    i > 1 and lens.surfaces[i - 2].mat2.name != "air"
+                )
+                if (
+                    key == "THIC"
+                    or isinstance(face, Spheric)
+                    or (key == "SDIA" and glass_boundary)
+                ):
                     raise ValueError(f"Missing {key} at surface {i}.")
                 continue
             if key == "CRVT" and not hasattr(face, "c"):
@@ -119,6 +128,8 @@ def _restore(lens, data, active, reference):
                 and (face.mat2.name != "air" or i == len(lens.surfaces))
             ):
                 raise ValueError(f"Invalid reference thickness on surface {i}.")
+            if active == reference:
+                continue  # Preserve full body precision after checking rounded operands.
             if key == "SDIA":
                 face.r = value
             else:
@@ -151,7 +162,7 @@ def load_zmx_reference(
         raise ValueError("Expected consecutive SURF numbers from object to image.")
     hot = (data.temperature_c, data.pressure_atm) != (REFERENCE_C, 1.0)
     active = reference = None
-    if hot or data.configs:
+    if hot or data.configs or data.config_count not in (None, 1):
         if data.config_count != len(data.configs):
             raise ValueError("Incomplete Zemax environment table.")
         reference = _configuration(data, REFERENCE_C, 1.0)
@@ -169,8 +180,11 @@ def load_zmx_reference(
         lens.read_lens_zmx(str(snapshot))
     if len(lens.surfaces) != len(surfaces) - 2:
         raise ValueError("Zemax and DeepLens surface indices disagree.")
-    if hot:
-        _restore(lens, data, active, reference)
+    table = _geometry(data, lens)
+    if table and reference is None:
+        raise ValueError("Missing configuration environment for stored geometry.")
+    if hot or table:
+        _restore(lens, table, active, reference)
     lens.post_computation()
     nominal = replace(data, temperature_c=REFERENCE_C, pressure_atm=1.0)
     assembly = Assembly.from_thermal_data(

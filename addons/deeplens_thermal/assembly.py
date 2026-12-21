@@ -167,12 +167,14 @@ class Assembly:
             "mechanical_radii_mm",
             _pairs(self.mechanical_radii_mm, "Mechanical radius"),
         )
-        if (
-            self.mechanical_radii_mm
-            and self.gap_model == "vertex"
-            and not (self.sensor_mount and self.sensor_mount.anchor_contact == "rim")
-        ):
-            raise ValueError("Mechanical radii require a rim contact model.")
+        if self.gap_model == "vertex" and self.mechanical_radii_mm:
+            mount = self.sensor_mount
+            if mount is None or mount.anchor_contact != "rim":
+                raise ValueError("Mechanical radii require a rim contact model.")
+            if any(i != mount.anchor_surface for i, _ in self.mechanical_radii_mm):
+                raise ValueError(
+                    "Vertex gaps accept a radius only at the sensor rim anchor."
+                )
         if any(r < 0 for _, r in self.mechanical_radii_mm):
             raise ValueError("Mechanical radii must be nonnegative.")
 

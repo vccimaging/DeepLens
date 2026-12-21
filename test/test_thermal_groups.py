@@ -85,6 +85,20 @@ def test_rim_sensor_anchor_includes_sag(train):
     assert float(hot.d_sensor) == pytest.approx(expected, abs=1e-11)
 
 
+def test_vertex_gaps_accept_only_the_sensor_contact_radius(train):
+    mount = SensorMount(20, 3, "rim")
+    with pytest.raises(ValueError, match="sensor rim anchor"):
+        Assembly.from_groups(
+            [], sensor_mount=mount, mechanical_radii_mm=((3, 2.0), (1, 1.5))
+        )
+    mounted = Assembly.from_groups(
+        [], sensor_mount=mount, mechanical_radii_mm=((3, 2.0),)
+    )
+    default = Assembly.from_groups([], sensor_mount=mount)
+    z = float(ThermalModel(mounted).apply(train, 60).d_sensor)
+    assert z != float(ThermalModel(default).apply(train, 60).d_sensor)
+
+
 def test_conflicting_and_unphysical_mounts_are_rejected(train):
     with pytest.raises(ValueError, match="disjoint"):
         Assembly.from_groups([BarrelGroup(0, 3, 20), BarrelGroup(2, 5, 10)])

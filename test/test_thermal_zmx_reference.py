@@ -102,3 +102,49 @@ def test_simple_nominal_file_works_without_multiconfiguration(tmp_path):
     assert result.source_config is None and result.reference_config is None
     assert result.lens.efl > 0
     assert result.lens.surfaces[0].r == 5.2
+
+
+def test_flat_glass_surface_still_requires_reference_aperture(tmp_path):
+    text = (
+        HOT.replace("CURV 0.024", "CURV 0")
+        .replace("CRVT 1 2 0.024", "CRVT 1 2 0")
+        .replace("SDIA 1 1 5\n", "")
+        .replace("SDIA 1 2 5.2\n", "")
+    )
+    path = tmp_path / "flat.zmx"
+    path.write_text(text)
+    with pytest.raises(ValueError, match="Missing SDIA"):
+        load_zmx_reference(path)
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "GTCE 1 70",
+        "CSUM 34",
+        "TCED 11 2 1",
+        "MNUM 2",
+        "MNUM 2 1\nXFIE 0 1 20",
+    ],
+)
+def test_nominal_bodies_cannot_bypass_native_checks(tmp_path, replacement):
+    path = tmp_path / "nominal.zmx"
+    text = HOT.split("GTCE")[0].replace("ENVD 65", "ENVD 20")
+    path.write_text(text + replacement + "\n")
+    with pytest.raises(ValueError):
+        load_zmx_reference(path)
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("ENVD 65", "ENVD 20"),
+        ("TEMP 0 1 20", "TEMP 0 1 20 5"),
+        ("PRES 0 2 1", "PRES 0 2 1 2"),
+    ],
+)
+def test_stale_reference_body_or_solved_environment(tmp_path, old, new):
+    path = tmp_path / "stale.zmx"
+    path.write_text(HOT.replace(old, new))
+    with pytest.raises(ValueError, match="disagrees|Only fixed"):
+        load_zmx_reference(path)
