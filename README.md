@@ -37,6 +37,7 @@ See the [GeoLens design guide](deeplens/geolens_pkg/README.md) for spectral desi
 
 The [Monte Carlo tolerance add-on](addons/README.md) evaluates manufacturing errors against optical measurements or custom acceptance limits.
 The [thermal add-on](addons/deeplens_thermal/README.md) models changes in glass index, lens geometry and focus with temperature and air pressure.
+The [stray-light add-on](addons/deeplens_flare/README.md) traces lens ghosts and sensor reflections by deterministic ray splitting or Monte Carlo sampling.
 
 ## Applications
 
