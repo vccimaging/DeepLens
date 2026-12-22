@@ -1085,7 +1085,7 @@ SURF 0
 
                 # The coefficients A-H, J (Code V has no I), one or more
                 # "letter value" pairs per command. A coefficient makes the
-                # surface aspheric even without ASP, as in Optiland's reader.
+                # surface aspheric even without ASP.
                 elif command in asph_keys:
                     current_surface["type"] = "ASPHERIC"
                     for i in range(0, len(words), 2):
