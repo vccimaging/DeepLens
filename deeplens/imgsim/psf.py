@@ -172,6 +172,17 @@ def conv_psf_map(img, psf_map):
         h_low = (i * H) // grid_h
         h_high = ((i + 1) * H) // grid_h
 
+        # Group equal-width patches by column and channel, one grid row at a time.
+        if grid_w > 1 and W % grid_w == 0:
+            w = W // grid_w
+            row = img_pad[:, :, h_low : h_high + pad_top + pad_bottom]
+            patches = row.unfold(3, w + ks - 1, w).movedim(3, 1).flatten(1, 2)
+            kernels = psf_map_flipped[i].flatten(0, 1).unsqueeze(1)
+            tiles = F.conv2d(patches, kernels, groups=grid_w * C)
+            tiles = tiles.view(B, grid_w, C, h_high - h_low, w)
+            img_render[:, :, h_low:h_high].unfold(3, w, w).copy_(tiles.movedim(1, 3))
+            continue
+
         for j in range(grid_w):
             w_low = (j * W) // grid_w
             w_high = ((j + 1) * W) // grid_w
