@@ -206,3 +206,40 @@ def test_nominal_overlaps_reported_and_new_crossings_rejected(device_auto):
 def test_invalid_limits_fail_before_sampling(sample_singlet_lens, params):
     with pytest.raises(ValueError):
         ManufacturingPlan(sample_singlet_lens, params)
+
+
+class _MinusOneSigma(_OneSigma):
+    """-1 sigma for every normal draw."""
+
+    def normal(self):
+        return -1.0
+
+
+def test_contact_gap_keeps_its_nominal_length(device_auto):
+    # Regression: a stop seated on a lens vertex (gap 0, as in
+    # thorlabs/acl12708u.json) took a symmetric spacing draw. Every negative
+    # draw failed the spacing check, so about half of the units at the
+    # default limits were rejected as defective.
+    lens = GeoLens(device=device_auto, dtype=torch.float64)
+    lens.surfaces = [
+        Aperture(r=1.0, d_next=0.0),
+        Spheric(c=0.02, r=2.0, d_next=2.0, mat2="bk7"),
+        Spheric(c=-0.02, r=2.0, d_next=5.0, mat2="air"),
+        Plane(r=2.0, d_next=1.0, mat2="bk7"),
+        Plane(r=2.0, d_next=10.0, mat2="air"),
+    ]
+    lens.to(device_auto).astype(torch.float64)
+    plan = ManufacturingPlan(lens, {**ZERO, "d_tole": 1.0})
+    assert plan.applied_tolerances == ["d_tole"]
+    for sampler in (_OneSigma(), _MinusOneSigma()):
+        case = plan.apply(plan.sample(sampler))
+        # The contact stays closed and the other air gap still moves.
+        assert float(case.surfaces[0].d_next) == 0.0
+        assert float(case.surfaces[2].d_next) != 5.0
+
+    nominal = GeoLens(filename="datasets/lenses/thorlabs/acl12708u.json")
+    plan = ManufacturingPlan(nominal)
+    assert float(nominal.surfaces[0].d_next) == 0.0
+    rng = np.random.default_rng(0)
+    for _ in range(32):
+        plan.apply(plan.sample(rng))

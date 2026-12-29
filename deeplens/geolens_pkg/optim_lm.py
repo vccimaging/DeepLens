@@ -197,7 +197,8 @@ def optimize_image(
         if checkpoint:
             if i and shape_control:
                 lens.correct_shape()
-                lens.calc_pupil()
+            # Sample from the current pupil even without shape control.
+            lens.calc_pupil()
             if geometric or w_reg:
                 rays, ideal = _sample(
                     lens,
@@ -498,7 +499,8 @@ class _TrialLens:
             p.copy_(value.view_as(p))
             if key in ("n", "V"):
                 live.dispersion = "optimizable"
-                setattr(live, key, p)
+                # A copy: the model's tensor tracks gradients.
+                setattr(live, key, p.detach().clone())
             elif getattr(live, key) is not p:
                 getattr(live, key).copy_(p)
 
@@ -591,7 +593,8 @@ class GeoLensLM:
         Every wavelength and every pupil ray contributes two spot residuals.
         A clipped sample retains zero rows. MTF adds two sinusoidal residuals
         per ray per frequency. Each field uses the pooled polychromatic
-        centroid. All trials in a cycle share the same rays. Trials must
+        centroid. Rays are sampled once, before the first cycle, and every
+        trial reuses them so that merits stay comparable. Trials must
         reduce the merit and retain 95% of the starting valid sample count
         per wavelength and field. With a stop, each field's sampled primary
         chief ray must also reach the sensor. Rejected trials leave the lens

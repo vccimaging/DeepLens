@@ -2,7 +2,12 @@
 
 import pytest
 
-from addons.deeplens_thermal import ThermalModel, load_zmx_reference
+from addons.deeplens_thermal import (
+    ThermalModel,
+    load_zmx_reference,
+    read_thermal,
+    update_thermal,
+)
 
 HOT = """MODE SEQ
 UNIT MM
@@ -148,3 +153,22 @@ def test_stale_reference_body_or_solved_environment(tmp_path, old, new):
     path.write_text(HOT.replace(old, new))
     with pytest.raises(ValueError, match="disagrees|Only fixed"):
         load_zmx_reference(path)
+
+
+def test_opticstudio_moff_placeholder_is_not_a_configuration(tmp_path):
+    # Regression: OpticStudio writes "MNUM 1 1" and a switched-off MOFF row
+    # even in single-configuration files, as in the bundled
+    # zemax_double_gaussian.zmx. The MOFF row made the file "coupled", so
+    # update_thermal refused to edit it and load_zmx_reference rejected it.
+    plain = HOT.split("GTCE")[0].replace("ENVD 65", "ENVD 20")
+    path = tmp_path / "saved.zmx"
+    path.write_text(plain + 'MNUM 1 1\nMOFF   0   1 "" 0 0 0 1 1 0 0.0 "" 0\n')
+    assert read_thermal(path).native_records == ()
+    result = load_zmx_reference(path)
+    assert result.lens.surfaces[0].r == 5.2
+    hot = tmp_path / "hot.zmx"
+    update_thermal(path, hot, temperature_c=25)
+    assert hot.read_text() == path.read_text().replace("ENVD 20", "ENVD 25")
+
+    data = read_thermal("datasets/lenses/zemax_double_gaussian.zmx")
+    assert data.native_records == ()

@@ -158,6 +158,8 @@ class ManufacturingPlan:
     `nominal_overlaps` lists any coaxial surface pairs that already cross at
     the declared clear radii. Their optical trials remain comparable, but
     these prescriptions require a separate mechanical clearance assessment.
+    An air gap that is zero in the nominal lens, such as a stop seated on a
+    lens vertex, is a contact and keeps its nominal length.
     """
 
     @torch.no_grad()
@@ -170,6 +172,13 @@ class ManufacturingPlan:
         self.nominal_overlaps = list(_overlap_pairs(self.nominal))
         gaps = torch.stack([face.d_next for face in self.nominal.surfaces])
         self._vertices = torch.cat([gaps.new_zeros(1), gaps[:-1].cumsum(0)])
+        # A symmetric draw on a zero air gap is negative half the time, and
+        # every such unit would fail the spacing check as a "defect".
+        self._contacts = frozenset(
+            i
+            for i, face in enumerate(self.nominal.surfaces)
+            if face.mat2.name == "air" and float(face.d_next) == 0.0
+        )
         self.params = {
             **limits,
             "elements": [dict(surface=i, **row) for i, row in overrides.items()],
@@ -193,14 +202,15 @@ class ManufacturingPlan:
                 else self.surface_limits[indices[0]]
             )
             limit = limits_for_draw[key]
-            # The sensor policy sets the final spacing. Consume the draw for
-            # stream stability without allowing it to displace the sensor.
+            # The sensor policy sets the final spacing, and a contact stays
+            # closed. Consume those draws for stream stability without
+            # applying them.
             terms.append((indices, parameter, limit))
-            sensor_gap = (
-                parameter in ("gap", "thickness")
-                and indices[0] == len(lens.surfaces) - 1
+            fixed_gap = parameter in ("gap", "thickness") and (
+                indices[0] == len(lens.surfaces) - 1
+                or (parameter == "gap" and indices[0] in self._contacts)
             )
-            if limit and not sensor_gap:
+            if limit and not fixed_gap:
                 applied.add(key)
         enabled = {
             k for row in (limits, *overrides.values()) for k, v in row.items() if v
@@ -265,7 +275,7 @@ class ManufacturingPlan:
                 continue
             face = case.surfaces[i]
             face.r = max(0.0, face.r + values["radius"])
-            if i + 1 < len(surfaces):
+            if i + 1 < len(surfaces) and i not in self._contacts:
                 face.d_next.add_(values.get("thickness", values.get("gap", 0.0)))
             if values.get("index") or values.get("abbe"):
                 face.mat2 = _GlassSample(

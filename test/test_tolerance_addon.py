@@ -170,3 +170,26 @@ def test_crossing_glass_edges_fail_even_when_focal_length_passes(singlet):
     assert 0 < 3 + result.trials[0].errors[0] < 0.2
     assert result.yield_fraction == 0
     assert "clearance" in result.trials[0].failures[0]
+
+
+def test_nominal_overlaps_are_not_perturbation_defects():
+    # Regression: perturb() checked every sampled overlap, including the
+    # pairs that already cross in the nominal prescription, so perturb,
+    # sensitivity and run_monte_carlo failed before any trial on six of the
+    # bundled lenses (here surfaces 5 and 6), while ManufacturingPlan
+    # accepted the same lens.
+    from addons.deeplens_tolerance.perturbation import _overlap_pairs
+
+    lens = GeoLens(filename="datasets/lenses/cellphone/cellphone68deg.json")
+    assert list(_overlap_pairs(lens)) == [[5, 6]]
+    case = perturb(lens, (), ())
+    assert float(case.d_sensor) == pytest.approx(float(lens.d_sensor))
+    result = run_monte_carlo(
+        lens,
+        [Tolerance(1, "d_next_mm", 0.001)],
+        lambda c: {"efl_mm": c.efl},
+        {"efl_mm": (0, 99)},
+        trials=2,
+        seed=0,
+    )
+    assert result.yield_fraction == 1

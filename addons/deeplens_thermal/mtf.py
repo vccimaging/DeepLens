@@ -115,11 +115,16 @@ class _MTFGrid:
             )
         lens._check_material_wavelengths(self.active_waves)
         self.active = len(self.active_waves)
-        half = math.degrees(float(lens.rfov))
+        # Freeze the grid on a deterministic copy. A lens loaded with random
+        # pupil sampling gets a slightly different rfov on every load.
+        reference = lens.clone()
+        reference.pupil_sampling = "uniform"
+        reference.refresh_optics()
+        half = math.degrees(float(reference.rfov))
         if not 0 < half < 90:
             raise ValueError("The reference has no usable field of view.")
         self.angles = _vector(half * self.fields, "field angles")
-        self.heights = _heights(lens.clone(), self.angles, spp)
+        self.heights = _heights(reference, self.angles, spp)
         self.heights.setflags(write=False)
 
     @torch.no_grad()
