@@ -11,9 +11,10 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections import Counter
 from contextlib import redirect_stdout
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -323,7 +324,11 @@ def create_server(
     if output_root.is_symlink():
         raise ValueError("The .deeplens-mcp output directory must not be a symlink.")
     output_root.mkdir(mode=0o700, exist_ok=True)
-    package_version = version("deeplens-core")
+    try:
+        package_version = version("deeplens-core")
+    except PackageNotFoundError:
+        # A source checkout run through PYTHONPATH has no distribution metadata.
+        package_version = "unknown (source checkout)"
     mcp = MCPServer(
         "DeepLens",
         version=package_version,
@@ -439,6 +444,15 @@ def create_server(
                         # The library's message names the unsupported feature; agents need it.
                         raise ToolError(
                             f"DeepLens cannot load this lens: {str(exc)[:300]}"
+                        ) from None
+                    except Exception as exc:
+                        # A hand-written prescription with a typo raises other
+                        # types (KeyError for a missing field, Exception for an
+                        # unknown surface type); keep the library's words too.
+                        traceback.print_exc(file=sys.stderr)
+                        raise ToolError(
+                            "DeepLens cannot load this lens: "
+                            f"{type(exc).__name__}: {str(exc)[:300]}"
                         ) from None
                     finally:
                         sys.stderr.write(loader_log.getvalue())
@@ -1678,6 +1692,8 @@ def create_server(
                 shutil.rmtree(run_dir)
             raise
         except Exception:
+            # Keep the cause in the server log; the agent gets a short hint.
+            traceback.print_exc(file=sys.stderr)
             if run_dir is not None:
                 shutil.rmtree(run_dir)
             raise ToolError(
