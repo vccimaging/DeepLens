@@ -1047,3 +1047,23 @@ def test_mcp_missing_cone_preserves_geometric_mtf(tmp_path, monkeypatch):
     ).structured_content
     assert infinity["metadata"]["diff_limit_model"] == "nominal"
     assert infinity["data"]["bounds"][0]["with_diffraction"] is not None
+
+
+def test_mcp_distortion_names_the_projection_it_measures_against(tmp_path):
+    # Regression: calc_distortion_radial measures against the lens's own
+    # projection law, but the summary and plot always named the rectilinear
+    # f tan(theta) height and said f-theta lenses read large negative values.
+    data = json.loads(Path("datasets/lenses/cellphone/cellphone68deg.json").read_text())
+    texts = {}
+    for projection in ("rectilinear", "ftheta"):
+        data["projection"] = projection
+        (tmp_path / "lens.json").write_text(json.dumps(data))
+        result = asyncio.run(
+            create_server(tmp_path).call_tool(
+                "compute_distortion", {"num_fields": 5, "num_rays": 1024}
+            )
+        ).structured_content
+        assert result["metadata"]["distortion_reference"] == projection
+        texts[projection] = result["summary"]
+    assert "f tan(theta)" in texts["rectilinear"]
+    assert "f theta" in texts["ftheta"] and "tan" not in texts["ftheta"]

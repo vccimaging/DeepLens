@@ -20,8 +20,9 @@ imaging systems, curved mirrors (only flat fold mirrors exist), tilted,
 decentered, off-axis, or freeform systems,
 illumination or non-imaging design (sources, detectors, irradiance), Gaussian
 beams, interferometers, spectrometer gratings, wavefront PV or Zernike
-reports, Seidel coefficients, ray-fan or OPD plots, f-theta or other mapping
-targets (distortion is measured against f tan(theta) only), surfaces held
+reports, Seidel coefficients, ray-fan or OPD plots, mapping targets other
+than f tan(theta) and f theta (distortion is measured against the lens's
+`projection`, rectilinear by default), surfaces held
 fixed during optimization (`optimize` moves every surface), tolerancing, or
 patent search. If the request
 needs one of these, say so in your first lines, do the part DeepLens can do
@@ -81,7 +82,7 @@ state it came from (the file as saved, or a refocused or edited copy) and its
 wavelength and field; keep the two states in separate tables and never present
 a copy's numbers as the saved lens's. Each MCP result's `lens_state` gives
 the file it measured and the sensor's offset from best focus (near 0 for a
-refocused copy). Distortion against f tan(theta) and lateral colour move with
+refocused copy). Distortion against the ideal height and lateral colour move with
 the sensor too: `compute_distortion` states both the file as saved and the
 lens refocused for infinity in its summary, so quote each number under its
 state. For a statement across

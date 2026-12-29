@@ -793,6 +793,15 @@ def create_server(
                     # Both come from chief rays of collimated bundles, so they
                     # describe an object at infinity whatever the file says.
                     num_fields, num_rays = settings["num_fields"], settings["num_rays"]
+                    # calc_distortion_radial measures against the lens's own
+                    # projection law.
+                    if lens.projection == "ftheta":
+                        reference_law = "f theta"
+                        reference_text = "F-Theta f theta height"
+                    else:
+                        reference_law = "f tan(theta)"
+                        reference_text = "rectilinear f tan(theta) height"
+                    metadata["distortion_reference"] = lens.projection
                     metadata["object_distance_mm"] = "infinity"
                     metadata["field_convention"] = (
                         "Meridional angles from zero to the real half-diagonal FoV; "
@@ -971,7 +980,7 @@ def create_server(
                     left.set(
                         xlabel="Distortion (%)",
                         ylabel="Field angle (deg)",
-                        title="Distortion vs f tan(theta)",
+                        title=f"Distortion vs {reference_law}",
                     )
                     left.legend()
                     for field_angles, lateral_um, style, suffix in (
@@ -1008,9 +1017,8 @@ def create_server(
                     artifacts["preview_png"] = str(preview)
                     summary = (
                         f"{states_text} Chief-ray distortion is against the "
-                        "rectilinear f tan(theta) height (positive = pincushion; "
-                        "fisheye and f-theta lenses read large negative values by "
-                        "design); lateral colour is each wavelength's chief-ray "
+                        f"{reference_text} (positive = pincushion); lateral "
+                        "colour is each wavelength's chief-ray "
                         "image height minus the primary's (positive = farther from "
                         "the axis), for an object at infinity. Quote each number "
                         "with its state, as_saved or refocused_for_infinity; each "
