@@ -1109,3 +1109,33 @@ def test_mcp_starts_from_a_source_checkout_without_package_metadata(
         server_module.create_server(tmp_path).call_tool("inspect_lens", {})
     ).structured_content
     assert result["metadata"]["deeplens_version"] == "unknown (source checkout)"
+
+
+def test_mcp_written_copies_keep_assumed_sensor_fields_unstated(tmp_path):
+    # Regression: inspect_lens and compare_refocus wrote their JSON copies
+    # with the 2000 x 2000 resolution DeepLens had assumed. Measuring the
+    # copy, as the summary invites, then reported no assumed sensor field,
+    # so Nyquist and MTF results looked defined by the file.
+    data = json.loads(Path("datasets/lenses/cellphone/cellphone68deg.json").read_text())
+    assert "sensor_res" not in data
+    (tmp_path / "lens.json").write_text(json.dumps(data))
+    server = create_server(tmp_path)
+    first = asyncio.run(server.call_tool("inspect_lens", {})).structured_content
+    assert first["metadata"]["assumed_sensor_fields"] == ["sensor_res"]
+    refocus = asyncio.run(
+        server.call_tool(
+            "compare_refocus",
+            {"num_fields": 2, "wavelengths_nm": [550.0], "num_rays": 1024},
+        )
+    ).structured_content
+    for path in (
+        first["artifacts"]["lens_json"],
+        refocus["artifacts"]["refocused_lens_json"],
+    ):
+        copy = asyncio.run(
+            server.call_tool("inspect_lens", {"lens_path": path})
+        ).structured_content
+        assert copy["metadata"]["assumed_sensor_fields"] == ["sensor_res"]
+        assert copy["data"]["sensor_nyquist_cycles_per_mm"] == pytest.approx(
+            first["data"]["sensor_nyquist_cycles_per_mm"]
+        )

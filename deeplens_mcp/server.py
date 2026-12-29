@@ -521,6 +521,21 @@ def create_server(
                         f"({lens.pixel_size * 1000:.3g} um pitch). Pixel-based results "
                         "(Nyquist, MTF frequency range, PSF pixels) depend on it."
                     )
+
+                def write_copy(target, path):
+                    """Write native JSON that keeps the assumed sensor fields unstated."""
+                    target.write_lens_json(str(path))
+                    if not assumed:
+                        return
+                    # The writer states every sensor field. A copy measured
+                    # later must still warn that DeepLens assumed them.
+                    written = json.loads(path.read_text())
+                    if "sensor_res" in assumed:
+                        written.pop("sensor_res", None)
+                    if "sensor_size" in assumed:
+                        written.pop("(sensor_size)", None)
+                    path.write_text(json.dumps(written, indent=4))
+
                 bundle_arrays = None
                 rng_devices = (
                     [torch_device.index or 0] if torch_device.type == "cuda" else []
@@ -632,7 +647,7 @@ def create_server(
                     summary = "Camera-local outgoing lens rays; load the NPZ with allow_pickle=False."
                 elif operation == "inspect_lens":
                     # Native JSON export also converts .zmx/.seq input for the agent.
-                    lens.write_lens_json(str(run_dir / "lens.json"))
+                    write_copy(lens, run_dir / "lens.json")
                     artifacts["lens_json"] = str(run_dir / "lens.json")
                     exported = json.loads((run_dir / "lens.json").read_text())
                     # Focus check at the analysis object distance, by the criterion
@@ -1390,7 +1405,7 @@ def create_server(
 
                     shift_um = (float(refocused.d_sensor) - float(lens.d_sensor)) * 1000
                     copy = run_dir / "refocused.json"
-                    refocused.write_lens_json(str(copy))
+                    write_copy(refocused, copy)
                     copy_path = copy.relative_to(workspace).as_posix()
                     artifacts["refocused_lens_json"] = str(copy)
                     spot_count, mtf_count = tally(spot_rows), tally(mtf_rows)
