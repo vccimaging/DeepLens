@@ -227,8 +227,13 @@ class GeoLensRender:
             (points_sensor, torch.full_like(points_sensor[..., :1], sensor_z)), dim=-1
         )
         if pupil_samples is None:
+            # The last axis here indexes sensor positions, not rays of one
+            # bundle, so the lens's uniform pupil grid does not apply.
             pupil_points = self.sample_circle(
-                r=pupil_radius, z=pupil_z, shape=points_sensor.shape[:-1] or (1,)
+                r=pupil_radius,
+                z=pupil_z,
+                shape=points_sensor.shape[:-1] or (1,),
+                pupil_sampling="random",
             ).reshape(origins.shape)
         else:
             samples = tensors[1]
