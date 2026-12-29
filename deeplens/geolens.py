@@ -305,7 +305,8 @@ class GeoLens(
             dtype=self.dtype,
             primary_wvln=DEFAULT_WAVE if fresh_band else self.primary_wvln,
             wvln_rgb=WAVE_RGB if fresh_band else self.wvln_rgb,
-            obj_depth=self.obj_depth,
+            # A reload must not inherit the previous file's object distance.
+            obj_depth=DEPTH if self.surfaces else self.obj_depth,
             ray_aiming=self.ray_aiming,
             pupil_sampling=self.pupil_sampling,
             projection=self.projection if not self.surfaces else None,
