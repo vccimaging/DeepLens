@@ -73,6 +73,8 @@ def perturb(lens, tolerances, errors):
     surfaces. Uniform pupil sampling keeps ray generation independent of
     the manufacturing random stream.
     """
+    # Pairs that already cross in the nominal lens are not new defects.
+    known_overlaps = list(_overlap_pairs(lens))
     case = lens.clone()
     case.pupil_sampling = "uniform"
     for spec, error in zip(tolerances, errors, strict=True):
@@ -95,7 +97,7 @@ def perturb(lens, tolerances, errors):
                 target = case.surfaces[i]
                 offset = target.pos_x if parameter == "decenter_x_mm" else target.pos_y
                 offset.add_(error)
-    _check_spacing(case)
+    _check_spacing(case, known_overlaps)
     case.refresh_optics()
     return case
 
