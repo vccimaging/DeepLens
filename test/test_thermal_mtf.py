@@ -32,7 +32,14 @@ def test_absolute_fields_fixed_across_focus_and_temperature(lens):
     np.testing.assert_array_equal(ref.image_height_mm, hot.image_height_mm)
     assert np.all(np.diff(ref.image_height_mm) > 0)
     assert hot.actual_height_mm[-1] != ref.actual_height_mm[-1]
-    np.testing.assert_allclose(hot.fov_deg, np.array(fields) * math.degrees(lens.rfov))
+    # The grid's angles come from a uniformly sampled copy, not from the
+    # randomly sampled rfov of this load.
+    reference = lens.clone()
+    reference.pupil_sampling = "uniform"
+    reference.refresh_optics()
+    np.testing.assert_allclose(
+        hot.fov_deg, np.array(fields) * math.degrees(reference.rfov)
+    )
     for row in [ref, hot]:
         assert row.tan.shape == row.sag.shape == (3, 3)
         np.testing.assert_allclose(row.tan[:, 0], 1.0)

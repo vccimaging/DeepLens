@@ -272,3 +272,31 @@ def test_contact_on_both_sides_of_spacer_but_not_datum_gap(lens):
         assert run_thermal_monte_carlo(
             lens, [spec], model=ThermalModel(datum), **options
         ).passed.all()
+
+
+def test_seeded_study_does_not_depend_on_the_load_rfov():
+    # Regression: the field grid took rfov from the caller's lens, which
+    # GeoLens computes with random pupil sampling at load time. Two loads of
+    # the same file gave different field angles, and a seeded study with
+    # zero tolerances could pass on one load and fail on the next.
+    angles = []
+    for global_seed in (0, 1):
+        torch.manual_seed(global_seed)
+        lens = GeoLens(
+            "datasets/lenses/singlet/example1.json", device="cpu", dtype=torch.float64
+        )
+        result = run_thermal_monte_carlo(
+            lens,
+            [Tolerance(0, "d_next_mm", sigma=0.0)],
+            model=ThermalModel(),
+            temperatures_c=[20],
+            freq_lpmm=[10.0],
+            relative_fov=[0.0, 0.9],
+            spp=128,
+            min_mtf=0.0,
+            trials=2,
+            seed=42,
+        )
+        angles.append(result.nominal[0].fov_deg)
+        assert result.yield_fraction == 1
+    np.testing.assert_array_equal(angles[0], angles[1])
