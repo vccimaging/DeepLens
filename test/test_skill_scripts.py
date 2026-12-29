@@ -302,3 +302,13 @@ def test_design_check_working_diffraction_limit(close_focus_lens_file):
         assert data["mtf_with_diffraction_by_wavelength_nm"][key][
             "550"
         ] == pytest.approx([cap * v for v in geometric["550"]], abs=1e-3)
+
+
+def test_plugin_example_lenses_match_the_bundled_datasets():
+    """The plugin ships its own copies so it works without a checkout; keep
+    them byte-identical to datasets/lenses, which the library tests cover."""
+    examples = sorted(Path("plugins/deeplens/skills/deeplens/examples").glob("*.json"))
+    assert examples
+    datasets = {path.name: path for path in Path("datasets/lenses").rglob("*.json")}
+    for copy in examples:
+        assert copy.read_bytes() == datasets[copy.name].read_bytes(), copy.name
