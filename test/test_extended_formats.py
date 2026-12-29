@@ -271,16 +271,28 @@ GO
     assert lens.trace2sensor(_parallel_rays()).is_valid.tolist() == [1.0, 0.0]
 
 
-@pytest.mark.parametrize("part", ["ASP; A 1e-400", "ASP; J 1e-39"])
-def test_codev_unrepresentable_terms_rejected(tmp_path, part):
+def test_codev_unrepresentable_terms_rejected(tmp_path):
     path = tmp_path / "overflow.seq"
     path.write_text(
-        f"DIM I; RDM; EPD 2; SO 0 10; S 8 1 N-BK7; STO; {part}; S -8 10; SI; CIR 1"
+        "DIM I; RDM; EPD 2; SO 0 10; S 8 1 N-BK7; STO; ASP; A 1e-400; S -8 10; SI; CIR 1"
     )
     with pytest.raises(ValueError):
         GeoLens(device="cpu", dtype=torch.float32, extended_formats=True).read_lens_seq(
             path
         )
+
+
+def test_codev_round_off_term_loads_in_float32(tmp_path):
+    # J 1e-39 per inch^19 underflows float32 once converted to mm, but it
+    # adds 25.4 * 1e-39 mm of sag at the 1 inch rim, far below the 1e-6 mm
+    # round-off threshold. It loaded before 8dff806 and loads again.
+    path = tmp_path / "round_off.seq"
+    path.write_text(
+        "DIM I; RDM; EPD 2; SO 0 10; S 8 1 N-BK7; STO; ASP; J 1e-39; S -8 10; SI; CIR 1"
+    )
+    lens = GeoLens(device="cpu", dtype=torch.float32, extended_formats=True)
+    lens.read_lens_seq(path)
+    assert abs(lens.surfaces[0].ai20.item()) < 1e-38
 
 
 def test_xosphere_unrepresentable_rim_rejected(tmp_path):

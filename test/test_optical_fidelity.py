@@ -322,3 +322,34 @@ def test_qtype_lens_json_roundtrip(curvature, tmp_path, lenses_dir):
     torch.testing.assert_close(restored.vec_local, surface.vec_local)
     x = torch.tensor([0.5, 1.0, 3.0], dtype=torch.float64)
     assert torch.equal(restored.sag(x, x * 0), surface.sag(x, x * 0))
+
+
+def test_float32_load_accepts_round_off_terms_but_not_real_ones(tmp_path):
+    # Regression: a real AutoLens design (imgh_22mm, 10 elements) stores
+    # a18 = -1.364865e-42, which adds 3e-17 mm of sag at r = 25.6 mm. The
+    # precision check refused it at the default float32 because the value
+    # is subnormal there. A term that moves the surface is still refused.
+    source = json.loads(open("datasets/lenses/cooke.json").read())
+    first = source["surfaces"][0]
+    first.update(type="Aspheric", k=0.0, use_ai2=False)
+    first["ai"] = [0.0] * 7 + [-1.364865e-42]
+    path = tmp_path / "lens.json"
+    path.write_text(json.dumps(source))
+    lens = GeoLens(str(path), device="cpu", dtype=torch.float32)
+    assert isinstance(lens.surfaces[0], Aspheric)
+
+    # A subnormal term whose rim sag is large is refused as before.
+    first["r"] = 100.0
+    first["ai"] = [0.0] * 8 + [1.0e-39]  # a20: 1e-39 * 100**20 = 10 mm
+    path.write_text(json.dumps(source))
+    with pytest.raises(ValueError, match=r"a20 .*float32.*float64"):
+        GeoLens(str(path), device="cpu", dtype=torch.float32)
+
+    # So is a term that overflows the dtype, however small its sag at the
+    # rim (1e40 * 0.001**20 = 1e-20 mm): an infinite coefficient gives NaN.
+    from deeplens.geolens_pkg.io import _check_asphere_precision
+
+    with pytest.raises(ValueError, match=r"a20 .*float32"):
+        _check_asphere_precision(
+            [0.0] * 8 + [1.0e40], torch.float32, first_order=4, radius=0.001
+        )
