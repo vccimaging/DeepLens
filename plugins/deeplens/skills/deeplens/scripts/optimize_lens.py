@@ -58,6 +58,8 @@ parser.add_argument("--device", default="cuda")
 args = parser.parse_args()
 if (args.fov is None) != (args.fnum is None):
     parser.error("pass both --fov and --fnum, or neither")
+if args.iterations < 1:
+    parser.error("--iterations must be at least 1")
 if not math.isfinite(args.lr_scale) or args.lr_scale < 0:
     parser.error("--lr-scale must be finite and nonnegative")
 overrides = {}

@@ -254,6 +254,21 @@ def test_cpu_optimization_is_capped_at_a_smoke_test(tmp_path):
     assert "smoke test of at most 20 iterations" in result.stderr
 
 
+@pytest.mark.parametrize("iterations", ["0", "-5"])
+def test_optimization_needs_at_least_one_iteration(tmp_path, iterations):
+    # Regression: --iterations -5 exited 0 after no optimization step, yet
+    # wrote final_lens.json from a lens the setup had already changed.
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / "optimize_lens.py"), LENS, str(tmp_path)]
+        + ["--device", "cpu", "--iterations", iterations],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "--iterations must be at least 1" in result.stderr
+    assert not (tmp_path / "final_lens.json").exists()
+
+
 def test_design_check_working_diffraction_limit(close_focus_lens_file):
     """The 550 nm reference at 1:1 uses the image-side cone."""
     out = subprocess.run(
