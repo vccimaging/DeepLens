@@ -128,6 +128,10 @@ def _zemax(text):
             continue
         key = tokens[0][0].upper()
         fields = [m[0] for m in tokens[1:]]
+        # OpticStudio follows MNUM with a switched-off MOFF placeholder,
+        # even in single-configuration files. It configures nothing.
+        if key == "MOFF" and count is not None:
+            continue
         if count is not None:
             operands.append(line[0].strip())
         if key == "ENVD":
