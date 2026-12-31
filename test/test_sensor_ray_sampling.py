@@ -142,3 +142,25 @@ def test_sensor_samples_trace_to_real_front_surface(sample_singlet_lens):
     front_z = surface.sag(output.o[..., 0], output.o[..., 1])
     torch.testing.assert_close(output.o[..., 2], front_z, atol=1e-7, rtol=1e-7)
     assert not torch.allclose(output.d[1], initial_d[1])
+
+
+def test_default_pupil_samples_stay_random_with_uniform_lens_sampling():
+    # Regression: with lens.pupil_sampling = "uniform", the default branch
+    # passed the sensor batch shape to sample_circle, which then laid out a
+    # fixed pupil grid over the sensor positions: one point always got the
+    # pupil centre and sample_sensor(spp=1) collapsed to a pinhole.
+    from deeplens import GeoLens
+
+    lens = GeoLens("datasets/lenses/cooke.json", device="cpu", dtype=torch.float64)
+    lens.pupil_sampling = "uniform"
+    point = torch.zeros(64, 2, dtype=torch.float64)
+    pupil_z, _ = map(float, lens.get_exit_pupil())
+    first, second = (lens.sample_sensor_points(point) for _ in range(2))
+
+    def pupil_xy(ray):
+        t = (pupil_z - ray.o[..., 2:]) / ray.d[..., 2:]
+        return (ray.o + t * ray.d)[..., :2]
+
+    a, b = pupil_xy(first), pupil_xy(second)
+    assert not torch.allclose(a, b)
+    assert a.norm(dim=-1).std() > 0

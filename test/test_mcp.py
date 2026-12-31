@@ -1047,3 +1047,95 @@ def test_mcp_missing_cone_preserves_geometric_mtf(tmp_path, monkeypatch):
     ).structured_content
     assert infinity["metadata"]["diff_limit_model"] == "nominal"
     assert infinity["data"]["bounds"][0]["with_diffraction"] is not None
+
+
+def test_mcp_distortion_names_the_projection_it_measures_against(tmp_path):
+    # Regression: calc_distortion_radial measures against the lens's own
+    # projection law, but the summary and plot always named the rectilinear
+    # f tan(theta) height and said f-theta lenses read large negative values.
+    data = json.loads(Path("datasets/lenses/cellphone/cellphone68deg.json").read_text())
+    texts = {}
+    for projection in ("rectilinear", "ftheta"):
+        data["projection"] = projection
+        (tmp_path / "lens.json").write_text(json.dumps(data))
+        result = asyncio.run(
+            create_server(tmp_path).call_tool(
+                "compute_distortion", {"num_fields": 5, "num_rays": 1024}
+            )
+        ).structured_content
+        assert result["metadata"]["distortion_reference"] == projection
+        texts[projection] = result["summary"]
+    assert "f tan(theta)" in texts["rectilinear"]
+    assert "f theta" in texts["ftheta"] and "tan" not in texts["ftheta"]
+
+
+@pytest.mark.parametrize(
+    "mutate, cause",
+    [
+        (lambda d: d["surfaces"][2].update(type="Sphreic"), "Sphreic"),
+        (lambda d: d["surfaces"][2].pop("mat2"), "KeyError"),
+    ],
+)
+def test_mcp_hand_written_prescription_errors_name_their_cause(tmp_path, mutate, cause):
+    # Regression: the loader passed only ValueError and NotImplementedError
+    # through. An unknown surface type or a missing field reached the agent
+    # as "Lens evaluation failed. Check the prescription, ..." and nothing
+    # was logged.
+    data = json.loads(Path("datasets/lenses/cellphone/cellphone68deg.json").read_text())
+    mutate(data)
+    (tmp_path / "lens.json").write_text(json.dumps(data))
+    with pytest.raises(ToolError, match=f"cannot load this lens: .*{cause}"):
+        asyncio.run(create_server(tmp_path).call_tool("inspect_lens", {}))
+
+
+def test_mcp_starts_from_a_source_checkout_without_package_metadata(
+    tmp_path, monkeypatch
+):
+    # Regression: create_server() called importlib.metadata.version() and
+    # raised PackageNotFoundError when deeplens_mcp was run from a checkout
+    # on PYTHONPATH instead of an installed package.
+    from importlib.metadata import PackageNotFoundError
+
+    import deeplens_mcp.server as server_module
+
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(server_module, "version", missing)
+    (tmp_path / "lens.json").write_bytes(
+        Path("datasets/lenses/cellphone/cellphone68deg.json").read_bytes()
+    )
+    result = asyncio.run(
+        server_module.create_server(tmp_path).call_tool("inspect_lens", {})
+    ).structured_content
+    assert result["metadata"]["deeplens_version"] == "unknown (source checkout)"
+
+
+def test_mcp_written_copies_keep_assumed_sensor_fields_unstated(tmp_path):
+    # Regression: inspect_lens and compare_refocus wrote their JSON copies
+    # with the 2000 x 2000 resolution DeepLens had assumed. Measuring the
+    # copy, as the summary invites, then reported no assumed sensor field,
+    # so Nyquist and MTF results looked defined by the file.
+    data = json.loads(Path("datasets/lenses/cellphone/cellphone68deg.json").read_text())
+    assert "sensor_res" not in data
+    (tmp_path / "lens.json").write_text(json.dumps(data))
+    server = create_server(tmp_path)
+    first = asyncio.run(server.call_tool("inspect_lens", {})).structured_content
+    assert first["metadata"]["assumed_sensor_fields"] == ["sensor_res"]
+    refocus = asyncio.run(
+        server.call_tool(
+            "compare_refocus",
+            {"num_fields": 2, "wavelengths_nm": [550.0], "num_rays": 1024},
+        )
+    ).structured_content
+    for path in (
+        first["artifacts"]["lens_json"],
+        refocus["artifacts"]["refocused_lens_json"],
+    ):
+        copy = asyncio.run(
+            server.call_tool("inspect_lens", {"lens_path": path})
+        ).structured_content
+        assert copy["metadata"]["assumed_sensor_fields"] == ["sensor_res"]
+        assert copy["data"]["sensor_nyquist_cycles_per_mm"] == pytest.approx(
+            first["data"]["sensor_nyquist_cycles_per_mm"]
+        )

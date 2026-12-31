@@ -248,7 +248,9 @@ class TestChiefRay:
         torch.testing.assert_close(center, pinhole)
         assert "no aperture stop" in caplog.text
 
-    def test_chief_or_centroid_falls_back_per_field(self, sample_cellphone_lens):
+    def test_chief_or_centroid_falls_back_per_field(
+        self, sample_cellphone_lens, caplog
+    ):
         lens = sample_cellphone_lens
         device = lens.device
         o = torch.rand(2, 4, 3, device=device, dtype=lens.dtype)
@@ -264,6 +266,13 @@ class TestChiefRay:
         )
 
         xy = lens._chief_or_centroid_xy(ray)
+
+        assert any(
+            record.name == "deeplens.geolens_pkg.eval"
+            and record.levelno == logging.WARNING
+            and "using the bundle centroid" in record.getMessage()
+            for record in caplog.records
+        )
 
         # Field 0: chief-ray sample (index 1). Field 1: no sample reached the
         # stop, so the valid-ray centroid is used instead.

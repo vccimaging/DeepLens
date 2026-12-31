@@ -395,3 +395,40 @@ def test_gap_cost_uses_actual_common_aperture_thickness(unequal_rim_lens, initia
         assert shortfall[1].item() == pytest.approx(
             (1 - initial / lens.thick_edge_min) ** 2
         )
+
+
+def test_lm_material_tensors_on_the_lens_do_not_track_gradients(
+    sample_singlet_lens,
+):
+    # Regression: an accepted material step put the model's requires_grad
+    # n/V tensors on the real lens, so later traces built autograd graphs.
+    lens = sample_singlet_lens
+    history = lens.optimize_lm(
+        optim_mat=True, iterations=2, num_ring=2, spp=64, w_reg=0.0
+    )
+    assert any(row.get("accepted") for row in history.values())
+    glass = lens.surfaces[0].mat2
+    assert glass.dispersion == "optimizable"
+    assert not glass.n.requires_grad and not glass.V.requires_grad
+
+
+def test_image_optimization_refreshes_the_pupil_without_shape_control(
+    sample_singlet_lens, monkeypatch
+):
+    # Regression: optimize_image refreshed the pupil only inside the
+    # shape-control branch, so with shape_control=False every checkpoint
+    # sampled rays from the starting pupil.
+    lens = sample_singlet_lens
+    calls = []
+    original = type(lens).calc_pupil
+
+    def counted(self, *args, **kwargs):
+        calls.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(lens), "calc_pupil", counted)
+    lens.optimize(
+        iterations=4, test_per_iter=2, num_ring=2, spp=64, shape_control=False
+    )
+    # Checkpoints at 0 and 2, plus the final refresh.
+    assert len(calls) >= 3

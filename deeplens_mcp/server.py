@@ -11,9 +11,10 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections import Counter
 from contextlib import redirect_stdout
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -323,7 +324,11 @@ def create_server(
     if output_root.is_symlink():
         raise ValueError("The .deeplens-mcp output directory must not be a symlink.")
     output_root.mkdir(mode=0o700, exist_ok=True)
-    package_version = version("deeplens-core")
+    try:
+        package_version = version("deeplens-core")
+    except PackageNotFoundError:
+        # A source checkout run through PYTHONPATH has no distribution metadata.
+        package_version = "unknown (source checkout)"
     mcp = MCPServer(
         "DeepLens",
         version=package_version,
@@ -440,6 +445,15 @@ def create_server(
                         raise ToolError(
                             f"DeepLens cannot load this lens: {str(exc)[:300]}"
                         ) from None
+                    except Exception as exc:
+                        # A hand-written prescription with a typo raises other
+                        # types (KeyError for a missing field, Exception for an
+                        # unknown surface type); keep the library's words too.
+                        traceback.print_exc(file=sys.stderr)
+                        raise ToolError(
+                            "DeepLens cannot load this lens: "
+                            f"{type(exc).__name__}: {str(exc)[:300]}"
+                        ) from None
                     finally:
                         sys.stderr.write(loader_log.getvalue())
                 if object_distance_mm is not None:
@@ -507,6 +521,21 @@ def create_server(
                         f"({lens.pixel_size * 1000:.3g} um pitch). Pixel-based results "
                         "(Nyquist, MTF frequency range, PSF pixels) depend on it."
                     )
+
+                def write_copy(target, path):
+                    """Write native JSON that keeps the assumed sensor fields unstated."""
+                    target.write_lens_json(str(path))
+                    if not assumed:
+                        return
+                    # The writer states every sensor field. A copy measured
+                    # later must still warn that DeepLens assumed them.
+                    written = json.loads(path.read_text())
+                    if "sensor_res" in assumed:
+                        written.pop("sensor_res", None)
+                    if "sensor_size" in assumed:
+                        written.pop("(sensor_size)", None)
+                    path.write_text(json.dumps(written, indent=4))
+
                 bundle_arrays = None
                 rng_devices = (
                     [torch_device.index or 0] if torch_device.type == "cuda" else []
@@ -618,7 +647,7 @@ def create_server(
                     summary = "Camera-local outgoing lens rays; load the NPZ with allow_pickle=False."
                 elif operation == "inspect_lens":
                     # Native JSON export also converts .zmx/.seq input for the agent.
-                    lens.write_lens_json(str(run_dir / "lens.json"))
+                    write_copy(lens, run_dir / "lens.json")
                     artifacts["lens_json"] = str(run_dir / "lens.json")
                     exported = json.loads((run_dir / "lens.json").read_text())
                     # Focus check at the analysis object distance, by the criterion
@@ -793,6 +822,15 @@ def create_server(
                     # Both come from chief rays of collimated bundles, so they
                     # describe an object at infinity whatever the file says.
                     num_fields, num_rays = settings["num_fields"], settings["num_rays"]
+                    # calc_distortion_radial measures against the lens's own
+                    # projection law.
+                    if lens.projection == "ftheta":
+                        reference_law = "f theta"
+                        reference_text = "F-Theta f theta height"
+                    else:
+                        reference_law = "f tan(theta)"
+                        reference_text = "rectilinear f tan(theta) height"
+                    metadata["distortion_reference"] = lens.projection
                     metadata["object_distance_mm"] = "infinity"
                     metadata["field_convention"] = (
                         "Meridional angles from zero to the real half-diagonal FoV; "
@@ -971,7 +1009,7 @@ def create_server(
                     left.set(
                         xlabel="Distortion (%)",
                         ylabel="Field angle (deg)",
-                        title="Distortion vs f tan(theta)",
+                        title=f"Distortion vs {reference_law}",
                     )
                     left.legend()
                     for field_angles, lateral_um, style, suffix in (
@@ -1008,9 +1046,8 @@ def create_server(
                     artifacts["preview_png"] = str(preview)
                     summary = (
                         f"{states_text} Chief-ray distortion is against the "
-                        "rectilinear f tan(theta) height (positive = pincushion; "
-                        "fisheye and f-theta lenses read large negative values by "
-                        "design); lateral colour is each wavelength's chief-ray "
+                        f"{reference_text} (positive = pincushion); lateral "
+                        "colour is each wavelength's chief-ray "
                         "image height minus the primary's (positive = farther from "
                         "the axis), for an object at infinity. Quote each number "
                         "with its state, as_saved or refocused_for_infinity; each "
@@ -1368,7 +1405,7 @@ def create_server(
 
                     shift_um = (float(refocused.d_sensor) - float(lens.d_sensor)) * 1000
                     copy = run_dir / "refocused.json"
-                    refocused.write_lens_json(str(copy))
+                    write_copy(refocused, copy)
                     copy_path = copy.relative_to(workspace).as_posix()
                     artifacts["refocused_lens_json"] = str(copy)
                     spot_count, mtf_count = tally(spot_rows), tally(mtf_rows)
@@ -1670,6 +1707,8 @@ def create_server(
                 shutil.rmtree(run_dir)
             raise
         except Exception:
+            # Keep the cause in the server log; the agent gets a short hint.
+            traceback.print_exc(file=sys.stderr)
             if run_dir is not None:
                 shutil.rmtree(run_dir)
             raise ToolError(

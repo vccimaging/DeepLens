@@ -48,7 +48,11 @@ from ._surface_formats import (
 
 
 def _check_asphere_precision(terms, dtype, first_order=2, *, radius=None):
-    """Refuse physical coefficients whose conversion loses the requested precision."""
+    """Refuse physical coefficients whose conversion loses the requested precision.
+
+    With a clear radius, a term adding at most 1e-6 mm of sag there is
+    accepted even if the dtype cannot hold its digits.
+    """
     eps = torch.finfo(dtype).eps
     log_radius = math.log(max(1.0, float(radius))) if radius is not None else 0.0
     log_limit = math.log(torch.finfo(dtype).max)
@@ -66,6 +70,17 @@ def _check_asphere_precision(terms, dtype, first_order=2, *, radius=None):
                 f"Aspheric a{power} overflows {dtype} at the clear aperture."
             )
         if not math.isfinite(stored) or not math.isclose(value, stored, rel_tol=eps):
+            # A term worth at most 1e-6 mm of sag at the rim is round-off, as
+            # for exports: its lost digits cannot move the surface.
+            if (
+                radius is not None
+                and float(radius) > 0
+                and value != 0
+                and math.isfinite(stored)
+                and math.log(abs(value)) + power * math.log(float(radius))
+                <= math.log(1e-6)
+            ):
+                continue
             hint = " Retry with dtype=torch.float64." if dtype != torch.float64 else ""
             raise ValueError(
                 f"Aspheric a{first_order + 2 * i} = {value} cannot be represented "
@@ -1085,7 +1100,7 @@ SURF 0
 
                 # The coefficients A-H, J (Code V has no I), one or more
                 # "letter value" pairs per command. A coefficient makes the
-                # surface aspheric even without ASP, as in Optiland's reader.
+                # surface aspheric even without ASP.
                 elif command in asph_keys:
                     current_surface["type"] = "ASPHERIC"
                     for i in range(0, len(words), 2):
@@ -1535,6 +1550,7 @@ SURF 0
                         surf_dict.get("ai", []),
                         self.dtype,
                         first_order=2 if surf_dict.get("use_ai2", True) else 4,
+                        radius=surf_dict.get("r"),
                     )
                     s = Aspheric.init_from_dict(surf_dict)
 

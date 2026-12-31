@@ -120,7 +120,9 @@ class GeoLens(
 
         Args:
             filename (str, optional): Path to lens file (.json, .zmx, or .seq). Defaults to None.
-            device (torch.device, optional): Device for tensor computations. Defaults to None.
+            device (torch.device, optional): Device for tensor computations.
+                MPS supports float32 lenses and uses CPU for double-precision
+                paraxial calculations. Defaults to None.
             dtype (torch.dtype, optional): Data type for computations. Defaults to torch.float32.
             primary_wvln (float, optional): Primary design wavelength [µm].
                 Used as fallback when a method is called without an explicit
@@ -145,6 +147,14 @@ class GeoLens(
                 explicit band overrides the spectrum in the loaded file.
             extended_formats (bool): Allow supported file unit and curvature conversions.
         """
+        if (
+            device is not None
+            and torch.device(device).type == "mps"
+            and dtype == torch.float64
+        ):
+            raise ValueError(
+                "MPS requires a float32 lens. Use CPU for float64 prescriptions."
+            )
         self.ray_aiming = ray_aiming
         super().__init__(
             device=device,
@@ -305,7 +315,8 @@ class GeoLens(
             dtype=self.dtype,
             primary_wvln=DEFAULT_WAVE if fresh_band else self.primary_wvln,
             wvln_rgb=WAVE_RGB if fresh_band else self.wvln_rgb,
-            obj_depth=self.obj_depth,
+            # A reload must not inherit the previous file's object distance.
+            obj_depth=DEPTH if self.surfaces else self.obj_depth,
             ray_aiming=self.ray_aiming,
             pupil_sampling=self.pupil_sampling,
             projection=self.projection if not self.surfaces else None,
@@ -361,12 +372,23 @@ class GeoLens(
             - Lens design constraints (edge/center thickness bounds, etc.)
 
         Note:
-            This method should be called after any changes to the lens geometry.
+            Use `refresh_optics()` for a trial that must retain its original limits.
         """
+        self.refresh_optics()
+        self.init_constraints()
+
+    def refresh_optics(self):
+        """Refresh surface poses and derived optics, preserving design limits.
+
+        Call this on an independent prescription after changing its geometry
+        or materials. Use `post_computation()` when loading a design that also
+        needs its constraint presets initialized.
+        """
+        for surface in self.surfaces:
+            surface._cache_rotation_matrices()
         self.calc_foclen()
         self.calc_pupil()
         self.calc_fov()
-        self.init_constraints()
 
     def __call__(self, ray):
         """Trace rays through the lens system (callable shorthand for `trace`).
@@ -1247,12 +1269,14 @@ class GeoLens(
                 raytrace.
             [2] https://optics.ansys.com/hc/en-us/articles/42661756008083-Understanding-paraxial-ray-tracing
         """
-        wvln = self.primary_wvln
+        # The paraxial recursion requires double precision, unavailable on MPS.
+        lens = self.clone().to("cpu") if self.device.type == "mps" else self
+        wvln = lens.primary_wvln
         n = Material("air").ior(wvln).double()
-        y = torch.ones((), dtype=torch.float64, device=self.device)
-        omega = torch.zeros((), dtype=torch.float64, device=self.device)
+        y = torch.ones((), dtype=torch.float64, device=lens.device)
+        omega = torch.zeros((), dtype=torch.float64, device=lens.device)
 
-        for surf in self.surfaces:
+        for surf in lens.surfaces:
             n2 = surf.mat2.ior(wvln).double()
             omega = omega - y * surf.paraxial_power(n, n2, wvln).double()
             y_last = y
@@ -1433,6 +1457,9 @@ class GeoLens(
         else:
             self.rfov = 0.0
             self.real_dfov = 0.0
+        # Retain the traced value so a later explicit field override can
+        # be distinguished from a cached, sampling-dependent estimate.
+        self._traced_rfov = self.rfov
         if self.rfov == 0.0:
             logger.warning(
                 "calc_fov: no usable off-axis field; rfov = 0, so normalized-"
@@ -1579,6 +1606,8 @@ class GeoLens(
             pupilz (float): Pupil z-position [mm].
             pupilr (float): Pupil radius [mm].
         """
+        if self.device.type == "mps":
+            return self.clone().to("cpu").calc_pupil_paraxial(reverse=reverse)
         wvln = self.primary_wvln
         air = Material("air").ior(wvln).double()
         surfaces = self.surfaces
@@ -1950,6 +1979,7 @@ class GeoLens(
         self.rfov_eff = target
 
         self.rfov = self.rfov_eff
+        self._traced_rfov = None
         self.real_dfov = 2 * self.rfov
         self.foclen = self.r_sensor / self.image_height_ratio(self.rfov_eff)
         if self.projection == "ftheta":
@@ -1972,5 +2002,6 @@ class GeoLens(
             raise ValueError("F-Theta half field must be in (0, 89] degrees.")
         self.rfov_eff = rfov
         self.rfov = rfov
+        self._traced_rfov = None
         self.real_dfov = 2 * self.rfov
         self.eqfl = 21.63 / math.tan(self.rfov_eff)

@@ -41,6 +41,20 @@ This document outlines the file structure of the `deeplens` package.
     -   `monte_carlo.py`: `forward_integral()` for differentiable PSF accumulation.
     -   `psf.py`: PSF convolution variants (single, spatially-varying, depth-varying, per-pixel).
 
--   **`geolens_pkg/`**: `GeoLens` mixins (PSF compute, evaluation, optimization, I/O, 2D/3D visualization).
+-   **[`analysis/`](analysis/)** contains numerical measurements for spot sizes, chief rays, MTF, PSF, distortion, vignetting, and pupil wavefronts.
+
+-   **`geolens_pkg/`** binds these measurements to the existing `GeoLens` methods and handles reporting, optimization, I/O, rendering, and visualization.
 
 -   **`surrogate/`**: Neural surrogate networks (MLP, MLPConv, Siren, ModulateSiren, PSFNetMLPConv).
+
+## Nominal measurements
+
+Use `lens.mtf_polychromatic()` and the other `GeoLens` methods as usual. You can also pass a lens directly to the functions in `deeplens.analysis`. For example, `spot.spot_radii(lens)` returns spot radii and throughput without printing a report.
+
+```python
+from deeplens.analysis import spot
+
+rms_um, radius_um, throughput = spot.spot_radii(lens)
+```
+
+After changing the geometry of a lens copy, call `refresh_optics()` to update surface poses, focal length, pupils, and field of view while keeping design limits fixed. Use `post_computation()` to initialize the constraint presets as well.

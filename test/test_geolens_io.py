@@ -1681,3 +1681,30 @@ def test_json_header_reports_actual_focal_length(sample_singlet_lens, tmp_path):
         header["fnum"], actual / (2 * float(lens.entr_pupilr)), rel_tol=1e-3
     )
     assert float(lens.foclen) == target  # writing must not change the target
+
+
+def test_reload_does_not_inherit_the_previous_object_distance(tmp_path):
+    """Regression: read_lens seeded the new prescription with the previous
+    lens's obj_depth. After a finite-conjugate Zemax file (DISZ 500), loading
+    an infinite-conjugate one kept -500 mm, and re-exporting it wrote the
+    wrong conjugate (DISZ 500) into the file."""
+    from deeplens import GeoLens
+    from deeplens.config import DEPTH
+
+    body = (
+        "UNIT MM\nSURF 0\n TYPE STANDARD\n DISZ {d}\n"
+        "SURF 1\n TYPE STANDARD\n STOP\n CURV 0.02\n DISZ 4\n GLAS N-BK7\n DIAM 4\n"
+        "SURF 2\n TYPE STANDARD\n CURV -0.02\n DISZ 45\n DIAM 5\n"
+        "SURF 3\n TYPE STANDARD\n CURV 0\n DISZ 0\n DIAM 8\n"
+    )
+    finite, infinite = tmp_path / "finite.zmx", tmp_path / "inf.zmx"
+    finite.write_text(body.format(d="500"))
+    infinite.write_text(body.format(d="INFINITY"))
+    fresh = GeoLens(str(infinite), device="cpu")
+    lens = GeoLens(str(finite), device="cpu")
+    assert lens.obj_depth == pytest.approx(-500.0)
+    lens.read_lens(str(infinite))
+    assert lens.obj_depth == fresh.obj_depth == DEPTH
+    # A constructor value still applies to the first load.
+    first = GeoLens(str(infinite), device="cpu", obj_depth=-800.0)
+    assert first.obj_depth == -800.0

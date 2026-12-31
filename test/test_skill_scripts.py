@@ -254,6 +254,21 @@ def test_cpu_optimization_is_capped_at_a_smoke_test(tmp_path):
     assert "smoke test of at most 20 iterations" in result.stderr
 
 
+@pytest.mark.parametrize("iterations", ["0", "-5"])
+def test_optimization_needs_at_least_one_iteration(tmp_path, iterations):
+    # Regression: --iterations -5 exited 0 after no optimization step, yet
+    # wrote final_lens.json from a lens the setup had already changed.
+    result = subprocess.run(
+        [sys.executable, str(SCRIPTS / "optimize_lens.py"), LENS, str(tmp_path)]
+        + ["--device", "cpu", "--iterations", iterations],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "--iterations must be at least 1" in result.stderr
+    assert not (tmp_path / "final_lens.json").exists()
+
+
 def test_design_check_working_diffraction_limit(close_focus_lens_file):
     """The 550 nm reference at 1:1 uses the image-side cone."""
     out = subprocess.run(
@@ -287,3 +302,13 @@ def test_design_check_working_diffraction_limit(close_focus_lens_file):
         assert data["mtf_with_diffraction_by_wavelength_nm"][key][
             "550"
         ] == pytest.approx([cap * v for v in geometric["550"]], abs=1e-3)
+
+
+def test_plugin_example_lenses_match_the_bundled_datasets():
+    """The plugin ships its own copies so it works without a checkout; keep
+    them byte-identical to datasets/lenses, which the library tests cover."""
+    examples = sorted(Path("plugins/deeplens/skills/deeplens/examples").glob("*.json"))
+    assert examples
+    datasets = {path.name: path for path in Path("datasets/lenses").rglob("*.json")}
+    for copy in examples:
+        assert copy.read_bytes() == datasets[copy.name].read_bytes(), copy.name
