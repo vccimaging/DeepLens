@@ -163,6 +163,35 @@ def _asphere(face, o, d, tol, side, bounds):
     return torch.where(ok, t, torch.inf), failed
 
 
+def _asphere_bounds(face):
+    """Return squared usable radius and an absolute bound on axial sag."""
+    c = float(face.c)
+    q = (1 + float(face.k)) * c**2
+    r2 = min(face.r**2, 1 / q) if q > 0 else face.r**2
+    zmax = abs(c) * r2
+    if face.ai2 is not None:
+        zmax += abs(float(face.ai2)) * r2
+    for j in range(face.ai_degree):
+        zmax += abs(float(getattr(face, f"ai{4 + 2 * j}"))) * r2 ** (2 + j)
+    if not math.isfinite(zmax) or not math.isfinite(q):
+        raise ValueError("Invalid asphere coefficients.")
+    return r2, zmax + 1e-6 * max(1.0, zmax)
+
+
+def field_launch_z(face):
+    """Return a launch plane at least 1 mm ahead of the first clear face.
+
+    The first vertex has z=0. A tilted aperture contributes at most
+    radius × sin(tilt) to the axial extent, in addition to the sag.
+    """
+    extent = face.r * float(face.vec_local[:2].norm())
+    if isinstance(face, Aspheric):
+        extent += _asphere_bounds(face)[1]
+    elif isinstance(face, Spheric) and float(face.c) < 0:
+        extent += min(face.r, -float(face.c) * face.r**2)
+    return -1.0 - extent
+
+
 class Boundary:
     """One refractor or stop in its own local coordinate frame."""
 
@@ -186,16 +215,27 @@ class Boundary:
             if not math.isfinite(self.c):
                 raise ValueError("Surface curvature must be finite.")
         if isinstance(face, Aspheric):
-            q = (1 + float(face.k)) * self.c**2
-            r2 = min(face.r**2, 1 / q) if q > 0 else face.r**2
-            zmax = abs(self.c) * r2
-            if face.ai2 is not None:
-                zmax += abs(float(face.ai2)) * r2
-            for j in range(face.ai_degree):
-                zmax += abs(float(getattr(face, f"ai{4 + 2 * j}"))) * r2 ** (2 + j)
-            if not math.isfinite(zmax) or not math.isfinite(q):
-                raise ValueError("Invalid asphere coefficients.")
-            self.bounds = (r2, zmax + 1e-6 * max(1.0, zmax))
+            self.bounds = _asphere_bounds(face)
+
+    def anchor_launch(self, origin, direction):
+        """Advance object-space rays to just outside the first face's bounding sphere.
+
+        Project along each ray so even a tilted, decentered or concave face
+        remains ahead. Widen before subtracting distant source coordinates.
+        """
+        face = self.face
+        if isinstance(face, Aspheric):
+            radius = math.hypot(face.r, self.bounds[1])
+        elif isinstance(face, Spheric):
+            # Sag on the vertex sheet never exceeds the transverse radius.
+            radius = math.sqrt(2) * face.r
+        else:
+            radius = face.r
+        d = direction.double()
+        norm2 = d.square().sum(-1)
+        projected = ((self.offset.double() - origin.double()) * d).sum(-1)
+        shift = ((projected - (radius + 1.0) * norm2.sqrt()) / norm2).clamp_min(0)
+        return (origin.double() + shift[:, None] * d).to(origin.dtype), shift
 
     def hit(self, origin, direction, side):
         face = self.face

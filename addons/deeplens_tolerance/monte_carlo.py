@@ -146,7 +146,7 @@ def _population(bench, plan, rng, trials, show_progress):
             continue
         scores.append(values)
         positions.append(sensor)
-        throughput.append(through.min())
+        throughput.append(through)
         indices.append(i)
 
     if not scores:
@@ -155,9 +155,11 @@ def _population(bench, plan, rng, trials, show_progress):
         )
     values = torch.stack(scores).cpu().double().numpy()
     z = torch.stack(positions).cpu().double().numpy()
-    minimum = torch.stack(throughput).cpu().double().numpy()
+    fractions = torch.stack(throughput).cpu().double().numpy()
     finite = (
-        np.isfinite(values).all(axis=(1, 2)) & np.isfinite(z) & np.isfinite(minimum)
+        np.isfinite(values).all(axis=(1, 2))
+        & np.isfinite(z)
+        & np.isfinite(fractions).all(axis=1)
     )
     for index in np.asarray(indices)[~finite]:
         rejected[int(index)] = "Nonfinite optical measurement"
@@ -166,7 +168,7 @@ def _population(bench, plan, rng, trials, show_progress):
     return (
         values[finite],
         z[finite],
-        minimum[finite],
+        fractions[finite],
         np.asarray(indices)[finite].tolist(),
         rejected,
     )
@@ -211,7 +213,9 @@ def tolerancing_monte_carlo(
         mtf_freq: Positive spatial frequency in cycles/mm.
         mtf_freq_nyquist: Alternative fraction of sensor Nyquist, default 0.25.
         fov_points: Scored fractions of the nominal half-field angle in [0, 1].
-            Defaults to 21 points. Repeats give that field extra weight.
+            A traced half-field is recomputed once on a uniform pupil. An
+            explicit target is preserved. Defaults to 21 points. Repeats
+            give that field extra weight.
         compensation: `fixed_sensor` holds the original global plane.
             `refocus` shares the primary band's minimum-RMS on-axis
             image plane across all colors.
@@ -223,7 +227,8 @@ def tolerancing_monte_carlo(
         wvln_list: Three wavelengths in µm, defaulting to lens RGB.
         pupil_sampling: `random` or `uniform`.
         threshold: Optional minimum mean MTF or maximum mean RMS in µm.
-            Invalid units fail this test and remain in its denominator.
+            A fully blocked scored field fails the unit regardless of its
+            mean. All attempted units remain in the denominator.
         return_samples: Include valid trial scores, sensor positions and
             signed MTF curves in trial order.
         plot: Save a distribution figure. No files are written by default.
@@ -286,10 +291,17 @@ def tolerancing_monte_carlo(
     ray_seed = _seed(ray_seed, seed)
     tolerance_seed = _seed(tolerance_seed, seed)
     plan = ManufacturingPlan(lens, tolerance_params)
-    # Tracing also warms material caches. Keep even the reference trace
-    # inside the study's private copy.
+    # The load-time field estimate depends on random pupil samples. Freeze
+    # the derived field on the private reference before applying any errors.
+    reference = plan.nominal
+    if getattr(reference, "_traced_rfov", None) == reference.rfov:
+        reference.pupil_sampling = "uniform"
+        reference.refresh_optics()
+        reference.pupil_sampling = lens.pupil_sampling
+        if not 0 < reference.rfov < math.pi / 2:
+            raise ValueError("The reference has no usable field of view.")
     bench = OpticalBench(
-        plan.nominal,
+        reference,
         fields=fields,
         wavelengths=waves,
         depth=depth,
@@ -299,7 +311,7 @@ def tolerancing_monte_carlo(
         frequency=frequency,
         pupil_sampling=pupil_sampling,
     )
-    nominal, z0, through0 = bench.evaluate(plan.nominal)
+    nominal, z0, through0 = bench.evaluate(reference)
     nominal = nominal.cpu().double().numpy()
     if not np.isfinite(nominal).all() or not math.isfinite(float(z0)):
         raise ValueError("Nonfinite nominal measurement.")
@@ -307,6 +319,7 @@ def tolerancing_monte_carlo(
     values, positions, through, indices, rejected = _population(
         bench, plan, rng, trials, show_progress
     )
+    minimum = through[:, bench.scored].min(axis=1)
     result = {
         "method": "monte_carlo",
         "objective": objective,
@@ -337,23 +350,24 @@ def tolerancing_monte_carlo(
         "applied_tolerances": plan.applied_tolerances,
         "ignored_tolerances": plan.ignored_tolerances,
         "nominal_overlaps": plan.nominal_overlaps,
-        "nominal_efl_mm": float(lens.efl),
-        "nominal_f_number": float(lens.fnum),
-        "nominal_half_fov_deg": math.degrees(lens.rfov),
+        "nominal_efl_mm": float(reference.efl),
+        "nominal_f_number": float(reference.fnum),
+        "nominal_half_fov_deg": math.degrees(reference.rfov),
         "diff_limit_model": "nominal" if frequency is not None else None,
         "nominal_sensor_z_mm": float(z0),
         "sensor_z_mean_mm": float(positions.mean()),
         "sensor_z_std_mm": float(positions.std()),
-        "nominal_min_throughput": float(through0.min()),
-        "blocked_trials": int((through == 0).sum()),
+        "nominal_min_throughput": float(through0[bench.scored].min()),
+        "blocked_trials": int((minimum == 0).sum()),
         "invalid_reasons": {str(i): rejected[i] for i in sorted(rejected)},
     }
     result.update(
         summarize(
             values,
             nominal,
+            throughput=through,
             bench=bench,
-            rfov=float(lens.rfov),
+            rfov=float(reference.rfov),
             frequency=frequency,
             threshold=threshold,
             trials=trials,
@@ -364,7 +378,7 @@ def tolerancing_monte_carlo(
         result.update(
             trial_indices=indices,
             sensor_z_samples_mm=positions.tolist(),
-            min_throughput_samples=through.tolist(),
+            min_throughput_samples=minimum.tolist(),
         )
     if plot:
         merits = values[:, bench.scored].mean(axis=(1, 2))

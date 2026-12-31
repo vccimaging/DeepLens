@@ -1,13 +1,15 @@
 """Absolute direct, ghost and sensor-return power on the physical detector."""
 
 import math
-from dataclasses import dataclass
+import secrets
+from dataclasses import dataclass, replace
+from numbers import Real
 
 import torch
 
 from .coating import Coating, coatings, fraction
 from .sampling import MonteCarloStats, Sampler
-from .scene import OpticalStack, interfaces
+from .scene import OpticalStack, field_launch_z, interfaces
 from .transport import Packet, propagate
 
 
@@ -214,8 +216,29 @@ def _launch(ray):
     return live.nonzero(as_tuple=True)[0]
 
 
-def _run(lens, ray, settings, repetitions, seed, target=None):
+def _run(lens, ray, settings, repetitions, seed, target=None, *, automatic=False):
+    if ray.o.device.type == "mps":
+        # Power bookkeeping and the launch translation require float64.
+        ray = ray.clone(device="cpu")
     launch = _launch(ray)
+    if automatic:
+        histories = launch.numel() * repetitions
+        settings = replace(
+            settings, chunk_size=min(settings.chunk_size, max(1, histories))
+        )
+    while True:
+        try:
+            return _trace_packets(
+                lens, ray, launch, settings, repetitions, seed, target
+            )
+        except torch.cuda.OutOfMemoryError:
+            if not automatic or settings.chunk_size <= 8192:
+                raise
+        # Restart with the same launch and seed, discarding partial power tallies.
+        settings = replace(settings, chunk_size=max(8192, settings.chunk_size // 2))
+
+
+def _trace_packets(lens, ray, launch, settings, repetitions, seed, target):
     stack = OpticalStack(lens, ray)
     sampler = (
         Sampler(seed, repetitions, ray.o.device)
@@ -235,28 +258,28 @@ def _run(lens, ray, settings, repetitions, seed, target=None):
     histories = n * repetitions
     power = ray.en.reshape(-1)[launch].double()
     size = settings.chunk_size
-    if sampler is not None:
-        size = min(size, max(1, 2**20 // settings.max_interactions))
     for start in range(0, histories, size):
         count = min(size, histories - start)
         slot = torch.arange(count, device=ray.o.device)
         source = (start + slot) % n
         collector.source = idx = launch[source]
         collector.rep = (start + slot) // n
+        direction = ray.d.reshape(-1, 3)[idx]
+        origin, shift = stack.boundaries[0].anchor_launch(
+            ray.o.reshape(-1, 3)[idx], direction
+        )
+        opl = None
+        if target is not None and ray.is_coherent:
+            opl = (ray.opl.reshape(-1)[idx] + shift).to(ray.opl.dtype)
         packet = Packet(
-            ray.o.reshape(-1, 3)[idx],
-            ray.d.reshape(-1, 3)[idx],
+            origin,
+            direction,
             power[source] / repetitions,
             slot,
             0,
             (),
             0,
-            ray.opl.reshape(-1)[idx] if target is not None else None,
-        )
-        draws = (
-            sampler.draws(count, settings.max_interactions)
-            if sampler is not None
-            else None
+            opl,
         )
         propagate(
             stack,
@@ -265,12 +288,92 @@ def _run(lens, ray, settings, repetitions, seed, target=None):
             settings.sensor,
             settings,
             collector,
-            draws,
-            target,
+            history_start=start,
+            target=target,
         )
     if output is not None:
         return output
     return collector.result(float(power.sum()), histories, settings)
+
+
+_CUDA_SPLIT_PACKET = 2**20
+_CUDA_MC_RAYS = 2**24
+_CPU_MC_RAYS = 2**16
+_SPLIT_RAYS = 2**16
+
+
+def _packet_size(device, dtype, mode):
+    """Estimate a CUDA packet bound from working memory for aspheric tracing."""
+    free, total = torch.cuda.mem_get_info(device)
+    cached = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    available = min(total, free + cached)
+    # Both modes need temporary asphere grids. Splitting also retains
+    # reflected packets while their transmitted siblings are traced.
+    limit, bytes_per_ray = (
+        (_CUDA_SPLIT_PACKET, 3072) if mode == "split" else (_CUDA_MC_RAYS, 2048)
+    )
+    if dtype == torch.float64:
+        bytes_per_ray *= 2
+    capacity = max(1, int(0.9 * available) // bytes_per_ray)
+    return min(limit, 1 << (capacity.bit_length() - 1))
+
+
+@torch.no_grad()
+def stray_light_field(
+    lens,
+    fov_x=0.0,
+    fov_y=0.0,
+    *,
+    reflectance,
+    mode="split",
+    num_rays=None,
+    wvln=None,
+    **options,
+):
+    """Trace one collimated field with a uniform pupil and unit launch power.
+
+    Args:
+        lens: A GeoLens with an initialized entrance pupil.
+        fov_x: Horizontal field angle in degrees.
+        fov_y: Vertical field angle in degrees.
+        reflectance: Per-surface power fractions or "fresnel".
+        mode: "split" or "monte_carlo".
+        num_rays: Distinct pupil samples. Defaults to 65,536 for splitting,
+            16,777,216 for CUDA Monte Carlo and 65,536 for CPU Monte Carlo.
+        wvln: Wavelength in µm. Defaults to the lens primary wavelength.
+        **options: Additional stray_light settings, including seed and chunk_size.
+
+    Returns:
+        StrayLightResult for this field. Packet size does not alter the pupil grid.
+    """
+    if mode not in ("split", "monte_carlo"):
+        raise ValueError("mode must be 'split' or 'monte_carlo'.")
+    if any(
+        isinstance(a, bool) or not isinstance(a, Real) or not -90 < a < 90
+        for a in (fov_x, fov_y)
+    ):
+        raise ValueError("Supply one pair of field angles in degrees within ±90.")
+    if num_rays is None:
+        if mode == "split":
+            num_rays = _SPLIT_RAYS
+        else:
+            num_rays = _CUDA_MC_RAYS if lens.device.type == "cuda" else _CPU_MC_RAYS
+    if type(num_rays) is not int or num_rays < 1:
+        raise ValueError("num_rays must be a positive integer.")
+    ray = lens.sample_from_fov(
+        float(fov_x),
+        float(fov_y),
+        num_rays=num_rays,
+        wvln=wvln,
+        pupil_sampling="uniform",
+    )
+    # The nominal z=-1 mm sampling plane can lie inside the first element.
+    # Only a generated collimated field can be extended upstream freely.
+    launch_z = field_launch_z(lens.surfaces[0])
+    if launch_z < -1.0:
+        ray.prop_to(launch_z)
+    ray.en.fill_(1.0 / num_rays)
+    return stray_light(lens, ray, reflectance=reflectance, mode=mode, **options)
 
 
 @torch.no_grad()
@@ -287,7 +390,7 @@ def stray_light(
     max_interactions=None,
     seed=None,
     repetitions=1,
-    chunk_size=8192,
+    chunk_size=None,
 ):
     """Trace incoherent power through an ordered stack and onto its sensor.
 
@@ -304,11 +407,16 @@ def stray_light(
         max_interactions: Independent cap on surface and detector encounters.
         seed: Local Monte Carlo seed. A generated seed is recorded if omitted.
         repetitions: Number of independent Monte Carlo copies per launch.
-        chunk_size: Maximum simultaneous launch histories per root packet.
+        chunk_size: Maximum launch histories per packet. CUDA selects up to
+            1,048,576 for splitting or 16,777,216 for Monte Carlo, subject to
+            available memory. On allocation failure, automatic CUDA traces
+            restart with half the active packet size down to 8,192. Other
+            devices default to 8,192. Explicit sizes disable automatic retries.
 
     Returns:
         StrayLightResult with absolute direct and stray pixel maps, ranked
-        reflection paths and an energy balance. No input object is modified.
+        reflection paths and an energy balance. MPS inputs use CPU tracing
+        and return CPU maps to preserve float64 power. Inputs are unchanged.
     """
     if mode not in ("split", "monte_carlo"):
         raise ValueError("mode must be 'split' or 'monte_carlo'.")
@@ -316,6 +424,11 @@ def stray_light(
         raise ValueError("max_reflections must be a nonnegative integer.")
     if max_interactions is None:
         max_interactions = (len(lens.surfaces) + 1) * (max_reflections + 1)
+    automatic = chunk_size is None and ray.o.is_cuda
+    if chunk_size is None:
+        chunk_size = (
+            _packet_size(ray.o.device, ray.o.dtype, mode) if automatic else 8192
+        )
     for name, v in (
         ("max_interactions", max_interactions),
         ("chunk_size", chunk_size),
@@ -344,12 +457,17 @@ def stray_light(
         sensor,
         chunk_size,
     )
-    return _run(lens, ray, settings, repetitions, seed)
+    if mode == "monte_carlo" and seed is None:
+        seed = secrets.randbits(63)
+    return _run(lens, ray, settings, repetitions, seed, automatic=automatic)
 
 
 @torch.no_grad()
 def trace_path(lens, ray, *, reflectance, reflections=()):
-    """Return the direct or specified two-reflection ray bundle before sensor clipping."""
+    """Return the direct or chosen two-reflection bundle before sensor clipping.
+
+    MPS launches return a CPU ray, matching the power tracer.
+    """
     indices = interfaces(lens)
     reflections = tuple(reflections)
     if reflections and (

@@ -5,6 +5,38 @@ Use `addons.deeplens_flare` from a DeepLens checkout. The add-on follows specula
 - **Ray splitting** (`mode="split"`, the default) follows every nonzero reflected and transmitted branch up to the limits. Use it for weak ghosts or a deterministic reference.
 - **Monte Carlo** (`mode="monte_carlo"`) samples one outgoing branch at each encounter. Use it to explore many possible reflection sequences at a fixed number of launches. Rare paths may need many repetitions.
 
+## Start with one field
+
+```python
+import torch
+from deeplens import GeoLens
+from deeplens.geometric_surface import Aperture
+from addons.deeplens_flare import stray_light_field
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+lens = GeoLens("datasets/lenses/cellphone/cellphone68deg.json", device=device)
+lens.set_sensor_res((128, 128))
+R = [0.0 if isinstance(s, Aperture) else 0.01 for s in lens.surfaces]
+options = dict(fov_y=12.0, wvln=0.55, reflectance=R, sensor_reflectance=0.05)
+split = stray_light_field(lens, **options)
+mc = stray_light_field(lens, mode="monte_carlo", seed=42, **options)
+print(mc.uncertainty.histories, mc.settings.chunk_size)
+```
+
+Each call samples one collimated field in degrees with a uniform entrance-pupil grid and one unit of incident power. The field helper places the launch plane upstream of the first clear face, including its sag and tilt. Call it separately for each field angle. The starting counts are 65,536 rays for splitting, 16,777,216 for Monte Carlo on CUDA, and 65,536 for Monte Carlo on CPU or MPS. Use `num_rays` to set the pupil count. The higher Monte Carlo count on CUDA helps sample weak reflections. Check convergence at the detector resolution of interest.
+
+`chunk_size` limits how many launch histories are processed together. On CUDA, splitting uses up to 1,048,576 per packet and Monte Carlo uses up to 16,777,216. Both limits adapt to available memory, ray precision and the number of live histories. The default 65,536-ray split field fits in a single CUDA packet when memory permits. Increasing the packet limit alone adds no rays to the field.
+
+If a CUDA transport allocation fails, automatic tracing discards partial results and restarts with smaller packets down to 8,192. The source and any Monte Carlo seed stay fixed. CPU and MPS default to 8,192. Set an explicit size to disable automatic sizing and retry. The input bundle and detector maps must fit independently of packet size. Reduce `num_rays` if the launch itself is too large.
+
+## How the two methods handle a coating
+
+For incident power P, a surface absorbs P × A. Splitting follows both nonzero branches with powers P × R and P × T. Monte Carlo selects reflection with probability R / (R + T) and transmission otherwise. The selected branch carries P × (R + T). A fully absorbing surface ends the ray.
+
+For example, when R = 0.01, T = 0.98 and A = 0.01, a unit-power split ray produces reflected and transmitted powers of 0.01 and 0.98. A sampled ray continues with power 0.99 and reflects with probability 0.01 / 0.99. Both methods therefore give the same expected reflected power. Splitting resolves weak paths even when a small Monte Carlo sample misses them entirely.
+
+Use `stray_light(lens, rays, ...)` for an existing bundle, finite sources, or custom incident power. It preserves the supplied sample count and weights.
+
 ## Check a plane-parallel plate
 
 ```python
@@ -79,7 +111,7 @@ if peak > 0:
 
 ## Optical model
 
-- Supply a forward `Ray` bundle at one wavelength in µm. Origins are global coordinates in mm, in object space before the first interface. The nominal sampler launches at z = −1 mm. Make sure the launch plane is ahead of the whole illuminated surface. Only valid, positive-power lanes contribute to incident power. The analysis leaves the input lens, rays and global random stream unchanged.
+- Supply a forward `Ray` bundle at one wavelength in µm. Origins are global coordinates in mm, in object space before the first interface. The nominal sampler places collimated rays at z = −1 mm. For a concave or tilted front face, use `stray_light_field` or position the supplied rays ahead of the entire illuminated surface. The low-level tracer only advances supplied rays in free space and retains that distance for optical path diagnostics. Only valid, positive-power lanes contribute to incident power. The analysis leaves the input lens, rays and global random stream unchanged.
 - Set `reflectance` to one reciprocal power fraction per surface or `"fresnel"` for bare unpolarized dielectrics. For constant coatings, `absorption` is an optional sequence of incident power fractions. The remainder transmits. Under total internal reflection the nonabsorbed fraction reflects. Both coating fractions must be zero at independent stops.
 - At the sensor, `sensor_reflectance` returns power to the stack, `sensor_absorption` accounts for undetected losses, and the rest is detected. Both parameters default to zero. A reflected ray may return to the detector several times.
 - Each ray carries a region between neighboring interfaces. Transmission crosses the boundary and reflection stays in the incident medium. Both boundaries are tested for forward intersections on the physical sag sheet. Stops clip on every visit. Refracting surfaces end at their clear apertures. A ray that misses both bounding faces of an internal region is blocked by the assumed black surround. Rays never skip a missed interface to enter another medium.
@@ -96,7 +128,7 @@ if peak > 0:
 
 In Monte Carlo mode the interaction books absorption once and samples reflection with probability `R / (R + T)`. The selected ray carries the full surviving power `P × (R + T)`. This avoids double weighting. Each independent repetition traces the complete source. `direct_se` and `stray_se` estimate the standard error of total detected power across repetitions, conditional on the supplied pupil samples. They are unset for one repetition or a class with no hits. After zero stray hits, `zero_hit_upper95` bounds the mean event probability. It is not an upper power bound for unequal ray weights. Use multiple repetitions and inspect the hit count.
 
-`chunk_size` bounds the launch histories per packet. Packets share a reflection signature and are expanded depth first. The number of possible paths still grows quickly with the reflection budget. Use the same seed and physical settings for replay. Outputs accumulate in float64 on the ray device. Floating-point reductions may differ slightly with chunking or device.
+`chunk_size` bounds the launch histories per packet. Packets share a reflection signature and are expanded depth first. The number of possible paths still grows quickly with the reflection budget. Branch draws use Philox4x32-10 on the tracing device with a seed, a global history index across repetitions and an interaction depth. Each active history draws as needed, without a precomputed random table. For replay, use the same seed, launch order and physical settings. Seeds from the previous CPU random-table implementation select a different sequence. Outputs accumulate in float64 on the ray device. Apple MPS launches use a CPU copy for tracing and return CPU maps or diagnostic rays because MPS lacks float64. Floating-point reductions may differ slightly with chunking or device.
 
 The convenience functions `ghost_paths(lens)`, `trace_path(lens, ray, reflectance=..., reflections=(1, 0))`, `sensor_power(lens, ray)` and `flare_image(lens, ray, reflectance=...)` expose two-reflection enumeration, prescribed ray hits, detector binning and direct/ghost maps respectively. A coherent input to `trace_path` retains optical path length for diagnostics. The power maps always add incoherently.
 

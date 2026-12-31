@@ -7,9 +7,12 @@ def pixel_indices(lens, xy):
     """Return an in-bounds mask and flat indices in top-to-bottom row order."""
     width, height = lens.sensor_size
     cols, rows = lens.sensor_res
-    col = ((xy[:, 0] / width + 0.5) * cols).floor().long()
-    row = rows - 1 - ((xy[:, 1] / height + 0.5) * rows).floor().long()
-    inside = (row >= 0) & (row < rows) & (col >= 0) & (col < cols)
+    u = (xy[:, 0] / width + 0.5) * cols
+    v = (xy[:, 1] / height + 0.5) * rows
+    # A NaN can convert to integer zero on some devices.
+    inside = (u >= 0) & (u < cols) & (v >= 0) & (v < rows)
+    col = torch.where(inside, u, 0.0).long()
+    row = rows - 1 - torch.where(inside, v, 0.0).long()
     return inside, row * cols + col
 
 

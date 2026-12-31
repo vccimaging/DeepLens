@@ -119,3 +119,11 @@ def test_reject_invalid_source_power():
     source.en.fill_(-0.1)
     with pytest.raises(ValueError, match="power"):
         trace_path(_plate(), source, reflectance=(0.1, 0.2))
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf, 1e30])
+def test_sensor_ignores_nonfinite_or_extreme_hits(value):
+    ray = _source(value)
+    assert sensor_power(_plate(), ray).sum().item() == 0
+    ray.o[0, :2] = ray.o.new_tensor([0.0, value])
+    assert sensor_power(_plate(), ray).sum().item() == 0

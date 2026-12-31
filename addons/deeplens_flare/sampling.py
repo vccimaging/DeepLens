@@ -36,19 +36,31 @@ class Sampler:
     """Assign a random variate to each launch history and interaction index."""
 
     def __init__(self, seed, repetitions, device):
-        if seed is not None and (type(seed) is not int or not 0 <= seed < 2**63):
+        if type(seed) is not int or not 0 <= seed < 2**63:
             raise ValueError("seed must be a nonnegative 63-bit integer.")
-        self.generator = torch.Generator(device="cpu")
-        self.seed = self.generator.seed() % (2**63) if seed is None else seed
-        self.generator.manual_seed(self.seed)
+        self.seed = seed
         self.totals = torch.zeros((2, repetitions), dtype=torch.float64, device=device)
 
-    def draws(self, count, depth):
-        # Drawing in history order makes stream assignment independent of
-        # work-queue order, compaction and the requested launch chunk size.
-        return torch.rand(
-            (count, depth), generator=self.generator, dtype=torch.float64, device="cpu"
-        ).to(self.totals.device)
+    def draw(self, history, depth):
+        """Return a uniform float64 draw for each active global history ID.
+
+        Philox4x32-10 uses the seed as its key, history as the subsequence
+        and encounter depth as the offset. Multiplications use int64 tensors
+        on the tracing device. Masking extracts unsigned 32-bit words even
+        when the high bit of a product is set.
+        """
+        mask = 0xFFFFFFFF
+        a, b = torch.full_like(history, depth & mask), depth >> 32
+        c, d = history & mask, history >> 32
+        key0, key1 = self.seed & mask, self.seed >> 32
+        for _ in range(10):
+            x = a * 0xD2511F53
+            y = c * 0xCD9E8D57
+            a, b = ((y >> 32) ^ b ^ key0) & mask, y & mask
+            c, d = ((x >> 32) ^ d ^ key1) & mask, x & mask
+            key0 = (key0 + 0x9E3779B9) & mask
+            key1 = (key1 + 0xBB67AE85) & mask
+        return ((a << 21) | (b >> 11)).double() * (2.0**-53)
 
     def stats(self, histories, stray_hits):
         reps = self.totals.shape[1]

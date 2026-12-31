@@ -7,6 +7,7 @@ from .radiometry import (
     TraceSettings,
     flare_image,
     stray_light,
+    stray_light_field,
     trace_path,
 )
 from .sampling import MonteCarloStats
@@ -23,5 +24,6 @@ __all__ = [
     "ghost_paths",
     "sensor_power",
     "stray_light",
+    "stray_light_field",
     "trace_path",
 ]

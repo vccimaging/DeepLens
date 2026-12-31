@@ -66,7 +66,7 @@ def _branches(power, r, t, random):
 
 
 def propagate(
-    stack, packet, coatings, sensor, budget, collector, draws=None, target=None
+    stack, packet, coatings, sensor, budget, collector, *, history_start=0, target=None
 ):
     """Trace one bounded chunk. A target selects one prescribed diagnostic path."""
     todo = [packet]
@@ -112,7 +112,10 @@ def propagate(
                     d, hit.normal[k], n, stack.indices[current.region + side], coating
                 )
             loss["absorbed"] += power.sum() * coating.absorption
-            random = draws[slot, current.depth] if draws is not None else None
+            random = None
+            if collector.sampler is not None and coating.reflectance not in (0.0, 1.0):
+                # Slots survive compaction and branch reordering within the packet.
+                random = collector.sampler.draw(history_start + slot, current.depth)
             pr, pt = _branches(power, r, t, random)
             if target is not None:
                 if len(path) < len(target) and label == target[len(path)]:

@@ -148,3 +148,11 @@ def test_stale_reference_body_or_solved_environment(tmp_path, old, new):
     path.write_text(HOT.replace(old, new))
     with pytest.raises(ValueError, match="disagrees|Only fixed"):
         load_zmx_reference(path)
+
+
+def test_mps_reference_uses_cpu_double_precision(tmp_path):
+    path = tmp_path / "hot.ZMX"
+    path.write_text(HOT)
+    reference = load_zmx_reference(path, device="mps")
+    assert reference.lens.d_sensor.device.type == "cpu"
+    assert float(reference.lens.d_sensor) == 40.0

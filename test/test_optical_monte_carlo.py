@@ -14,6 +14,7 @@ from addons.deeplens_tolerance import (
     plot_monte_carlo,
     tolerancing_monte_carlo,
 )
+from deeplens import GeoLens
 
 ZERO = dict.fromkeys(TOLERANCE_DEFAULTS, 0.0)
 
@@ -270,3 +271,113 @@ def test_fixed_plane_rejects_a_vertex_behind_the_sensor(sample_singlet_lens):
     assert fixed["valid_trials"] == 6
     assert fixed["merit_std"] == 0
     assert "d_tole" in fixed["ignored_tolerances"]
+
+
+@pytest.mark.parametrize("objective,limit", [("mtf", 0.0), ("rms", 3000.0)])
+def test_blocked_trials_cannot_pass_at_the_penalty(
+    sample_singlet_lens, objective, limit
+):
+    report = tolerancing_monte_carlo(
+        sample_singlet_lens,
+        tolerance_params={**ZERO, "r_tole": 100.0},
+        trials=3,
+        spp=128,
+        objective=objective,
+        fov_points=[0.0],
+        pupil_sampling="uniform",
+        seed=1,
+        return_samples=True,
+        threshold=limit,
+    )
+    assert report["blocked_trials"] == 3
+    assert report["passing_trials"] == 0
+    assert report["merit_samples"] == [limit] * 3
+
+
+def test_blocked_scored_edge_fails_despite_positive_mean(sample_singlet_lens):
+    result = tolerancing_monte_carlo(
+        sample_singlet_lens.astype(torch.float64),
+        tolerance_params={**ZERO, "r_tole": 5.0},
+        trials=1,
+        seed=1,
+        spp=128,
+        mtf_freq=10.0,
+        threshold=0.1,
+        return_samples=True,
+        fov_points=[0.0, 1.0],
+        compensation="fixed_sensor",
+        pupil_sampling="uniform",
+    )
+    assert result["merit_samples"][0] > 0.1
+    assert result["blocked_trials"] == 1
+    assert result["yield_fraction"] == 0
+
+
+@pytest.mark.parametrize("sampling", ["uniform", "random"])
+def test_manufacturing_replay_is_independent_of_load_rng(sampling):
+    reports = []
+    for seed in (0, 1):
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed)
+            lens = GeoLens(
+                "datasets/lenses/singlet/example1.json",
+                device="cpu",
+                dtype=torch.float64,
+            )
+        state = torch.get_rng_state()
+        original = (lens.rfov, lens.pupil_sampling, float(lens.d_sensor), lens.bfl_max)
+        report = tolerancing_monte_carlo(
+            lens,
+            trials=2,
+            spp=512,
+            seed=42,
+            tolerance_params=ZERO,
+            fov_points=[0.9],
+            compensation="fixed_sensor",
+            depth=math.inf,
+            mtf_freq=10.0,
+            pupil_sampling=sampling,
+            threshold=0.408239,
+            return_samples=True,
+        )
+        assert torch.equal(torch.get_rng_state(), state)
+        assert original == (
+            lens.rfov,
+            lens.pupil_sampling,
+            float(lens.d_sensor),
+            lens.bfl_max,
+        )
+        reports.append(report)
+    assert reports[0] == reports[1]
+    if sampling == "uniform":
+        assert reports[0]["yield_fraction"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "target", ["set_fov", "set_target_fov_fnum", "projection", "direct"]
+)
+def test_manufacturing_preserves_explicit_field_target(sample_singlet_lens, target):
+    lens = sample_singlet_lens
+    if target == "direct":
+        lens.rfov = math.radians(2.0)
+    elif target == "set_target_fov_fnum":
+        lens.set_target_fov_fnum(math.radians(2.0), float(lens.fnum))
+    else:
+        lens.set_fov(math.radians(2.0))
+        if target == "projection":
+            lens.set_projection("ftheta")
+    report = tolerancing_monte_carlo(
+        lens,
+        trials=1,
+        spp=64,
+        seed=42,
+        tolerance_params=ZERO,
+        fov_points=[0.75, 0.25, 0.75],
+        compensation="fixed_sensor",
+        pupil_sampling="uniform",
+    )
+    assert report["nominal_half_fov_deg"] == pytest.approx(2.0)
+    assert report["fov_points"] == [0.75, 0.25, 0.75]
+    assert sorted(report["field_curves"]["field_angle_deg"]) == pytest.approx(
+        [-1.5, -0.5, 0.5, 1.5]
+    )

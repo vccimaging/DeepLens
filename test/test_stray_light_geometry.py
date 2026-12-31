@@ -5,7 +5,7 @@ import math
 import pytest
 import torch
 
-from addons.deeplens_flare import stray_light, trace_path
+from addons.deeplens_flare import stray_light, stray_light_field, trace_path
 from addons.deeplens_flare.coating import Coating, interact
 from addons.deeplens_flare.scene import OpticalStack
 from deeplens import GeoLens, Ray
@@ -285,3 +285,106 @@ def test_tilted_infinite_extension_and_real_black_stop_are_distinct(mode):
         assert result.power_balance.blocked == float(cls is Aperture)
         assert result.power_balance.escaped == float(cls is Plane)
         assert result.power_balance.unresolved == 0.0
+
+
+@pytest.mark.parametrize("mode", ["split", "monte_carlo"])
+@pytest.mark.parametrize("kind", [Spheric, Aspheric])
+@pytest.mark.parametrize("tilt", [0.0, 0.05])
+def test_distant_launch_keeps_direct_hits_and_near_lanes(kind, mode, tilt):
+    options = {} if kind is Spheric else dict(k=-0.25, ai=[0.001])
+    lens = system(
+        kind(c=0.2, r=4, d_next=3, mat2="n-bk7", vec_local=[tilt, 0.0, 1.0], **options),
+        Plane(4, 2, "air"),
+    )
+    ray = Ray(
+        torch.tensor(
+            [[0.0, 0.0, -25000.0], [1250.75, 0.2, -25000.0], [0.6, 0.0, -1.0]],
+            dtype=torch.float32,
+        ),
+        [[0.0, 0.0, 1.0], [-0.05, 0.0, 1.0], [0.0, 0.0, 1.0]],
+        0.55,
+    )
+    original = ray.o.clone()
+    reference = ray.clone().astype(torch.float64).prop_to(-1.0)
+    settings = dict(reflectance=[0.0, 0.0])
+    expected = trace_path(lens, reference, **settings)
+    actual = trace_path(lens, ray, **settings)
+    assert expected.is_valid.all() and actual.is_valid.all()
+    torch.testing.assert_close(actual.o.double(), expected.o, atol=5e-5, rtol=0)
+    torch.testing.assert_close(actual.d.double(), expected.d, atol=5e-5, rtol=0)
+    result = stray_light(lens, ray, mode=mode, **settings)
+    assert result.power_balance.direct_detected == 3
+    assert result.power_balance.residual == 0
+    torch.testing.assert_close(ray.o, original)
+
+
+def test_distant_concave_face_before_negative_ten_and_coherent_ghost():
+    lens = system(Spheric(c=-0.025, r=36, d_next=4, mat2="air"))
+    ray = launch((30.0, 0.0, -200000.0), (0.0, 0.0, 1.0))
+    assert trace_path(lens, ray, reflectance=[0.0]).is_valid.item()
+
+    plate = system(Plane(5, 3, "n-bk7"), Plane(5, 2, "air"))
+    ray.is_coherent = True
+    ray.o[0, 0] = 0.0
+    ray.opl.fill_(1.25)
+    settings = dict(reflectance=[0.1, 0.1], reflections=(1, 0))
+    far = trace_path(plate, ray, **settings)
+    near = trace_path(plate, ray.clone().prop_to(-1.0), **settings)
+    assert near.is_valid.item() and far.is_valid.item()
+    torch.testing.assert_close(far.opl, near.opl, rtol=0, atol=1e-9)
+    assert ray.opl.item() == 1.25
+
+
+@pytest.mark.parametrize("mode", ["split", "monte_carlo"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "kind,field,reflectance",
+    [
+        (Spheric, 0.0, 0.0),
+        (Spheric, 2.0, 0.01),
+        (Aspheric, 2.0, 0.01),
+        (Plane, 0.0, 0.0),
+    ],
+)
+def test_field_traces_the_entire_front_face(kind, field, reflectance, dtype, mode):
+    # The meniscus rim reaches z=-1.67 mm. The tilted plate extends
+    # past z=-1 mm as well and decenter clips part of its launch.
+    front = dict(r=8.0, d_next=4.0, mat2="n-bk7")
+    if kind is Plane:
+        front.update(pos_xy=[0.7, 0.0], vec_local=[0.25, 0.0, 1.0])
+    elif kind is Aspheric:
+        front.update(c=-0.05, k=-0.3, ai=[-1.0e-5])
+    else:
+        front.update(c=-0.05)
+    lens = system(kind(**front), Spheric(c=-0.0625, r=10.0, d_next=60.0, mat2="air"))
+    lens.astype(dtype)
+    lens.pupil_sampling = "uniform"
+    lens.set_sensor((32.0, 32.0), (64, 64))
+    lens.refresh_optics()
+    n = 4096
+    rays = lens.sample_from_fov(
+        0.0, field, num_rays=n, wvln=0.55, pupil_sampling="uniform"
+    )
+    rays.en.fill_(1 / n)
+    options = dict(mode=mode, reflectance=[reflectance] * 2)
+    if mode == "monte_carlo":
+        options["seed"] = 77
+    reference = stray_light(lens, rays.clone().prop_to(-12.0), **options)
+    result = stray_light_field(lens, fov_y=field, num_rays=n, wvln=0.55, **options)
+    assert reference.power_balance.direct_detected > 0.0
+    assert result.counts_by_order == reference.counts_by_order
+    torch.testing.assert_close(result.direct, reference.direct)
+    torch.testing.assert_close(result.stray, reference.stray)
+    assert result.power_balance.blocked == pytest.approx(
+        reference.power_balance.blocked
+    )
+    assert abs(result.power_balance.residual) < 1e-10
+    if kind is Spheric and field == 0.0:
+        assert result.counts_by_order == {0: n}
+        assert result.power_balance.direct_detected == 1.0
+        assert lens.trace2sensor(rays.clone()).is_valid.all()
+        # Explicitly supplied origins are physical. Never rewind those rays.
+        supplied = stray_light(lens, rays, **options)
+        assert 0.0 < supplied.power_balance.blocked < 1.0
+    if kind is Plane:
+        assert result.power_balance.blocked > 0.0

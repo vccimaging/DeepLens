@@ -119,7 +119,10 @@ class _MTFGrid:
         if not 0 < half < 90:
             raise ValueError("The reference has no usable field of view.")
         self.angles = _vector(half * self.fields, "field angles")
-        self.heights = _heights(lens.clone(), self.angles, spp)
+        reference = lens.clone()
+        if reference.device.type == "mps":
+            reference.to("cpu")
+        self.heights = _heights(reference, self.angles, spp)
         self.heights.setflags(write=False)
 
     @torch.no_grad()

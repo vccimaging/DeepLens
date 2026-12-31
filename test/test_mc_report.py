@@ -66,3 +66,30 @@ def test_rms_uses_lower_tail_for_acceptance_and_counts_failed_units():
     assert report["sample_std"] == pytest.approx(np.std([1.0, 3.0, 5.0]))
     assert "merit_samples" not in report
     assert "field_curves" not in report
+
+
+def test_yield_requires_only_the_fields_used_by_each_statistic():
+    bench = SimpleNamespace(
+        scored=[0, 1],
+        fractions=[0.0, 1.0, -1.0],
+        heights=torch.tensor([0.0, 3.0, -3.0]),
+        mirror_sampling="resampled",
+    )
+    throughput = np.array([[1.0, 0.0, 1.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0]])
+    data = np.repeat(throughput[:, :, None] * 0.8, 2, axis=2)
+    report = summarize(
+        data,
+        data[-1],
+        throughput=throughput,
+        bench=bench,
+        rfov=0.4,
+        frequency=10.0,
+        threshold=0.0,
+        trials=3,
+        samples=True,
+    )
+    assert report["passing_trials"] == 2
+    assert report["orientations"]["tangential"]["passing_trials"] == 2
+    curves = report["field_curves"]
+    assert curves["weakest_field"]["sagittal"]["passing_trials"] == 1
+    assert curves["worst_field"]["passing_trials"] == 1

@@ -456,3 +456,41 @@ def test_bad_spacer_geometry_is_rejected(singlet):
         ThermalModel(Assembly(mount_cte_ppm_k=None, gap_model="rim_clamped")).apply(
             singlet, 40
         )
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Needs Apple Metal")
+def test_mps_analysis_preserves_lens_and_uses_cpu_for_double_precision():
+    from addons.deeplens_flare import stray_light
+    from addons.deeplens_thermal import run_thermal_monte_carlo
+
+    path = "datasets/lenses/singlet/example1.json"
+    with pytest.raises(ValueError, match="float32"):
+        GeoLens(path, device="mps", dtype=torch.float64)
+    lens = GeoLens(path, device="mps", dtype=torch.float32)
+    lens.set_sensor_res((64, 64))
+    cpu = lens.clone().to("cpu")
+    cpu.refresh_optics()
+    assert lens.efl == pytest.approx(cpu.efl)
+    assert lens.get_exit_pupil(paraxial=True) == pytest.approx(
+        cpu.get_exit_pupil(paraxial=True)
+    )
+    model = ThermalModel()
+    hot = model.apply(lens, 60.0)
+    assert hot.d_sensor.device.type == "cpu"
+    assert model.sweep(lens, [20.0, 60.0]) == model.sweep(cpu, [20.0, 60.0])
+    settings = dict(temperatures_c=[60.0], freq_lpmm=10.0, relative_fov=[0.0], spp=64)
+    assert model.sweep_mtf(lens, **settings)[0].all_valid
+    assert (
+        run_thermal_monte_carlo(
+            lens, [], **settings, min_mtf=0.0, trials=1, seed=5
+        ).yield_fraction
+        == 1
+    )
+    ray = lens.sample_from_fov(0.0, 0.0, num_rays=64, pupil_sampling="uniform")
+    for mode in ("split", "monte_carlo"):
+        result = stray_light(lens, ray, mode=mode, reflectance=[0.0, 0.0])
+        assert (
+            result.direct.device.type == "cpu" and result.direct.dtype == torch.float64
+        )
+        assert result.power_balance.direct_detected == 64
+    assert lens.d_sensor.device.type == ray.o.device.type == "mps"

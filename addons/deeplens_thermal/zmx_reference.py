@@ -146,6 +146,7 @@ def load_zmx_reference(
     explicit stored geometry and invariant glass types. An omitted active
     index is inferred only from a unique match to the file environment.
     No solves run. The input file and returned source metadata stay unchanged.
+    An MPS device request uses CPU to preserve the float64 reference geometry.
     """
     data, _, text, _, _ = _read(path)
     if data.file_format != "zmx" or data.temperature_c is None:
@@ -171,6 +172,8 @@ def load_zmx_reference(
             raise ValueError("Active configuration conflicts with ENVD.")
     if hot and not data.adjust_index:
         raise ValueError("Stored non-reference ENVD must enable index adjustment.")
+    if device is not None and torch.device(device).type == "mps":
+        device = "cpu"
     lens = GeoLens(device=device, dtype=torch.float64, extended_formats=True)
     lens.pupil_sampling = "uniform"
     # Parse the same decoded snapshot as the metadata reader, including ANSI sources.

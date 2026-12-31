@@ -6,7 +6,7 @@ _PERCENTILES = (1, 5, 10, 25, 50, 75, 90, 95, 99)
 _YIELDS = (99, 95, 90, 80, 70, 60, 50)
 
 
-def _distribution(values, nominal, *, higher, samples, threshold, trials):
+def _distribution(values, nominal, *, measurable, higher, samples, threshold, trials):
     """Summarize valid measurements, counting failed trials against a fixed limit."""
     mean = float(values.mean())
     std = float(values.std())
@@ -35,7 +35,7 @@ def _distribution(values, nominal, *, higher, samples, threshold, trials):
         }
     if threshold is not None:
         passed = values >= threshold if higher else values <= threshold
-        result["passing_trials"] = int(passed.sum())
+        result["passing_trials"] = int((passed & measurable).sum())
         result["yield_fraction"] = result["passing_trials"] / trials
     if samples:
         result["merit_samples"] = values.tolist()
@@ -58,19 +58,36 @@ def _field_statistics(matrix):
     }
 
 
-def summarize(values, nominal, *, bench, rfov, frequency, threshold, trials, samples):
+def summarize(
+    values,
+    nominal,
+    *,
+    bench,
+    rfov,
+    frequency,
+    threshold,
+    trials,
+    samples,
+    throughput=None,
+):
     """Reduce valid trials [trial, field, channel] against one nominal measurement.
 
     The score uses the requested field indices, preserving their multiplicity.
     The separate field curves include both sides of the image exactly once.
+    A measured population supplies throughput [trial, field]. For externally
+    supplied values without throughput, all fields are assumed measurable.
     """
+    live = (
+        np.ones(values.shape[:2], dtype=bool) if throughput is None else throughput > 0
+    )
+    scored = list(bench.scored)
     options = dict(
+        measurable=live[:, scored].all(axis=1),
         higher=frequency is not None,
         samples=samples,
         threshold=threshold,
         trials=trials,
     )
-    scored = list(bench.scored)
     merits = values[:, scored].mean(axis=1)
     reference = nominal[scored].mean(axis=0)
     result = _distribution(merits.mean(axis=1), reference.mean(), **options)
@@ -101,6 +118,7 @@ def summarize(values, nominal, *, bench, rfov, frequency, threshold, trials, sam
         summary["metric_label"] = f"Polychromatic MTF ({side})"
         result["orientations"][side] = summary
 
+    options["measurable"] = live.all(axis=1)
     for side, matrix, base in (
         ("tangential", values[:, :, 0], nominal[:, 0]),
         ("sagittal", values[:, :, 1], nominal[:, 1]),
