@@ -31,8 +31,10 @@ class SensorCompensator:
         focus = float(_focus(rays, 0, math.nan))
         if not math.isfinite(focus):
             raise ValueError("No finite sensor focus.")
+        if focus <= float(case.surf_d(-1)):
+            raise ValueError("Best focus must be beyond the final surface.")
         shift = max(-self.limit_mm, min(self.limit_mm, focus - float(case.d_sensor)))
-        if float(case.surfaces[-1].d_next) + shift < 0:
+        if float(case.surfaces[-1].d_next) + shift <= 0:
             raise ValueError("Compensation would move the sensor inside the lens.")
         case.surfaces[-1].d_next.add_(shift)
         case.refresh_optics()

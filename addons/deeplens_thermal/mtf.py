@@ -118,6 +118,8 @@ class _MTFGrid:
         # Freeze the grid on a deterministic copy. A lens loaded with random
         # pupil sampling gets a slightly different rfov on every load.
         reference = lens.clone()
+        if reference.device.type == "mps":
+            reference.to("cpu")
         reference.pupil_sampling = "uniform"
         reference.refresh_optics()
         half = math.degrees(float(reference.rfov))

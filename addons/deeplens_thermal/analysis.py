@@ -92,12 +92,17 @@ class ThermalModel:
 
     @torch.no_grad()
     def apply(self, lens: GeoLens, temperature_c: float) -> GeoLens:
-        """Return an independent, uniformly sampled prescription at the requested °C."""
+        """Return an independent, uniformly sampled prescription at the requested °C.
+
+        MPS inputs return a CPU case for double-precision thermal calculations.
+        """
         temperature_c = finite(temperature_c, "Temperature")
         maximum = 100 if self.allow_extrapolation else 70
         if not -30 <= temperature_c <= maximum:
             raise ValueError(f"Thermal expansion requires -30 to {maximum} °C.")
         case = lens.clone()
+        if case.device.type == "mps":
+            case.to("cpu")
         case.pupil_sampling = "uniform"
         self.assembly._expand(case, temperature_c, self.pressure_atm)
         case.refresh_optics()

@@ -59,11 +59,12 @@ def _focus(ray, row, fallback):
 
     ds = centered(slope)
     spread = ds.square().sum()
-    # Identical oblique directions can leave a rounding residual in the mean.
-    scale = torch.where(valid[:, None], slope, 0.0).square().sum()
-    resolved = (count >= 2) & (spread > torch.finfo(ds.dtype).eps ** 2 * scale)
+    # Include the axial component of (slope_x, slope_y, 1) so roundoff
+    # near the axis cannot turn a parallel fan into a finite focus.
+    scale = count + torch.where(valid[:, None], slope, 0.0).square().sum()
+    resolved = (count >= 2) & (spread > (4 * torch.finfo(ds.dtype).eps) ** 2 * scale)
     z = -(centered(intercept) * ds).sum() / torch.where(resolved, spread, 1.0)
-    return torch.where(resolved & torch.isfinite(z) & (z > 0), z, fallback)
+    return torch.where(resolved, z, fallback)
 
 
 def _rms_um(xy, valid, radius):
@@ -190,7 +191,7 @@ class OpticalBench:
         sensor = self._sensor
         if self._axis is not None:
             sensor = _focus(primary, self._axis, self._sensor)
-        if sensor < lens.surf_d(-1):
+        if not torch.isfinite(sensor) or sensor <= lens.surf_d(-1):
             raise ValueError("Selected sensor plane is inside the optical system.")
         n = len(self.fractions)
         xy = torch.stack([r.prop_to(sensor).o[:n, :, :2] for r in rays])

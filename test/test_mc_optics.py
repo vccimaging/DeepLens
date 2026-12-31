@@ -8,9 +8,10 @@ import torch
 
 from addons.deeplens_tolerance import SensorCompensator
 from addons.deeplens_tolerance.optics import OpticalBench, _focus
-from deeplens import Ray
+from deeplens import GeoLens, Ray
 from deeplens.analysis.spot import spot_radii
 from deeplens.config import SPP_CALC, SPP_PSF
+from deeplens.geometric_surface import Plane, ThinLens
 
 
 def _bench(lens, **settings):
@@ -188,3 +189,39 @@ def test_parallel_or_insufficient_focus_fan_uses_fallback(count):
     ray.o[0, count:] = torch.nan
     fallback = o.new_tensor(17.0)
     assert _focus(ray, 0, fallback) == fallback
+
+
+@pytest.mark.parametrize("focal_length", [-20.0, 2.5])
+def test_unreachable_focus_is_rejected_before_travel_clipping(focal_length):
+    lens = GeoLens(device="cpu", dtype=torch.float64)
+    lens.surfaces = [ThinLens(0.5, 3.0, f=5.0), Plane(3.0, 2.0, "air")]
+    lens.astype(torch.float64)
+    lens.set_sensor((4.0, 4.0), (64, 64))
+    lens.pupil_sampling = "uniform"
+    lens.refresh_optics()
+    bench = _bench(lens, fields=[0.0], compensation="refocus")
+    bench.evaluate(lens)
+    lens.surfaces[0].f.fill_(focal_length)
+    with pytest.raises(ValueError, match="(sensor|focus)"):
+        bench.evaluate(lens)
+    for limit in (1.0, 3.0):
+        with pytest.raises(ValueError, match="(sensor|focus)"):
+            SensorCompensator(limit).apply(lens)
+        assert float(lens.d_sensor) == 5.0
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_collimating_decentered_lens_does_not_move_sensor(dtype):
+    lens = GeoLens(device="cpu", dtype=dtype)
+    lens.surfaces = [ThinLens(2.0, 13.0, f=10.0, pos_xy=[0.01, 0.0])]
+    lens.astype(dtype)
+    lens.set_sensor((4.0, 4.0), (64, 64))
+    lens.pupil_sampling = "uniform"
+    lens.refresh_optics()
+    with pytest.raises(ValueError, match="No finite sensor focus"):
+        SensorCompensator(0.5, depth=-10.0).apply(lens)
+    assert float(lens.d_sensor) == 13.0
+    _, z, _ = _bench(lens, fields=[0.0], compensation="refocus", depth=-10.0).evaluate(
+        lens
+    )
+    assert float(z) == 13.0

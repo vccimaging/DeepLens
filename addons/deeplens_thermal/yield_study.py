@@ -91,6 +91,8 @@ def run_thermal_monte_carlo(
     if not 0 <= threshold <= 1:
         raise ValueError("The MTF limit must be in [0,1].")
     temperatures = _temperatures(temperatures_c)
+    if lens.device.type == "mps":
+        lens = lens.clone().to("cpu")
     contacts = model.assembly._rim_contact_surfaces(lens.surfaces)
     if tolerances is not None:
         specs = tuple(tolerances)

@@ -172,3 +172,11 @@ def test_opticstudio_moff_placeholder_is_not_a_configuration(tmp_path):
 
     data = read_thermal("datasets/lenses/zemax_double_gaussian.zmx")
     assert data.native_records == ()
+
+
+def test_mps_reference_uses_cpu_double_precision(tmp_path):
+    path = tmp_path / "hot.ZMX"
+    path.write_text(HOT)
+    reference = load_zmx_reference(path, device="mps")
+    assert reference.lens.d_sensor.device.type == "cpu"
+    assert float(reference.lens.d_sensor) == 40.0

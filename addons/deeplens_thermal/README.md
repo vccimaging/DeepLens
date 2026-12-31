@@ -1,6 +1,6 @@
 # Thermal analysis for GeoLens
 
-Use `addons.deeplens_thermal` from the root of a DeepLens checkout. Start with an air-spaced or cemented prescription at **20 °C and 1 atm**. Each case is an independent `GeoLens` with refreshed focal length, pupils and field of view. The original prescription, design constraints and sampling settings stay intact. Each returned case uses uniform pupil sampling.
+Use `addons.deeplens_thermal` from the root of a DeepLens checkout. Start with an air-spaced or cemented prescription at **20 °C and 1 atm**. Each case is an independent `GeoLens` with refreshed focal length, pupils and field of view. The original prescription, design constraints and sampling settings stay intact. Each returned case uses uniform pupil sampling. Apple MPS inputs use CPU copies for double-precision calculations. Thermal cases and Zemax references requested on MPS therefore reside on CPU. The input lens stays on its original device.
 
 ## Measure focus and spot radius
 
